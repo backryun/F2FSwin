@@ -13,6 +13,7 @@ param(
     [Parameter(ParameterSetName='PackedSsa')][switch]$PackedSsa,
     [Parameter(ParameterSetName='Wide')][switch]$Wide,
     [Parameter(ParameterSetName='Combined')][switch]$Combined,
+    [Parameter(ParameterSetName='Recovery')][switch]$Recovery,
     [Parameter(ParameterSetName='Links')][switch]$Links,
     [Parameter(ParameterSetName='Control')][switch]$WritableBacking,
     [Parameter(ParameterSetName='Clusters')][switch]$Clusters,
@@ -59,6 +60,10 @@ if ($Bulk) {
         $partId = [guid]'707a627d-c711-413e-a6ef-982332410543'
     }
     $writeProbe = 'plain.txt'
+} elseif ($Recovery) {
+    $diskId = [guid]'01a276df-ca60-7409-b86b-923548ade020'
+    $partId = [guid]'01a276df-ca6c-7ce2-afc7-c018acacec4b'
+    $writeProbe = 'added.txt'
 } elseif ($ReadonlyLayout) {
     $diskId = [guid]'8a6c813b-a026-49ef-bd8e-1902e7429bf2'
     $partId = [guid]'e39d9700-09b4-4183-a558-40cd9012b0e9'

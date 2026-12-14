@@ -27,7 +27,7 @@
 ```
 
 1. 첫 슈퍼블록의 형식과 경계를 확인한다. 첫 사본을 사용할 수 없을 때 두 번째 사본을 검사한다.
-2. CP 팩의 시작과 끝을 모두 검증하고 버전이 최신인 완결 팩을 선택한다. 롤포워드나 고아 정리가 필요하면 쓰기 없이 중단한다.
+2. CP 팩의 시작과 끝을 모두 검증하고 버전이 최신인 완결 팩을 선택한다. 고아 목록을 검사하고 [지원하는 fsync 기록](../../native/README.md#read-only-recovery)을 메모리에 반영한다.
 3. 루트 inode 3부터 시작한다. NID를 NAT 저널에서 먼저 찾고 없을 때만 버전 비트맵이 가리키는 NAT 사본을 사용한다. SIT와 노드 푸터로 해당 블록이 유효한지 확인한다.
 4. 디렉터리에서 이름이 차지한 8바이트 슬롯 수를 계산해 자식 inode 번호를 얻는다. 디렉터리가 inode 내부에 있는 경우와 별도 블록인 경우를 구분한다.
 5. 데이터가 inode 내부에 있으면 검증한 길이만 복사한다. 일반 데이터는 inode 주소, 직접 노드 두 개, 간접 노드 두 개, 이중 간접 노드 한 개 순으로 찾는다. 0과 미기록 예약 주소에서는 0을 반환한다. 할당된 블록은 SIT 확인 후 SSA 또는 현재 세그먼트 요약의 부모 NID·버전·슬롯을 검사한다. SSA가 없는 `RO` 형식은 마운트할 때 전체 주소 트리와 SIT의 할당 내역을 대조한다.
@@ -41,7 +41,7 @@
 |---|---|---|
 | 01 | 기준 소스, 디스크 필드와 기능 목록 | 원본 해시·버전과 필드 수 검증. 버전 변경 시 목록 차이를 먼저 검토 |
 | 02 | SB, 구역 경계, CRC와 대체 사본 | 이미지 통과. 섹터·블록 조합별 실기 검증 필요 |
-| 03 | CP 두 세대, CRC, 비트맵, compact/일반 요약 | 이미지 통과. 고아 및 미지 플래그 거부, 대형 NAT 비트맵과 CP payload는 메모리 합성으로 검사. 해당 레이아웃 실표본 필요 |
+| 03 | CP 두 세대, CRC, 비트맵, compact/일반 요약 | 이미지 통과. 고아 목록 검증과 미지 플래그 거부. 대형 NAT 비트맵과 CP payload는 메모리 합성으로 검사. 해당 레이아웃 실표본 필요 |
 | 04 | NAT 사본과 저널, 노드 소유자와 트리 위치 | 이미지 통과. 저널에만 있는 루트와 새 파일 확인 |
 | 05 | inode, 인라인 파일·폴더, 일반 디렉터리 | 이미지 통과. 추가 필드의 의존성·길이·링크 수·블록 수·CRC, 잘못된 verity 플래그 조합 거부 확인 |
 | 06 | 직접·간접·이중 간접, 희소 파일, EOF | 이미지 통과. 13 MiB 전체 해시와 5 GiB 너머의 끝부분 대조 |
@@ -54,7 +54,7 @@
 | 13 | 특수 RO, packed SSA, 큰 페이지, 다중 장치·존 | 부분. [Linux 7.3.8 특수 RO 이미지](../../tests/fixtures/readonly-7.3.8.txt)는 SSA가 없고 main 영역이 72 GiB 이하인 경우 지원한다. [파서 시험](../../native/tests/test_readonly.py)에서 중복·누락 주소와 간접·이중 간접 트리를 검사했다. [16 KiB packed SSA](../../native/tests/test_packed.py)의 4개 슬롯을 검증했다. 16 KiB 일반 SSA, 다중 장치·존은 미지원 |
 | 14 | LZO, LZ4, Zstd, LZO-RLE | 네 가지 형식의 읽기를 [Windows 게스트](../../native/tests/HyperV.md)에서 확인. [miniLZO 2.10과 RLE 확장](../../native/vendor/minilzo/README.md), [LZ4 v1.11.1](../../native/vendor/lz4/README.md), [Zstd v1.6.0](../../native/vendor/zstd/README.md)을 사용한다. 4 KiB 볼륨에서 최대 1 MiB, [16 KiB 볼륨](../../tests/fixtures/wide-7.3.8.txt)에서 최대 4 MiB 클러스터를 읽는다. LZ4HC와 일반 구간 혼합, 선택적 체크섬도 지원한다. 압축 쓰기는 미지원 |
 | 15 | fs-verity, fscrypt | 부분. [fs-verity v1 검증](../../native/README.md#fs-verity)은 압축 파일에도 적용한다. [4 KiB·16 KiB 시험](../../native/tests/test_combined.py)에서 압축 해제 후 1·2·4·8·16 KiB 단위로 검증했다. 내장 서명과 fscrypt는 미지원 |
-| 16 | 비정상 종료의 읽기 전용 복구 뷰 | 미구현. 메모리 안에서만 복구하고 Linux 기준 결과와 대조 |
+| 16 | 비정상 종료의 읽기 전용 복구 뷰 | 부분. [Linux 강제 리셋 표본](../../tests/fixtures/recovery-7.3.8.txt)에서 고아 inode 제외, 일반 파일 갱신·생성, 인라인 및 직접 노드 복구를 검증했다. [로그 길이와 주소 배치 제한](../../native/README.md#read-only-recovery)이 있다. 원본에는 쓰지 않는다. |
 | 별도 | 파일 생성·변경, 할당, 체크포인트 저장, GC, TRIM, 크기 변경, 원자 쓰기 | 읽기 전용 범위에서 실행하지 않는다. Linux 작동 원리는 모듈 문서에서 분류 |
 
 ## 구조체별 구현 위치와 남은 작업
@@ -66,9 +66,9 @@
 | [D01](disk.md#d01) | `parse_super` | 다중 장치 경로가 있으면 거부. 보조 장치 매핑은 13단계 |
 | [D02](disk.md#d02) | `parse_super` | 위치·기하·기능·UUID·레이블, 설정된 경우 CRC. 복사본 복구 쓰기 없음 |
 | [D03](disk.md#d03) | `checkpoint_copy`, `parse_checkpoint` | 앞뒤 CRC와 세대·오프셋·비트맵·저널. 가속용 NAT bits는 공간만 검사 |
-| [D04](disk.md#d04) | `parse_checkpoint` | 고아 목록이 있으면 거부. 목록 재생은 16단계 |
+| [D04](disk.md#d04) | `recover_orphans` | 고아 목록 한 블록에서 최대 1,020개의 중복·번호·링크 수·inode를 검사하고 접근을 막는다. |
 | [D05](disk.md#d05) | `address_for_page` | 선택적 extent 가속은 생략. 노드 트리를 따라 위치를 찾음 |
-| [D06](disk.md#d06) | `map_node` | NID, 소유 inode, 예상 트리 위치. fsync 복구 연결은 따르지 않음 |
+| [D06](disk.md#d06) | `map_node`, `scan_log` | NID, 소유 inode, 예상 트리 위치. warm-node 세그먼트 안에서 체크포인트 버전·CRC와 다음 로그 주소를 검사한다. |
 | [D07](disk.md#d07) | `f2_inode` | 파일 종류·크기·시간·추가 필드·인라인 영역·CRC. 소유권과 정책 변환은 12단계 |
 | [D08](disk.md#d08) | `address_for_page` | 직접 노드의 데이터 주소, 빈 슬롯과 예약 주소 |
 | [D09](disk.md#d09) | `address_for_page` | 간접·이중 간접 인덱스와 자식 NID |

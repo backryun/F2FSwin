@@ -327,7 +327,7 @@ def test_checkpoint_layouts(dll, data):
         rewrite_checkpoint(changed, address, head)
         with opened(dll, changed, BAD):
             pass
-    print("PASS rejected orphan and unknown checkpoint flags with valid CRC.")
+    print("PASS rejected missing orphan list and unknown checkpoint flags with valid CRC.")
     old_summary = u32(original, 140)
     old_count = u32(original, 136)
     assert not u32(original, 132) & 4 and old_count - old_summary == 7
@@ -930,7 +930,7 @@ def test_errors(dll, data, root_block, info):
             struct.pack_into("<I", raw, 1024, MAGIC)
         with opened(dll, Image(bytes(raw)), *all_failures):
             pass
-    print("PASS rejected truncated/random input, bad checkpoint/inode CRC, dirty volume and I/O failure.")
+    print("PASS rejected truncated/random input, bad checkpoint/inode CRC, inconsistent node summaries and I/O failure.")
 
 
 def main():

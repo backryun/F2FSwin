@@ -1,0 +1,44 @@
+SPDX-License-Identifier: GPL-3.0-only
+
+recovery-7.3.8.img.gz and remount-7.3.8.img.gz
+
+Both 128 MiB images were captured immediately after a QEMU guest reset
+on Alpine Linux 7.3.8-0-virt x86_64. Both use 4 KiB blocks, inode and
+superblock checksums, mode=lfs and background_gc=off.
+
+recovery-7.3.8 has a sync checkpoint (0x46) with an orphan list. The
+guest held removed.txt open while unlinking it and issuing sync.
+remount-7.3.8 has a clean checkpoint (0x45). The guest closed and
+unlinked removed.txt and remounted before the final writes.
+
+After the checkpoint each guest wrote edited.bin twice, created an
+inline added.txt and wrote the end of a sparse file through a direct
+node. Each write used dd conv=fsync. SysRq b then reset the disposable
+guest without unmounting. The source disk was read-only during the
+ro,norecovery boot. A separate writable copy booted with default Linux
+recovery. Both crash images retained their original SHA-256 hashes.
+
+Linux ro,norecovery (file, bytes, SHA-256)
+edited.bin     8192 f8ca02c69621dd84cd1212ebfd7d6cdc9ba6ad658854f29567723531912d1a35
+keep.txt         16 fcee0ba11378b2d900d0c864b3c5c7a5d6671ea3f26a641ba85e57fdc27382c9
+
+Linux after recovery on the writable copy
+added.txt        14 d0b82bce79938360464158c1f74beb9087d1130322fafdc1d07dfb648ae33f25
+edited.bin    12345 3fa0094522cf4b115ee62f0d9dcc6e0180f84f459984689c136521beada8bc1a
+keep.txt         16 fcee0ba11378b2d900d0c864b3c5c7a5d6671ea3f26a641ba85e57fdc27382c9
+sparse.bin  4223003 49ac32120ee9c66ecb770d2c67b90284d31bb490956a7fcbdc1c0013c39c3996
+
+Image SHA-256
+c9b866f714ce8eeaacc3681b1d20dfe59d9ab3dbf21876d8fc4795ae63142b8b  recovery-7.3.8.img
+b7a9f148621154fd20c8f179b9673c59caa0fa2dc9426edeeab35632206117c7  recovery-7.3.8.img.gz
+77b9abb2e2798932a9f7e46ac87d7afb748c1f66afef203586cbc087b554a674  remount-7.3.8.img
+e61a5c91b392c9e5e8c17252d1b9c6f89e103cfebad28b2cf147d4505f0c3048  remount-7.3.8.img.gz
+
+Reproduction
+
+Use the Alpine runtime and tools described in verity-7.3.8.txt. Supply a
+new directory for each run. UUIDs, inode numbers, block addresses and
+timestamps may vary.
+
+uv run --no-sync -- python -I native/tests/make_recovery_fixture.py --runtime $runtime --tools $tools --workdir .lab/crash
+uv run --no-sync -- python -I native/tests/make_recovery_fixture.py --runtime $runtime --tools $tools --workdir .lab/remount --clean-base

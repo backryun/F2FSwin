@@ -264,6 +264,16 @@ COMBINED = DiskLayout(
     UUID("acc4b845-874a-4d08-b59c-375170964231"),
     GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
 )
+RECOVERY = DiskLayout(
+    "recovery-7.3.8",
+    Fixture(FIXTURES / "recovery-7.3.8.img.gz",
+            "c9b866f714ce8eeaacc3681b1d20dfe59d9ab3dbf21876d8fc4795ae63142b8b",
+            "F2FS Crash Recovery"),
+    UUID("01a276df-ca60-7409-b86b-923548ade020"),
+    UUID("01a276df-ca6c-7ce2-afc7-c018acacec4b"),
+    UUID("01a276df-ca6c-74b9-89b0-2bc6323681a7"),
+    GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
+)
 LINKS_READ_ONLY = DiskLayout(
     "links-7.3.8",
     Fixture(FIXTURES / "links-7.3.8.img.gz",
@@ -494,6 +504,8 @@ def main():
                          help="Create a 16 KiB F2FS volume with compressed and fs-verity files.")
     options.add_argument("--combined", dest="layout", action="store_const", const=COMBINED,
                          help="Create a 16 KiB F2FS volume with fs-verity on compressed files.")
+    options.add_argument("--recovery", dest="layout", action="store_const", const=RECOVERY,
+                         help="Wrap the unmodified Linux crash image with orphan and fsync records.")
     options.add_argument("--links", dest="layout", action="store_const", const=LINKS_READ_ONLY,
                          help="Create a read-only Linux 7.3.8 disk with hard and symbolic links.")
     options.add_argument("--lz4", dest="layout", action="store_const", const=LZ4_READ_ONLY,

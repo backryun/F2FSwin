@@ -12,8 +12,10 @@ not enforce Linux ownership, permissions or ACLs.
 
 F2FSwin supports single-device volumes with 512 blocks per segment.
 It reads 4 KiB blocks and [16 KiB blocks with packed SSA](native/README.md#packed-ssa).
-Unmount the volume cleanly on Linux first. The driver refuses to
-mount a volume that needs roll-forward recovery or orphan cleanup.
+Unmount the volume cleanly on Linux when possible. After an unexpected
+shutdown, F2FSwin can [reconstruct some fsync updates in memory](native/README.md#read-only-recovery).
+It leaves the disk unchanged. If recovery requires an unsupported operation,
+the driver refuses the mount. Use Linux to recover a separate copy.
 
 F2FSwin can also mount [images made with `mkfs.f2fs -O ro`](native/README.md#read-only-images)
 that omit the segment summary area. It checks their allocation maps at

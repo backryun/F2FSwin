@@ -2,6 +2,20 @@
 
 시험 결과의 SHA-256과 수치는 각 절에 명시된 당시 빌드를 기준으로 한다.
 
+## 비정상 종료 후 읽기 전용 복구 · 2026년 12월 15일
+
+SDK·WDK 10.0.28000.3231로 빌드한 서명 전 SYS의 SHA-256은 `99bdaad6a62900776c026451b2c7b6d05e22992b04e21890f97ba02ceb998105`이다. Windows 11 x64 게스트에서 `f2fswin.sys`에만 한 번의 부팅 동안 Driver Verifier 표준 검사를 적용했다.
+
+[Linux 7.3.8 강제 리셋 표본](../../tests/fixtures/recovery-7.3.8.txt)은 4 KiB 블록을 사용한다. Linux에서 복구를 생략하면 파일이 2개였다. 별도 사본에서 Linux가 복구한 파일 4개와 [Windows 게스트](Test-GuestRecovery.ps1)에서 읽은 파일 4개의 크기와 SHA-256이 일치했다. 디렉터리를 두 번 열거해 같은 목록을 확인했고 열린 상태로 삭제한 파일은 보이지 않았다. 희소 구간 끝과 첫 데이터 바이트를 읽고 복구한 파일의 쓰기 열기가 거부되는지 확인했다.
+
+가상 디스크 누적 오류 수는 연결 직후와 분리 직전 모두 3이었고 기록량은 0바이트였다. 분리한 VHD의 GPT, 파티션, 푸터와 전체 SHA-256(`a86e42feebf4825eb6fdfb23462a4cf020d3e2a970381ba2c6c53fecc6622c34`)이 원본과 일치했다.
+
+호스트에서 `uv run --no-sync -- python -I native/tests/New-TestDisk.py --recovery --output-dir .lab/recovery`로 만든 `recovery-7.3.8.vhd`의 복사본만 연결한다. 게스트에서 `.\Test-GuestRecovery.ps1 -VMId $VMId -Letter T`를 실행한다. 분리 후 생성 명령에 `--verify-copy`와 복사본 경로를 추가해 검증한다.
+
+정상 언마운트 표시가 남은 재마운트 표본, 로그 단절과 중복 블록, 고아 목록 오류, 읽기 오류 및 재시도는 [사용자 모드 파서 시험](test_recovery.py)에서 다룬다.
+
+별도 ARM64 Linux 7.3.8 시험에서는 [16 KiB 표본](../../tests/fixtures/combined-7.3.8.txt) 사본에 일반 파일을 수정하고 새 파일을 만든 뒤 강제로 재시작했다. 사용자 모드 파서로 읽은 15개 파일의 SHA-256이 모두 Linux가 복구한 사본과 일치했다. 기존 압축·fs-verity 파일도 비교에 포함했다.
+
 ## 같은 파일에 적용한 압축과 fs-verity · 2026년 12월 15일
 
 SDK·WDK 10.0.28000.3231로 빌드한 서명 전 SYS의 SHA-256은 `9df99c59fae7b0577fd28834bc55a808c338cafcafca353ea67981f65be27e3b`이다. Windows 11 x64 게스트에서 `f2fswin.sys`에만 한 번의 부팅 동안 Driver Verifier 표준 검사를 적용했다.

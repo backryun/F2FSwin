@@ -12,7 +12,8 @@ fixture in a partitioned VHD.
 
 1. [volume.c](volume.c) checks the device length and provides the block read
    callback. [f2core.c](f2core.c) checks the superblock copies and selects
-   the newest complete checkpoint. A volume that needs recovery is rejected.
+   the newest complete checkpoint. It checks for orphaned inodes and
+   committed updates that follow the checkpoint.
 2. [path.c](path.c) resolves path components. [open.c](open.c) tracks sharing
    and handle state. The parser checks the NAT journal before looking up a node in the
    active copy of the node address table.
@@ -38,6 +39,39 @@ keeps the initial buffer and reads in 4 KiB units.
 [driver.c](driver.c) dispatches I/O requests and rejects changes to the
 volume. The parser has no block write callback. It does not apply Linux
 UIDs, GIDs, POSIX ACLs or SELinux policies.
+
+## Read-only recovery
+
+[Recovery](f2recovery.inc) builds a temporary view when mounting a
+single-device volume with segment summaries. It never frees blocks or
+writes a checkpoint. Each mount starts from the disk again.
+
+The last checkpoint can predate a remount. Even with the clean unmount
+flag set, the driver checks the next warm-node slot for a matching
+checkpoint version and CRC. For each inode the last fsync mark commits
+the preceding records for that inode. A later uncommitted update does
+not replace the committed one. New names appear after the directory's
+on-disk entries. Unlinked inodes on the orphan list stay inaccessible.
+
+Replay supports ordinary, single-link files with inline data or directly
+addressed pages, including the first two direct nodes and sparse holes.
+It requires inode checksums for logged inodes. A new block must lie in
+the unused part of a current sequential data segment. Existing blocks
+must retain their checkpoint owner and slot. The driver checks the log
+again on media verification.
+
+The view holds at most 128 records in one warm-node segment and one
+orphan block with up to 1,020 entries. Name checks are limited to 4,096
+directory scan steps in total and parents up to 256 blocks. Unsupported
+replay cases include name replacement, creation in a casefolded directory,
+indirect tree updates, external xattrs, encryption, compression and
+fs-verity. Files already in the checkpoint retain their usual read support.
+If a required update cannot be represented, mounting fails.
+
+[Linux reset images](../tests/fixtures/recovery-7.3.8.txt) cover an open
+file unlinked before the crash and a remount that left the clean flag
+set. The [parser tests](tests/test_recovery.py) compare the file list,
+sizes and hashes with Linux recovery on a separate copy.
 
 ## Packed SSA
 

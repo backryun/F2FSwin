@@ -27,9 +27,12 @@
 #define CP_UNMOUNT 0x0001u
 #define CP_ORPHANS 0x0002u
 #define CP_COMPACT 0x0004u
+#define CP_FASTBOOT 0x0020u
+#define CP_CRC_RECOVERY 0x0040u
+#define CP_NOCRC_RECOVERY 0x0200u
 #define CP_NAT_BITS 0x0080u
 #define CP_UNKNOWN 0xffff8000u
-#define CP_INVALID (CP_ORPHANS | 0x0008u | 0x0010u | 0x0800u | 0x1000u | 0x2000u | 0x4000u | CP_UNKNOWN)
+#define CP_INVALID (0x0008u | 0x0010u | 0x0800u | 0x1000u | 0x2000u | 0x4000u | CP_UNKNOWN)
 #define CP_LARGE_NAT_BITMAP 0x0400u
 #define DATA_SUMMARIES 3u
 #define NODE_SUMMARIES 3u
@@ -73,6 +76,7 @@
 #define INODE_ADVICE_ENCRYPTED 0x04u
 #define INODE_ADVICE_VERITY 0x40u
 #define FEATURE_EXTRA_ATTR 0x0008u
+#define FEATURE_INODE_CHECKSUM 0x0020u
 #define FEATURE_EXTRA_DEPENDENTS (0x0010u | 0x0020u | 0x0040u | 0x0100u | 0x2000u)
 #define FEATURE_FLEX_XATTR 0x0040u
 #define FEATURE_CASEFOLD 0x1000u
@@ -524,23 +528,23 @@ static int parse_checkpoint(F2_VOLUME *v, uint32_t address, unsigned slot)
 {
     const uint8_t *head = v->scratch[slot];
     uint32_t flags = le32(head + CP_FLAGS);
-    if ((flags & CP_INVALID) != 0 || (flags & CP_UNMOUNT) == 0)
+    if ((flags & CP_INVALID) || ((flags & CP_ORPHANS) && (flags & CP_UNMOUNT)) ||
+        ((v->features & FEATURE_RO) && !(flags & CP_UNMOUNT)))
         return F2_BAD;
 
     uint32_t summary = le32(head + CP_SUMMARY);
     uint32_t tail = le32(head + CP_BLOCKS) - 1;
     int compact = (flags & CP_COMPACT) != 0;
-    if (summary <= v->payload || summary >= tail)
+    if (summary <= v->payload || summary >= tail ||
+        ((summary > v->payload + 1) != ((flags & CP_ORPHANS) != 0)))
         return F2_BAD;
-    /* A clean checkpoint ends with three node summaries and the commit
-     * block. Before these are either three data summaries or one to two
-     * blocks of compact data summaries. */
+    /* Ordinary sync checkpoints omit the three node summaries. */
+    uint32_t nodes = (flags & (CP_UNMOUNT | CP_FASTBOOT)) ? NODE_SUMMARIES : 0;
     uint32_t summaries = tail - summary;
-    if (compact ? (summaries <= NODE_SUMMARIES ||
-                   summaries >= NODE_SUMMARIES + DATA_SUMMARIES)
-                : summaries != NODE_SUMMARIES + DATA_SUMMARIES)
+    if (compact ? (summaries <= nodes || summaries >= nodes + DATA_SUMMARIES)
+                : summaries != nodes + DATA_SUMMARIES)
         return F2_BAD;
-    int status = parse_data_segments(v, head, compact, summaries - NODE_SUMMARIES);
+    int status = parse_data_segments(v, head, compact, summaries - nodes);
     if (status != F2_OK)
         return status;
     /* NAT bits are an optional cache at the end of the checkpoint segment.
@@ -617,6 +621,7 @@ static int parse_checkpoint(F2_VOLUME *v, uint32_t address, unsigned slot)
 }
 
 static int check_ro_allocation(F2_VOLUME *v, const uint8_t *head);
+static int recover_view(F2_VOLUME *v, const uint8_t *head);
 
 int f2_mount(F2_VOLUME *v, F2_READ_BLOCK read_block, void *context, uint64_t capacity,
              F2_RESERVE reserve, F2_SCRATCH *scratch)
@@ -667,9 +672,11 @@ int f2_mount(F2_VOLUME *v, F2_READ_BLOCK read_block, void *context, uint64_t cap
         return status;
     if (v->features & FEATURE_RO) {
         status = check_ro_allocation(v, v->scratch[use_second ? CP_SECOND_PAGE : CP_FIRST_PAGE]);
-        if (status != F2_OK)
-            return status;
+    } else {
+        status = recover_view(v, v->scratch[use_second ? CP_SECOND_PAGE : CP_FIRST_PAGE]);
     }
+    if (status != F2_OK)
+        return status;
     status = f2_inode(v, 3, &v->root);
     if (status != F2_OK)
         return status;
@@ -678,8 +685,7 @@ int f2_mount(F2_VOLUME *v, F2_READ_BLOCK read_block, void *context, uint64_t cap
     return v->root.unsupported ? F2_UNSUPPORTED : F2_OK;
 }
 
-static int map_node(F2_VOLUME *v, uint32_t nid, uint32_t owner, uint32_t node_offset,
-    unsigned slot, uint32_t *block, uint8_t *version)
+static int checkpoint_nat(F2_VOLUME *v, uint32_t nid, uint32_t *ino, uint32_t *block, uint8_t *version)
 {
     if (!valid_nid(v, nid))
         return F2_BAD;
@@ -714,14 +720,65 @@ static int map_node(F2_VOLUME *v, uint32_t nid, uint32_t owner, uint32_t node_of
         found_owner = le32(entry + 1);
         address = le32(entry + 5);
     }
-    if (found_owner != owner)
-        return F2_BAD;
-    int status = check_live_block(v, address, 1);
-    if (status != F2_OK)
-        return status;
+    *ino = found_owner;
+    *block = address;
+    *version = nat_version;
+    return F2_OK;
+}
+
+static int is_orphan(const F2_VOLUME *v, uint32_t ino)
+{
+    for (uint32_t i = 0; i < v->recovery.orphan_count; ++i)
+        if (v->recovery.orphan[i] == ino) return 1;
+    return 0;
+}
+
+static const F2_LOG_NODE *replayed(const F2_VOLUME *v, uint32_t nid)
+{
+    for (uint32_t i = 0; i < v->recovery.count; ++i) {
+        const F2_LOG_NODE *record = &v->recovery.log[i];
+        if (record->selected && record->nid == nid) return record;
+    }
+    return NULL;
+}
+
+/* A free slot at checkpoint time can only belong to the single validated
+ * log record and address index that claimed it during replay. */
+static uint32_t *recovery_owner(F2_VOLUME *v, uint32_t address)
+{
+    if (!v->recovery.count || !is_main(v, address)) return NULL;
+    uint32_t relative = address - v->main_blk;
+    for (unsigned i = 0; i < DATA_SUMMARIES; ++i) {
+        if (v->current_data[i].segment == relative / BLOCKS_PER_SEGMENT)
+            return &v->recovery.owner[i][relative % BLOCKS_PER_SEGMENT];
+    }
+    return NULL;
+}
+
+static int map_node(F2_VOLUME *v, uint32_t nid, uint32_t owner, uint32_t node_offset,
+    unsigned slot, uint32_t *block, uint8_t *version)
+{
+    if (is_orphan(v, owner)) return F2_BAD;
+    uint32_t address, found_owner;
+    uint8_t nat_version;
+    int status;
+    const F2_LOG_NODE *record = replayed(v, nid);
+    if (record) {
+        address = record->block;
+        found_owner = record->ino;
+        nat_version = record->version;
+    } else {
+        status = checkpoint_nat(v, nid, &found_owner, &address, &nat_version);
+        if (status != F2_OK) return status;
+        status = check_live_block(v, address, 1);
+        if (status != F2_OK) return status;
+    }
+    if (found_owner != owner) return F2_BAD;
     status = load_page(v, address, slot);
     if (status != F2_OK)
         return status;
+    if (record && crc32(SUPER_MAGIC, v->scratch[slot], v->block_size) != record->crc)
+        return F2_BAD;
     const uint8_t *footer = v->scratch[slot] + NODE_FOOTER(v);
     if (le32(footer) != nid || le32(footer + 4) != owner || le32(footer + 8) >> 3 != node_offset)
         return F2_BAD;
@@ -743,14 +800,11 @@ static uint64_t external_slots(const F2_VOLUME *v, uint32_t direct)
     return (uint64_t)direct * (2u + 2u * POINTERS(v) + POINTERS(v) * POINTERS(v));
 }
 
-int f2_inode(F2_VOLUME *v, uint32_t ino, F2_NODE *out)
+static int parse_inode(F2_VOLUME *v, uint32_t ino, uint32_t address, const uint8_t *p,
+                       int orphan, F2_NODE *out)
 {
     F2_NODE node = {0};
-    int status = map_node(v, ino, ino, 0, INODE_PAGE, &node.block, NULL);
-    if (status != F2_OK)
-        return status;
-
-    const uint8_t *p = v->scratch[INODE_PAGE];
+    node.block = address;
     uint8_t flags = p[3];
     uint32_t xattr_nid = le32(p + 76);
     if (le64(p + 24) == 0 || xattr_nid == ino || (xattr_nid != 0 && !valid_nid(v, xattr_nid)))
@@ -765,7 +819,7 @@ int f2_inode(F2_VOLUME *v, uint32_t ino, F2_NODE *out)
     }
     if ((v->features & FEATURE_FLEX_XATTR) != 0 && extra == 0)
         return F2_BAD;
-    if ((v->features & 0x20) != 0 && extra >= 12) {
+    if ((v->features & FEATURE_INODE_CHECKSUM) != 0 && extra >= 12) {
         static const uint8_t zero[4] = {0};
         uint32_t crc = crc32(v->seed, p + NODE_FOOTER(v) + 4, 4);
         crc = crc32(crc, p + 68, 4);
@@ -784,7 +838,7 @@ int f2_inode(F2_VOLUME *v, uint32_t ino, F2_NODE *out)
     default: node.kind = F2_SPECIAL; break;
     }
     node.links = le32(p + 12);
-    if (node.links == 0 || (node.kind == F2_DIR && node.links == 1))
+    if ((node.links == 0) != orphan || (node.kind == F2_DIR && node.links == 1))
         return F2_BAD;
     node.unsupported = (p[2] & INODE_ADVICE_ENCRYPTED) != 0 ||
         node.kind == F2_SPECIAL;
@@ -862,6 +916,14 @@ int f2_inode(F2_VOLUME *v, uint32_t ino, F2_NODE *out)
     node.birth = (v->features & 0x100) != 0 && extra >= 24 ? timestamp(p + 372) : node.ctime;
     *out = node;
     return F2_OK;
+}
+
+int f2_inode(F2_VOLUME *v, uint32_t ino, F2_NODE *out)
+{
+    uint32_t address;
+    int status = map_node(v, ino, ino, 0, INODE_PAGE, &address, NULL);
+    if (status != F2_OK) return status;
+    return parse_inode(v, ino, address, v->scratch[INODE_PAGE], 0, out);
 }
 
 /* mkfs -O ro has no SSA. Even current summary entries can contain stale
@@ -1216,6 +1278,15 @@ static int address_for_page(F2_VOLUME *v, const F2_NODE *node, uint8_t inode_ver
         return F2_OK;
     }
     if (block != 0) {
+        uint32_t *claim = recovery_owner(v, block);
+        if (claim && *claim) {
+            const F2_LOG_NODE *r = &v->recovery.log[(*claim >> 16) - 1];
+            if (r->nid != parent_nid || r->ino != node->ino ||
+                (*claim & 0xffffu) != parent_offset || r->version != parent_version)
+                return F2_BAD;
+            *address = block;
+            return F2_OK;
+        }
         int status = check_live_block(v, block, 0);
         if (status != F2_OK)
             return status;
@@ -1611,7 +1682,7 @@ int f2_next(F2_VOLUME *v, const F2_NODE *dir, uint64_t *cursor, F2_ENTRY *out)
                     return F2_BAD;
             }
             uint32_t ino = le32(record + 4);
-            if (!valid_nid(v, ino) || ino == dir->ino)
+            if (!valid_nid(v, ino) || ino == dir->ino || is_orphan(v, ino))
                 return F2_BAD;
 
             out->ino = ino;
@@ -1622,5 +1693,29 @@ int f2_next(F2_VOLUME *v, const F2_NODE *dir, uint64_t *cursor, F2_ENTRY *out)
             return F2_OK;
         }
     }
+    /* Append newly committed names after all physical directory slots.
+     * The cursor remains monotonic even for holes and skipped log records. */
+    uint64_t base = count * slots;
+    for (uint32_t i = 0; i < v->recovery.count; ++i) {
+        const F2_LOG_NODE *r = &v->recovery.log[i];
+        if (!r->dentry || r->parent != dir->ino || base + i < position)
+            continue;
+        uint32_t address;
+        status = map_node(v, r->ino, r->ino, 0, NODE_PAGE, &address, NULL);
+        if (status != F2_OK) return status;
+        const uint8_t *p = v->scratch[NODE_PAGE];
+        uint32_t length = le32(p + 88);
+        if (address != r->block || length == 0 || length > 255 || le32(p + 84) != dir->ino)
+            return F2_BAD;
+        out->ino = r->ino;
+        out->length = (uint16_t)length;
+        memcpy(out->name, p + 92, length);
+        out->name[length] = 0;
+        *cursor = base + i + 1;
+        return F2_OK;
+    }
     return F2_END;
 }
+
+/* Uses this translation unit's private NAT, SIT, inode and directory helpers. */
+#include "f2recovery.inc"

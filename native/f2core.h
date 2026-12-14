@@ -64,6 +64,24 @@ typedef struct {
     uint8_t page[F2_CACHE_PAGES][F2_MAX_BLOCK];
 } F2_SCRATCH;
 
+/* Bounded replay state, copied with the volume on media verification.
+ * A record identifies a pinned page on the read-only device, not a buffer
+ * in the scratch cache shared with a candidate mount. */
+#define F2_LOG_NODES 128u
+#define F2_ORPHANS 1020u
+typedef struct {
+    uint32_t block, nid, ino, flags, crc, parent;
+    uint8_t version, selected, created, dentry;
+} F2_LOG_NODE;
+
+typedef struct {
+    uint32_t count, orphan_count;
+    F2_LOG_NODE log[F2_LOG_NODES];
+    uint32_t orphan[F2_ORPHANS];
+    /* One 1-based log index and one slot number per new data block. */
+    uint32_t owner[3][512];
+} F2_RECOVERY;
+
 typedef struct {
     F2_READ_BLOCK read_block;
     F2_RESERVE reserve; /* Shared by the RO mount check, decompression and verified reads. */
@@ -91,6 +109,7 @@ typedef struct {
     uint32_t decoded_ino, decoded_block, decoded_pages, decoded_mode;
     F2_READ_BLOCKS read_blocks; /* Install after a successful mount. */
     F2_HASH hash;
+    F2_RECOVERY recovery;
 } F2_VOLUME;
 
 typedef struct {
