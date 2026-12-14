@@ -45,6 +45,8 @@ class Node(c.Structure):
         ("compression", c.c_uint32),
         ("cluster_pages", c.c_uint32),
         ("casefold", c.c_uint32),
+        ("xattr_words", c.c_uint32),
+        ("xattr_nid", c.c_uint32),
     ]
 
 

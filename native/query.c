@@ -227,8 +227,14 @@ F2QueryFile(F2_VCB *v, F2_CCB *ccb, PFILE_OBJECT file, FILE_INFORMATION_CLASS ty
         break;
     }
     case FileEaInformation: {
-        F2_FIXED(FILE_EA_INFORMATION, out);
+        if (size < sizeof(FILE_EA_INFORMATION)) return STATUS_INFO_LENGTH_MISMATCH;
+        PFILE_EA_INFORMATION out = buffer;
         out->EaSize = 0;
+        if (!ccb->Volume) {
+            NTSTATUS status = F2EaSize(v, node, &out->EaSize);
+            if (!NT_SUCCESS(status)) return status;
+        }
+        *written = sizeof(*out);
         break;
     }
     case FileModeInformation: {
@@ -265,6 +271,10 @@ F2QueryFile(F2_VCB *v, F2_CCB *ccb, PFILE_OBJECT file, FILE_INFORMATION_CLASS ty
     }
     case FileAllInformation: {
         F2_TAIL(FILE_ALL_INFORMATION, out, NameInformation.FileName);
+        if (!ccb->Volume) {
+            NTSTATUS status = F2EaSize(v, node, &out->EaInformation.EaSize);
+            if (!NT_SUCCESS(status)) return status;
+        }
         out->BasicInformation = basic;
         out->StandardInformation = standard;
         out->InternalInformation.IndexNumber.QuadPart = fileId;
@@ -403,7 +413,7 @@ F2QueryVolume(F2_VCB *v, FS_INFORMATION_CLASS type, PVOID buffer, ULONG size, PU
         F2_TAIL(FILE_FS_ATTRIBUTE_INFORMATION, out, FileSystemName);
         out->FileSystemAttributes = FILE_CASE_SENSITIVE_SEARCH | FILE_CASE_PRESERVED_NAMES |
                                     FILE_UNICODE_ON_DISK | FILE_READ_ONLY_VOLUME | FILE_SUPPORTS_HARD_LINKS |
-                                    FILE_SUPPORTS_REPARSE_POINTS;
+                                    FILE_SUPPORTS_REPARSE_POINTS | FILE_SUPPORTS_EXTENDED_ATTRIBUTES;
         out->MaximumComponentNameLength = F2_NAME_MAX;
         out->FileSystemNameLength = fileSystemName.Length;
         return CopyName(out, header, size, fileSystemName.Buffer, fileSystemName.Length, written);
@@ -466,7 +476,7 @@ static const F2_DIR_FORMAT DirectoryFormats[] = {
 
 static void
 DirectoryHeader(const F2_DIR_FORMAT *format, PUCHAR target, const F2_NODE *node, ULONG index,
-                ULONG nameBytes, BOOLEAN linkDirectory)
+                ULONG nameBytes, BOOLEAN linkDirectory, ULONG eaSize)
 {
     RtlZeroMemory(target, format->NameOffset);
     if (format->Type == FileNamesInformation) {
@@ -487,6 +497,8 @@ DirectoryHeader(const F2_DIR_FORMAT *format, PUCHAR target, const F2_NODE *node,
         row->AllocationSize.QuadPart = AllocationSize(node);
         row->FileAttributes = basic.FileAttributes;
         if (linkDirectory) row->FileAttributes |= FILE_ATTRIBUTE_DIRECTORY;
+        if (format->Type != FileDirectoryInformation)
+            ((PFILE_FULL_DIR_INFORMATION)target)->EaSize = eaSize;
         if (node->kind == F2_SYMLINK && format->Type != FileDirectoryInformation) {
             /* Older FULL and BOTH records use EaSize for the reparse tag.
              * All six extended layouts have a dedicated field. */
@@ -693,6 +705,7 @@ F2QueryDirectory(F2_VCB *v, F2_CCB *ccb, PIO_STACK_LOCATION stack,
             break;
         }
 
+        ULONG eaSize = 0;
         if (format->Type != FileNamesInformation) {
             code = f2_inode(&v->Fs, entry.ino, &node);
             if (code != F2_OK) {
@@ -701,6 +714,16 @@ F2QueryDirectory(F2_VCB *v, F2_CCB *ccb, PIO_STACK_LOCATION stack,
             }
             if (node.kind == F2_SYMLINK && !node.unsupported) {
                 status = F2LinkDirectory(v, ccb, &node, &linkDirectory);
+                if (!NT_SUCCESS(status)) {
+                    if (*written != 0) status = STATUS_SUCCESS;
+                    break;
+                }
+            }
+            if (format->Type != FileDirectoryInformation) {
+                status = F2EaSize(v, &node, &eaSize);
+                /* A malformed optional attribute stream must not hide later
+                 * children. Explicit EA queries still report corruption. */
+                if (status == STATUS_FILE_CORRUPT_ERROR) status = STATUS_SUCCESS;
                 if (!NT_SUCCESS(status)) {
                     if (*written != 0) status = STATUS_SUCCESS;
                     break;
@@ -715,7 +738,7 @@ F2QueryDirectory(F2_VCB *v, F2_CCB *ccb, PIO_STACK_LOCATION stack,
             *(PULONG)((PUCHAR)buffer + previous) = (ULONG)(current - previous);
         }
         DirectoryHeader(format, (PUCHAR)buffer + current, &node,
-                         candidate <= MAXULONG ? (ULONG)candidate : 0, name.Length, linkDirectory);
+                         candidate <= MAXULONG ? (ULONG)candidate : 0, name.Length, linkDirectory, eaSize);
         status = CopyName((PUCHAR)buffer + current, format->NameOffset, size - (ULONG)current,
                           name.Buffer, name.Length, &recordBytes);
         *written = current + recordBytes;

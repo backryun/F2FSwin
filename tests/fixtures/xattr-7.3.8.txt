@@ -1,0 +1,66 @@
+SPDX-License-Identifier: GPL-3.0-only
+
+xattr-7.3.8.img.gz
+
+Alpine Linux 7.3.8-0-virt in QEMU wrote this 128 MiB F2FS volume using
+f2fs-tools 1.16.0, with label F2FS-XATTR and flexible inline xattrs.
+A separate boot attached the image read-only, mounted it with
+ro,norecovery, and used getfattr to verify every name and value. It
+also verified that plain.txt had no xattrs and checked each file hash.
+
+Every regular file contains the ASCII string "F2FS xattr 7.3.8: "
+followed by its name and a line feed.
+
+Path          Attribute                Value
+inline.txt    user.note                "inline note"
+inline.txt    user.empty               zero bytes
+inline.txt    user.binary              bytes 41 00 ff 7f
+inline.txt    trusted.note             "trusted note"
+mixed.txt     user.tiny                "first"
+mixed.txt     user.span                3072 bytes, byte i = (37*i+11) & 255
+mixed.txt     user.tail                "after external value"
+mixed.txt     user.Case                "uppercase"
+mixed.txt     user.case                "lowercase"
+mixed.txt     user. + 250 lowercase n  "long name"
+mixed.txt     user. + 249 lowercase m  "long visible"
+external.txt  user.note                "external note"
+folder        user.note                "directory note"
+
+The manifest lists each inode's attributes in their on-disk order.
+Long names contain no spaces. The two long names have total lengths
+of 255 and 254 bytes, including the "user." prefix.
+
+The generator traced the Linux inode numbers through the active NAT
+and checked the node footers, raw entries, and concatenated values.
+Inodes 5 (inline.txt) and 4 (folder) have 200 bytes of inline xattr
+space and no external node. Inode 6 (mixed.txt) has 200 bytes inline
+followed by external node 7. The first 152 bytes of user.span are
+inline. Its remaining 2920 bytes and each later entry are external.
+Inode 8 (plain.txt) has 200 zero bytes inline and no external node.
+Inode 9 (external.txt) uses external node 10 with no inline xattr
+space.
+
+Raw image SHA-256 before and after the Linux read-only boot
+009cb2c301eafe81f97ab131530431b5b9fd6f6a9adda9f239d0ed5b3b43d0be
+
+Gzip archive SHA-256
+d15001f5ad410b6df666c884e8c21df574937b35b7544cca3ff5d5f2f004df69
+
+File SHA-256
+b30f97171e3648b96bc2fbcbb1a98eb5f61cef35f317d411f61dbbdca4326a62  inline.txt
+ace47eb0ffd0fc927689fbecc332085cabcdfff82d78a6467640c0f778488eab  mixed.txt
+5b1444dac723a48a19e8ee707ef212291e7110bb3bce194ea5b7b30e23608b71  plain.txt
+a2464896923f13af694f477f56b6927915d42e47b45a9985cdc34d0a238d3905  external.txt
+
+To regenerate from the repository root in PowerShell, set $runtime to
+the directory containing linux-virt-7.3.8-r0.apk, busybox-static.apk,
+and qemu/qemu-system-x86_64.exe. Set $tools to the directory containing
+the six Alpine APKs in TOOL_APKS in native/tests/make_lz4_fixture.py.
+Set $attr to the directory containing attr-2.5.2-r2.apk and
+libattr-2.5.2-r2.apk from the Alpine v3.23 main x86_64 repository.
+
+uv run --no-project -- python -I -B native/tests/make_xattr_fixture.py --runtime $runtime --tools $tools --attr-tools $attr --workdir .lab/xattr-rebuild
+
+The work directory contains the raw image, gzip archive, file hashes,
+and logs from both boots. The generator prints the xattr value hashes.
+The image UUID and timestamps can differ between runs.

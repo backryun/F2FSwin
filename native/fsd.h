@@ -39,6 +39,7 @@ typedef struct _F2_CCB {
     BOOLEAN ThroughLink;
     UNICODE_STRING Pattern; /* owned, or empty for match-all */
     uint64_t Cursor;
+    ULONG EaCursor; /* Number of visible attributes already returned. */
     ACCESS_MASK Access;
 } F2_CCB;
 
@@ -68,6 +69,7 @@ typedef struct _F2_VCB {
     ULONGLONG Capacity;
     BOOLEAN Verifying;
     BOOLEAN Retiring;
+    UCHAR Xattrs[F2_XATTR_MAX]; /* Private to the operation holding Gate. */
     F2_VOLUME Fs;
 } F2_VCB;
 
@@ -88,6 +90,9 @@ NTSTATUS F2GetReparse(F2_CCB *c, PVOID buffer, ULONG size, PULONG_PTR written);
 PSECTION_OBJECT_POINTERS F2ReleaseFile(F2_VCB *v, PFILE_OBJECT file, BOOLEAN close);
 VOID F2Unlock(F2_VCB *v);
 NTSTATUS F2DecodeName(const F2_ENTRY *entry, UNICODE_STRING *name); /* caller supplies buffer */
+NTSTATUS F2EaSize(F2_VCB *v, const F2_NODE *node, PULONG size);
+NTSTATUS F2QueryEa(F2_VCB *v, F2_CCB *ccb, UCHAR flags, ULONG index,
+                   PFILE_GET_EA_INFORMATION list, ULONG listSize, PVOID buffer, ULONG size, PULONG_PTR written);
 NTSTATUS F2QueryFile(F2_VCB *v, F2_CCB *ccb, PFILE_OBJECT file, FILE_INFORMATION_CLASS type,
                      PVOID buffer, ULONG size, PULONG_PTR written);
 NTSTATUS F2QueryVolume(F2_VCB *v, FS_INFORMATION_CLASS type, PVOID buffer, ULONG size,

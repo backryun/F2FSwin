@@ -38,7 +38,31 @@ typedef struct {
     PMDL Owned;
     PVOID Data;
     ULONG Length;
+    PFILE_GET_EA_INFORMATION EaList;
 } OUTPUT;
+
+/* Snapshot the optional list before taking Gate. The I/O manager normally
+ * supplies a captured buffer. A neither-I/O caller can also pass user memory. */
+static NTSTATUS CaptureEaList(PIRP irp, PIO_STACK_LOCATION sp, OUTPUT *out)
+{
+    ULONG length = sp->Parameters.QueryEa.EaListLength;
+    PVOID source = sp->Parameters.QueryEa.EaList;
+    if (!length) return STATUS_SUCCESS;
+    if (!source || length > 65536) return STATUS_EA_LIST_INCONSISTENT;
+    out->EaList = ExAllocatePool2(POOL_FLAG_NON_PAGED, length, F2_TAG);
+    if (!out->EaList) return STATUS_INSUFFICIENT_RESOURCES;
+    __try {
+        if ((ULONG_PTR)source <= (ULONG_PTR)MmHighestUserAddress) {
+            if (IoGetRequestorProcess(irp) != PsGetCurrentProcess()) return STATUS_INVALID_USER_BUFFER;
+            ProbeForRead(source, length, 1);
+        }
+        RtlCopyMemory(out->EaList, source, length);
+    } __except (FsRtlIsNtstatusExpected(GetExceptionCode()) ?
+                EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+        return STATUS_INVALID_USER_BUFFER;
+    }
+    return STATUS_SUCCESS;
+}
 
 static NTSTATUS MapOutput(PIRP irp, PIO_STACK_LOCATION sp, OUTPUT *out)
 {
@@ -51,6 +75,13 @@ static NTSTATUS MapOutput(PIRP irp, PIO_STACK_LOCATION sp, OUTPUT *out)
         if (sp->MinorFunction != IRP_MN_QUERY_DIRECTORY) return STATUS_NOT_SUPPORTED;
         out->Length = sp->Parameters.QueryDirectory.Length;
         break;
+    case IRP_MJ_QUERY_EA: {
+        NTSTATUS status = CaptureEaList(irp, sp, out);
+        if (!NT_SUCCESS(status)) return status;
+        out->Length = sp->Parameters.QueryEa.Length;
+        if (!out->Length) return STATUS_BUFFER_TOO_SMALL;
+        break;
+    }
     case IRP_MJ_QUERY_INFORMATION:
         out->Length = sp->Parameters.QueryFile.Length;
         out->Data = irp->AssociatedIrp.SystemBuffer;
@@ -327,7 +358,8 @@ static NTSTATUS VolumeRequest(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp,
     case IRP_MJ_SET_QUOTA:
         return STATUS_MEDIA_WRITE_PROTECTED;
     case IRP_MJ_QUERY_EA:
-        return STATUS_EAS_NOT_SUPPORTED;
+        return F2QueryEa(v, c, sp->Flags, sp->Parameters.QueryEa.EaIndex, out->EaList,
+                         sp->Parameters.QueryEa.EaListLength, out->Data, out->Length, written);
     default:
         return STATUS_INVALID_DEVICE_REQUEST;
     }
@@ -377,6 +409,7 @@ static NTSTATUS DispatchVolume(PDEVICE_OBJECT device, PIRP irp, PIO_STACK_LOCATI
         else if (event == FSRTL_VOLUME_DISMOUNT && !NT_SUCCESS(status))
             (void)FsRtlNotifyVolumeEvent(sp->FileObject, FSRTL_VOLUME_DISMOUNT_FAILED);
     }
+    if (out.EaList) ExFreePoolWithTag(out.EaList, F2_TAG);
     if (out.Owned) {
         MmUnlockPages(out.Owned);
         IoFreeMdl(out.Owned);

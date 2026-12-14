@@ -118,11 +118,32 @@ int f2_next(F2_VOLUME *v, const F2_NODE *dir, uint64_t *cursor, F2_ENTRY *out)
     return F2_OK;
 }
 
+static BOOLEAN EaMode;
+static int EaError;
+
+int f2_xattrs(F2_VOLUME *v, const F2_NODE *node, uint8_t *storage, uint32_t capacity, uint32_t *used)
+{
+    static const UCHAR records[] = {
+        1,2,3,0,'a','1','x',0,'z',0,0,0,
+        4,3,1,0,'a','1','b','!', /* private namespace */
+        1,1,0,0,'A',0,0,0,
+        1,8,4,0,'~','/',0xc3,0xa9,'.','_','-','0','l','a','s','t'
+    };
+    UNREFERENCED_PARAMETER(v);
+    Check(EaMode && node->ino == 10 && capacity >= sizeof(records));
+    *used = 0;
+    if (EaError) return EaError;
+    memcpy(storage, records, sizeof(records));
+    *used = sizeof(records);
+    return F2_OK;
+}
+
 int f2_inode(F2_VOLUME *v, uint32_t ino, F2_NODE *out)
 {
     UNREFERENCED_PARAMETER(v);
     memset(out, 0, sizeof(*out));
     out->ino = ino;
+    if (EaMode && ino == 10) out->xattr_words = 50;
     if (TestLinks) {
         if (ino == LINK_ROOT) {
             out->kind = F2_DIR;
@@ -415,7 +436,7 @@ static void Attributes(void)
     Check(F2QueryVolume(&volume, FileFsAttributeInformation, output, sizeof(output), &written) == STATUS_SUCCESS);
     CheckName(L"F2FS", fs->FileSystemName, fs->FileSystemNameLength);
     ULONG required = FILE_READ_ONLY_VOLUME | FILE_CASE_SENSITIVE_SEARCH |
-                     FILE_SUPPORTS_HARD_LINKS | FILE_SUPPORTS_REPARSE_POINTS;
+                     FILE_SUPPORTS_HARD_LINKS | FILE_SUPPORTS_REPARSE_POINTS | FILE_SUPPORTS_EXTENDED_ATTRIBUTES;
     Check((fs->FileSystemAttributes & required) == required);
     Check((fs->FileSystemAttributes & FILE_PERSISTENT_ACLS) == 0);
 
@@ -683,6 +704,133 @@ static void Casefold(void)
     puts("PASS WDK casefold lookup, preserved spelling, relative and absolute link targets, and directory queries.");
 }
 
+static NTSTATUS EaQuery(UCHAR flags, ULONG index, PVOID list, ULONG listSize, ULONG size)
+{
+    memset(output, 0xAA, sizeof(output));
+    written = MAXULONG;
+    NTSTATUS status = F2QueryEa(&volume, &ccb, flags, index, list, listSize, output, size, &written);
+    Check(written <= size);
+    for (ULONG i = size; i < sizeof(output); ++i) Check(output[i] == 0xAA);
+    return status;
+}
+
+static ULONG RequestEa(PUCHAR p, const char *name, BOOLEAN more)
+{
+    ULONG len = (ULONG)strlen(name);
+    PFILE_GET_EA_INFORMATION row = (PFILE_GET_EA_INFORMATION)p;
+    ULONG bytes = FIELD_OFFSET(FILE_GET_EA_INFORMATION, EaName) + len + 1;
+    row->NextEntryOffset = more ? (bytes + 3) & ~3u : 0;
+    row->EaNameLength = (UCHAR)len;
+    memcpy(row->EaName, name, len + 1);
+    return more ? row->NextEntryOffset : bytes;
+}
+
+static void EaRow(ULONG offset, ULONG delta, const char *name, const char *value, USHORT bytes)
+{
+    PFILE_FULL_EA_INFORMATION row = (PFILE_FULL_EA_INFORMATION)(output + offset);
+    ULONG size = (ULONG)(FIELD_OFFSET(FILE_FULL_EA_INFORMATION, EaName) + strlen(name) + 1 + bytes);
+    Check(offset + size <= written && row->NextEntryOffset == delta && row->Flags == 0);
+    Check(row->EaNameLength == strlen(name) && !strcmp(row->EaName, name));
+    Check(row->EaValueLength == bytes && !memcmp(row->EaName + row->EaNameLength + 1, value, bytes));
+    if (delta) {
+        Check(delta == ((size + 3) & ~3u));
+        for (ULONG i = size; i < delta; ++i) Check(output[offset + i] == 0);
+    } else Check(offset + size == written);
+}
+
+static void ExtendedAttributes(void)
+{
+    DECLSPEC_ALIGN(4) UCHAR list[512] = {0};
+    ULONG n, len;
+    EaMode = TRUE;
+    Handle();
+    Check(f2_inode(&volume.Fs, 10, &fcb.Node) == F2_OK);
+    Check(EaQuery(0, 0, NULL, 0, 200) == STATUS_ACCESS_DENIED && !written);
+    ccb.Access |= FILE_READ_EA;
+    /* 19, 17 and 34 bytes, with a 4-byte-aligned size reported for each. */
+    Check(F2QueryFile(&volume, &ccb, &file, FileEaInformation, output, sizeof(output), &written) == STATUS_SUCCESS);
+    Check(((PFILE_EA_INFORMATION)output)->EaSize == 76);
+    Check(F2QueryFile(&volume, &ccb, &file, FileAllInformation, output, sizeof(output), &written) == STATUS_SUCCESS);
+    Check(((PFILE_ALL_INFORMATION)output)->EaInformation.EaSize == 76);
+    Check(EaQuery(0, 0, NULL, 0, 18) == STATUS_BUFFER_TOO_SMALL && !written && !ccb.EaCursor);
+    Check(EaQuery(0, 0, NULL, 0, 19) == STATUS_BUFFER_OVERFLOW && ccb.EaCursor == 1);
+    EaRow(0, 0, "USER.A1", "x\0z", 3);
+    Check(EaQuery(SL_RETURN_SINGLE_ENTRY, 0, NULL, 0, 100) == STATUS_SUCCESS && ccb.EaCursor == 2);
+    EaRow(0, 0, "USER.~41", "", 0);
+    Check(EaQuery(0, 0, NULL, 0, 100) == STATUS_SUCCESS && ccb.EaCursor == 3);
+    EaRow(0, 0, "USER.~7E~2F~C3~A9._-0", "last", 4);
+    Check(EaQuery(0, 0, NULL, 0, 100) == STATUS_NO_MORE_EAS && !written);
+    Check(EaQuery(SL_RESTART_SCAN, 0, NULL, 0, 74) == STATUS_SUCCESS && written == 74);
+    EaRow(0, 20, "USER.A1", "x\0z", 3);
+    EaRow(20, 20, "USER.~41", "", 0);
+    EaRow(40, 0, "USER.~7E~2F~C3~A9._-0", "last", 4);
+    Check(EaQuery(SL_INDEX_SPECIFIED, 0, NULL, 0, 100) == STATUS_NONEXISTENT_EA_ENTRY);
+    Check(EaQuery(SL_INDEX_SPECIFIED, 4, NULL, 0, 100) == STATUS_NO_MORE_EAS);
+    Check(EaQuery(SL_INDEX_SPECIFIED, 5, NULL, 0, 100) == STATUS_NONEXISTENT_EA_ENTRY);
+    Check(EaQuery(SL_INDEX_SPECIFIED | SL_RETURN_SINGLE_ENTRY | SL_RESTART_SCAN, 2, NULL, 0, 100) == STATUS_SUCCESS);
+    EaRow(0, 0, "USER.~41", "", 0);
+
+    n = RequestEa(list, "absent", TRUE);
+    n += RequestEa(list + n, "user.a1", TRUE);
+    n += RequestEa(list + n, "UsER.A1", FALSE);
+    Check(EaQuery(SL_INDEX_SPECIFIED, 99, list, n, 100) == STATUS_SUCCESS && ccb.EaCursor == 2);
+    EaRow(0, 16, "ABSENT", "", 0);
+    EaRow(16, 0, "USER.A1", "x\0z", 3);
+    Check(EaQuery(0, 0, list, n, 19) == STATUS_BUFFER_OVERFLOW && written == 0 && ccb.EaCursor == 2);
+    for (ULONG j = 0; j < 19; ++j) Check(output[j] == 0xAA);
+    Check(EaQuery(SL_RETURN_SINGLE_ENTRY, 0, list, n, 15) == STATUS_SUCCESS);
+    EaRow(0, 0, "ABSENT", "", 0);
+    Check(EaQuery(0, 0, list, n - 1, 100) == STATUS_EA_LIST_INCONSISTENT && !written);
+    ((PFILE_GET_EA_INFORMATION)list)->NextEntryOffset = 6;
+    Check(EaQuery(0, 0, list, n, 100) == STATUS_EA_LIST_INCONSISTENT);
+    ((PFILE_GET_EA_INFORMATION)list)->NextEntryOffset = MAXULONG;
+    Check(EaQuery(0, 0, list, n, 100) == STATUS_EA_LIST_INCONSISTENT);
+    len = RequestEa(list, "bad:name", FALSE);
+    Check(EaQuery(0, 0, list, len, 100) == STATUS_INVALID_EA_NAME);
+    list[len - 1] = '!';
+    Check(EaQuery(0, 0, list, len, 100) == STATUS_EA_LIST_INCONSISTENT);
+    /* A full 64 KiB list with a late match, many duplicates and two
+     * different names ("A_" and "B@") in the same hash bucket. */
+    DECLSPEC_ALIGN(4) static UCHAR large[65536];
+    ULONG end = 0;
+    while (end < sizeof(large) - 16)
+        end += RequestEa(large + end, end ? "B@" : "A_", TRUE);
+    end += RequestEa(large + end, "USER.A1", FALSE);
+    Check(EaQuery(0, 0, large, sizeof(large), 100) == STATUS_SUCCESS);
+    EaRow(0, 12, "A_", "", 0);
+    EaRow(12, 12, "B@", "", 0);
+    EaRow(24, 0, "USER.A1", "x\0z", 3);
+    Check(EaQuery(0, 0, large, end - 1, 100) == STATUS_EA_LIST_INCONSISTENT);
+    Check(EaQuery(0, 0, large, sizeof(large) + 1, 100) == STATUS_EA_LIST_INCONSISTENT);
+    Check(EaQuery(0, 0, NULL, 0, 100) == STATUS_SUCCESS);
+    EaRow(0, 0, "USER.~7E~2F~C3~A9._-0", "last", 4);
+    fcb.Node.xattr_words = 0;
+    Check(EaQuery(SL_RESTART_SCAN, 0, NULL, 0, 100) == STATUS_NO_EAS_ON_FILE);
+    fcb.Node.xattr_words = 1;
+    EaError = F2_BAD;
+    Check(EaQuery(0, 0, NULL, 0, 100) == STATUS_FILE_CORRUPT_ERROR && !written);
+    EaError = F2_IO;
+    Check(F2QueryFile(&volume, &ccb, &file, FileAllInformation, output, sizeof(output), &written) ==
+          STATUS_IO_DEVICE_ERROR && !written);
+    fcb.Node.kind = F2_DIR;
+    fcb.Node.xattr_words = 0;
+    Handle();
+    EaError = F2_BAD;
+    Check(RunQ(FileFullDirectoryInformation, 0, sizeof(output), NULL) == STATUS_SUCCESS);
+    Check(((PFILE_FULL_DIR_INFORMATION)output)->NextEntryOffset && !((PFILE_FULL_DIR_INFORMATION)output)->EaSize);
+    EaError = F2_IO;
+    Handle();
+    Check(RunQ(FileFullDirectoryInformation, SL_RETURN_SINGLE_ENTRY, sizeof(output), NULL) == STATUS_IO_DEVICE_ERROR);
+    EaError = F2_OK;
+    Handle();
+    Check(RunQ(FileIdExtdDirectoryInformation, SL_RETURN_SINGLE_ENTRY, sizeof(output), NULL) == STATUS_SUCCESS);
+    Check(((PFILE_ID_EXTD_DIR_INFORMATION)output)->EaSize == 76);
+    EaMode = FALSE;
+    Handle();
+    Check(allocations == 0);
+    puts("PASS WDK EA visibility, escaping, list validation, aligned sizes, continuation, indexing and errors.");
+}
+
 int main(void)
 {
     volume.Target = &disk;
@@ -693,6 +841,7 @@ int main(void)
     Attributes();
     Paths();
     Casefold();
+    ExtendedAttributes();
     puts("PASS  WDK query object and NTDLL string routines. UTF-8, name filtering, directory flags, case, pagination, boundary lengths, SEH and file/volume attributes.");
     return 0;
 }

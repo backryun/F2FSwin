@@ -15,6 +15,7 @@
 #define F2_NO_MEMORY 7
 #define F2_MAX_READ_BLOCKS 32u
 #define F2_MAX_CLUSTER_PAGES 256u
+#define F2_XATTR_MAX 8192u
 #define F2_WORKSPACE_LIMIT (2u * F2_MAX_CLUSTER_PAGES * F2_BLOCK + 256u * 1024u)
 #define F2_FILE 1u
 #define F2_DIR 2u
@@ -43,6 +44,7 @@ typedef struct {
     uint32_t compression; /* Parser-private mode. Zero for ordinary files. */
     uint32_t cluster_pages; /* Zero or a power of two from 4 through 256. */
     uint32_t casefold; /* Only a directory can apply folding to its children. */
+    uint32_t xattr_words, xattr_nid;
 } F2_NODE;
 
 typedef struct {
@@ -81,6 +83,9 @@ typedef struct {
 
 int f2_mount(F2_VOLUME *v, F2_READ_BLOCK read_block, void *context, uint64_t capacity);
 int f2_inode(F2_VOLUME *v, uint32_t ino, F2_NODE *out);
+/* Read raw, aligned xattr entries with no header or terminator. Supply
+ * F2_XATTR_MAX bytes of caller-owned scratch and discard it on error. */
+int f2_xattrs(F2_VOLUME *v, const F2_NODE *node, uint8_t *storage, uint32_t capacity, uint32_t *used);
 /* Return the raw path bytes without a terminator. On error *done is zero. */
 int f2_readlink(F2_VOLUME *v, const F2_NODE *node, uint8_t *out, uint32_t capacity, uint32_t *done);
 int f2_read(F2_VOLUME *v, const F2_NODE *node, uint64_t offset, uint8_t *out, uint32_t length, uint32_t *done);

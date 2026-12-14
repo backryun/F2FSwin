@@ -26,6 +26,9 @@ Hard links share a file ID. F2FSwin follows symbolic links within the
 mounted volume. An absolute target such as `/data.bin` starts at the root
 of that volume. Link targets use exact spelling outside `+F` directories.
 
+Windows applications can read Linux `user.*` [extended attributes](native/README.md#extended-attributes)
+on files and directories. For example, `user.note` appears as `USER.NOTE`.
+
 F2FSwin cannot open encrypted files or files protected by fs-verity.
 Directory listings may omit names that
 Windows cannot represent. The [F2FS feature table](docs/linux-7.3.8/features.md)

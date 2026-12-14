@@ -6,6 +6,7 @@ param(
     [string]$Letter = 'R',
     [Parameter(ParameterSetName='Bulk')][switch]$Bulk,
     [Parameter(ParameterSetName='Casefold')][switch]$Casefold,
+    [Parameter(ParameterSetName='Xattr')][switch]$Xattr,
     [Parameter(ParameterSetName='Links')][switch]$Links,
     [Parameter(ParameterSetName='Control')][switch]$WritableBacking,
     [Parameter(ParameterSetName='Clusters')][switch]$Clusters,
@@ -39,6 +40,10 @@ if ($Bulk) {
     $diskId = [guid]'75563867-da13-4f09-bdcc-0a32b7799d7f'
     $partId = [guid]'a64d6dd7-9273-4d71-9b60-4966bdc885a4'
     $writeProbe = 'plain\control.txt'
+} elseif ($Xattr) {
+    $diskId = [guid]'075bc3e3-1080-4cfb-ab4e-cce035ab48ad'
+    $partId = [guid]'cad72fb5-9165-4448-bb08-6e7ccaa725cc'
+    $writeProbe = 'plain.txt'
 } elseif ($Links) {
     $diskId = [guid]'7bf6d25e-4808-4106-8d0c-7d2e61b95137'
     $partId = [guid]'aad0b984-5ab6-48ca-9f82-58d6c3fb518d'

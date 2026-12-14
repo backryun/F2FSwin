@@ -2,6 +2,31 @@
 
 시험 결과의 SHA-256과 수치는 각 절에 명시된 당시 빌드를 기준으로 한다.
 
+## 확장 속성 읽기 · 2026년 12월 14일
+
+Windows 11 x64 게스트에서 `f2fswin.sys`에만 Driver Verifier 표준 검사를 한 번의 부팅 동안 적용했다. SDK·WDK 10.0.28000.3231로 빌드한 서명 전 SYS의 SHA-256은 `501ea69a97c7db5d9af82bc6aa7979545da9a56c6c2c4bbaa65faa812ec121a9`이다.
+
+[Linux 7.3.8 표본](../../tests/fixtures/xattr-7.3.8.txt)에는 인라인, 외부 노드 전용, 두 영역을 함께 쓰는 파일과 디렉터리가 있다. [파서 시험](test_xattr.py)에서 속성 13개를 확인했다. Windows에서 [게스트 시험](Test-GuestXattr.ps1)을 10회 실행해 공개 대상 11개의 이름과 값을 매번 대조했다. `trusted.note`와 이름 길이가 255바이트인 항목은 열거되지 않았다. 254바이트 이름은 지정 조회도 통과했다.
+
+- `fsutil file queryea T:\inline.txt`로 `USER.NOTE`, 길이 0의 `USER.EMPTY`, 값이 `41 00 ff 7f`인 `USER.BINARY`를 확인했다.
+- `NtQueryEaFile`로 이름 지정, 중복·누락 이름, 단일 항목, 짧은 버퍼, 인덱스와 핸들별 이어 읽기를 검사했다. `FILE_WRITE_EA`를 요청한 열기는 거부됐다.
+- 매회 파일 4개의 본문을 확인하고 `mixed.txt`를 NTFS로 복사했다. 복사본에서도 본문과 EA 6개가 일치했다. 여기에는 인라인 152바이트와 외부 2,920바이트에 걸친 `USER.SPAN`이 포함된다.
+
+Hyper-V 가상 디스크의 누적 오류 수는 연결 직후와 분리 직전 모두 3이었고 기록량은 0바이트였다. 분리 후 GPT, 파티션과 푸터를 검증했다. 전체 VHD의 SHA-256은 원본과 같은 `714e3c76907382846f569c32e99e894d0c1f331aa64d6701a526a0e0b3a1a126`이었다.
+
+호스트에서 새 디렉터리에 시험용 디스크를 만들고 복사본만 게스트에 연결한다.
+
+```powershell
+uv run --no-project -- python -I native/tests/New-TestDisk.py --xattr --output-dir .lab/xattr
+Copy-Item -LiteralPath .lab/xattr/xattr-7.3.8.vhd -Destination .lab/xattr/trial.vhd
+```
+
+게스트에서 드라이버를 시작하고 `Test-GuestMount.ps1`과 같은 폴더에서 `.\Test-GuestXattr.ps1 -VMId $VMId -Letter T`를 실행한다. `$VMId`는 시험 VM의 GUID다. 디스크를 분리하고 호스트에서 아래 명령으로 원본과 비교한다.
+
+```powershell
+uv run --no-project -- python -I native/tests/New-TestDisk.py --xattr --output-dir .lab/xattr --verify-copy .lab/xattr/trial.vhd
+```
+
 ## 디렉터리별 Unicode 12.1 이름 조회 · 2026년 12월 14일
 
 Windows 11 x64 게스트에서 `f2fswin.sys`에만 Driver Verifier 표준 검사를 한 번의 부팅 동안 적용했다. SDK·WDK 10.0.28000.3231로 빌드한 서명 전 SYS의 SHA-256은 `7c040fdc44612a3a695f967f22c1dcc8e70c78245ae3aa1db596d076eb95bdc3`이다.

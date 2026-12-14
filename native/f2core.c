@@ -54,8 +54,14 @@
 #define INODE_NIDS (NODE_FOOTER - 20u)
 #define INODE_MIN_EXTRA 4u
 #define INODE_MAX_EXTRA 36u
+#define INODE_FLAG_INLINE_XATTR 0x01u
 #define INODE_MIN_XATTR_WORDS 6u
 #define INODE_MAX_XATTR_WORDS ((INODE_NIDS - INODE_ADDR_START - INODE_MAX_EXTRA - 4u - 40u) / 4u)
+#define XATTR_NODE_OFFSET 0x1fffffffu
+#define XATTR_MAGIC 0xf2f52011u
+#define XATTR_HEADER_SIZE 24u
+#define XATTR_ENTRY_HEADER_SIZE 4u
+#define XATTR_MAX_REFS 1024u
 #define INODE_FLAG_EXTRA 0x20u
 #define INODE_ADVICE_ENCRYPTED 0x04u
 #define INODE_ADVICE_VERITY 0x40u
@@ -94,6 +100,8 @@ enum {
 _Static_assert(sizeof(F2_VOLUME) <= 55u * 1024u, "volume storage exceeds budget");
 _Static_assert(sizeof(((F2_VOLUME *)0)->sit_journal[0].record) == SIT_RECORD_SIZE,
     "wrong SIT journal record storage");
+_Static_assert(INODE_MAX_XATTR_WORDS * 4u + NODE_FOOTER <= F2_XATTR_MAX,
+    "insufficient xattr storage");
 
 static uint16_t le16(const uint8_t *p)
 {
@@ -710,7 +718,7 @@ int f2_inode(F2_VOLUME *v, uint32_t ino, F2_NODE *out)
     if ((v->features & FEATURE_FLEX_XATTR) != 0) {
         xattr_words = le16(p + INODE_ADDR_START + 2);
         if (xattr_words > INODE_MAX_XATTR_WORDS ||
-            ((flags & 1) != 0 && xattr_words < INODE_MIN_XATTR_WORDS))
+            ((flags & INODE_FLAG_INLINE_XATTR) != 0 && xattr_words < INODE_MIN_XATTR_WORDS))
             return F2_BAD;
     } else {
         xattr_words = (flags & 5) != 0 ? 50u : 0u;
@@ -718,6 +726,8 @@ int f2_inode(F2_VOLUME *v, uint32_t ino, F2_NODE *out)
     if (xattr_words >= words)
         return F2_BAD;
     node.addresses = words - xattr_words;
+    node.xattr_words = (flags & INODE_FLAG_INLINE_XATTR) != 0 ? xattr_words : 0;
+    node.xattr_nid = xattr_nid;
     node.size = le64(p + 16);
     /* A directory can carry an inheritance flag without compressed data. */
     uint32_t attributes = le32(p + 80);
@@ -768,6 +778,84 @@ int f2_inode(F2_VOLUME *v, uint32_t ino, F2_NODE *out)
     node.mtime = timestamp(p + 48);
     node.birth = (v->features & 0x100) != 0 && extra >= 24 ? timestamp(p + 372) : node.ctime;
     *out = node;
+    return F2_OK;
+}
+
+static uint32_t xattr_entry_size(const uint8_t *entry)
+{
+    uint32_t payload = (uint32_t)entry[1] + le16(entry + 2);
+    return (XATTR_ENTRY_HEADER_SIZE + payload + 3u) & ~3u;
+}
+
+int f2_xattrs(F2_VOLUME *v, const F2_NODE *node, uint8_t *storage, uint32_t capacity, uint32_t *used)
+{
+    *used = 0;
+    if (!node->xattr_words && !node->xattr_nid)
+        return F2_OK;
+    if (node->xattr_words > INODE_MAX_XATTR_WORDS)
+        return F2_BAD;
+    uint32_t inline_bytes = node->xattr_words * 4u;
+    uint32_t size = inline_bytes + (node->xattr_nid ? NODE_FOOTER : 0u);
+    if (!storage || capacity < size)
+        return F2_NO_MEMORY;
+    if (size < XATTR_HEADER_SIZE)
+        return F2_BAD;
+
+    F2_NODE current;
+    int status = f2_inode(v, node->ino, &current);
+    if (status != F2_OK)
+        return status;
+    if (current.block != node->block || current.xattr_nid != node->xattr_nid ||
+        current.xattr_words != node->xattr_words)
+        return F2_BAD;
+    if (inline_bytes)
+        memcpy(storage, v->scratch[INODE_PAGE] + INODE_NIDS - inline_bytes, inline_bytes);
+    if (node->xattr_nid) {
+        uint32_t address;
+        status = map_node(v, node->xattr_nid, node->ino, XATTR_NODE_OFFSET, NODE_PAGE, &address, NULL);
+        if (status != F2_OK)
+            return status;
+        memcpy(storage + inline_bytes, v->scratch[NODE_PAGE], NODE_FOOTER);
+    }
+
+    if (le32(storage) != XATTR_MAGIC) {
+        /* A freshly allocated inline region can still be entirely zero. */
+        if (node->xattr_nid)
+            return F2_BAD;
+        for (uint32_t i = 0; i < size; ++i)
+            if (storage[i] != 0)
+                return F2_BAD;
+        return F2_OK;
+    }
+    uint32_t refs = le32(storage + 4);
+    if (!refs || refs > XATTR_MAX_REFS)
+        return F2_BAD;
+
+    uint32_t pos = XATTR_HEADER_SIZE;
+    /* When the last record exactly fills the region the implied terminator
+     * follows the last on-disk byte. All other positions are 4-byte aligned. */
+    while (pos < size) {
+        const uint8_t *entry = storage + pos;
+        if (le32(entry) == 0)
+            break;
+        uint32_t length = xattr_entry_size(entry);
+        if (entry[0] == 0 || length > size - pos)
+            return F2_BAD;
+        for (uint32_t i = 0; i < entry[1]; ++i)
+            if (!entry[XATTR_ENTRY_HEADER_SIZE + i])
+                return F2_BAD;
+        for (uint32_t prior = XATTR_HEADER_SIZE; prior < pos;) {
+            const uint8_t *other = storage + prior;
+            if (other[0] == entry[0] && other[1] == entry[1] &&
+                memcmp(other + XATTR_ENTRY_HEADER_SIZE, entry + XATTR_ENTRY_HEADER_SIZE, entry[1]) == 0)
+                return F2_BAD;
+            prior += xattr_entry_size(other);
+        }
+        pos += length;
+    }
+
+    *used = pos - XATTR_HEADER_SIZE;
+    memmove(storage, storage + XATTR_HEADER_SIZE, *used);
     return F2_OK;
 }
 

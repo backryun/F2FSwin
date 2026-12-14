@@ -16,7 +16,7 @@
 | S04 | 00008 | EXTRA_ATTR | inode 주소 영역 앞부분에 추가 필드 | 처리. 4바이트 단위 오프셋을 modern과 journal에서 검증 |
 | S05 | 00010 | PRJQUOTA | 파일별 프로젝트 ID와 할당량 | 허용. ID 및 한도는 Windows로 변환하지 않음 |
 | S06 | 00020 | INODE_CHKSUM | UUID, inode 번호 및 세대를 포함한 inode CRC | 처리. 정상 및 CRC 변조 검증 |
-| S07 | 00040 | FLEXIBLE_INLINE_XATTR | inode별 인라인 xattr 공간 | 처리. 실제 데이터의 시작·끝을 계산. 속성 값 자체의 조회는 미구현 |
+| S07 | 00040 | FLEXIBLE_INLINE_XATTR | inode별 인라인 xattr 공간 | 처리. 파일 데이터의 경계를 계산하고 인라인·외부 노드의 확장 속성 이름과 값을 읽는다. [Windows EA](../../native/README.md#extended-attributes)로는 `user.*`만 조회 가능 |
 | S08 | 00080 | QUOTA_INO | 할당량을 숨은 inode에 저장 | 허용. 할당량 파일 관리 제외 |
 | S09 | 00100 | INODE_CRTIME | 생성 시각 확장 | 처리. 생성 시각이 없으면 메타데이터 변경 시각으로 대체. 현재 초 단위 |
 | S10 | 00200 | LOST_FOUND | 복구용 디렉터리 | 허용. 기존 항목 열거만 가능. 고아 파일 복구 제외 |

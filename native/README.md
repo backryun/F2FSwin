@@ -87,6 +87,34 @@ Opening the target normally still works.
 The [parser tests](tests/test_links.py) and [Windows guest tests](tests/Test-GuestLinks.ps1)
 use the same [Linux 7.3.8 image](../tests/fixtures/links-7.3.8.txt).
 
+## Extended attributes
+
+Open a file or directory with `FILE_READ_EA` to query its Linux `user.*`
+attributes. [ea.c](ea.c) handles named lookups and enumeration through
+[IRP_MJ_QUERY_EA](https://learn.microsoft.com/en-us/windows-hardware/drivers/ifs/irp-mj-query-ea).
+Each handle has an independent cursor. A short enumeration returns only
+whole entries. Named requests preserve input order and return a zero-length
+value for a missing name. Enumerate to distinguish an empty value from
+a missing attribute. Writes are denied.
+
+Windows EA names are case-insensitive. F2FSwin starts each name with
+`USER.`, converts lowercase ASCII letters to uppercase and keeps digits,
+periods, underscores and hyphens. It writes every other byte as `~HH`
+using two hexadecimal digits. Thus `user.case` becomes `USER.CASE`,
+`user.Case` becomes `USER.~43ASE` and a literal tilde becomes `~7E`.
+Names that exceed the [254-byte limit](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fscc/0eb94f48-6aac-41df-a878-79f4dcfd8989)
+after encoding are omitted. Values are binary and can include NUL bytes.
+
+[f2_xattrs](f2core.c) joins the inline region and external node before
+validating the header and entries. A single name or value can cross the
+boundary. Only namespace 1 is visible through Windows EAs. ACLs and
+private attributes remain internal. A corrupt attribute stream reports
+an error on explicit queries. Directory enumeration reports an EA size
+of zero for that entry so other files remain visible.
+
+The [parser tests](tests/test_xattr.py) and [Windows guest tests](tests/Test-GuestXattr.ps1)
+share a [Linux 7.3.8 volume](../tests/fixtures/xattr-7.3.8.txt).
+
 ## Cancellation and dismount
 
 Requests on one volume are serialized. The parser checks for cancellation
