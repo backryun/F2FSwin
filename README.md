@@ -15,8 +15,8 @@ segment. Unmount the volume cleanly on Linux first. The driver refuses to
 mount a volume that needs roll-forward recovery or orphan cleanup.
 
 The driver reads regular files, including inline data and sparse files.
-Compressed files can use LZ4, LZ4HC or Zstandard with clusters from 16 KiB
-to 1 MiB. LZO and LZO-RLE are unsupported.
+Compressed files can use LZO, LZO-RLE, LZ4, LZ4HC or Zstandard with
+clusters from 16 KiB to 1 MiB.
 
 Hard links share a file ID. F2FSwin follows symbolic links within the
 mounted volume. An absolute target such as `/data.bin` starts at the root
@@ -66,9 +66,10 @@ mounting a disposable virtual disk.
 F2FSwin is licensed under the [GNU General Public License, version 3 only](LICENSE)
 (`GPL-3.0-only`).
 
-The driver includes [LZ4](native/vendor/lz4/LICENSE) under BSD-2-Clause and
-[Zstandard](native/vendor/zstd/LICENSE) under BSD-3-Clause. The build copies
-all three license texts to `artifacts/native/licenses/`. When distributing
+The driver includes [LZ4](native/vendor/lz4/LICENSE) under BSD-2-Clause,
+[Zstandard](native/vendor/zstd/LICENSE) under BSD-3-Clause and a
+[modified miniLZO](native/vendor/minilzo/README.md) under GPL-2.0-or-later.
+The build copies the license texts to `artifacts/native/licenses/`. When distributing
 the driver, include these notices and provide the corresponding source for
 that build as required by GPLv3.
 

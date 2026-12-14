@@ -85,12 +85,18 @@ The parser handles clusters of 4, 8, 16, 32, 64, 128 or 256 pages. A page
 is 4 KiB. The volume caches the last decoded cluster so that short reads
 within it do not repeat the decompression work.
 
+[f2lzo.c](f2lzo.c) uses the safe LZO1X decoder from
+[miniLZO 2.10](vendor/minilzo/README.md) with a local extension for
+LZO-RLE zero runs. Both codecs require a compression level of zero.
+The stream selects the encoding. The decoder rejects unknown versions,
+noncanonical end markers and extra bytes after the end of a block.
+
 [f2lz4.c](f2lz4.c) calls the [upstream LZ4 decoder](vendor/lz4/README.md)
 for LZ4 and LZ4HC. It also rejects zero match offsets and a nonzero low
 nibble in the last token.
 
 [f2zstd.c](f2zstd.c) accepts a single [Zstandard](vendor/zstd/README.md)
-frame without a dictionary. The window must fit the cluster. Both decoders
+frame without a dictionary. The window must fit the cluster. All decoders
 must produce exactly one cluster. The driver checks the compressed payload
 checksum when the file supplies one.
 
@@ -119,10 +125,24 @@ chunk and counts both requests and blocks. Pass `--single-block` to disable
 batching for comparison. See the [Hyper-V guide](tests/HyperV.md) for
 fixture generation, timings and test conditions.
 
-[Cluster tests](tests/test_clusters.py) read across cluster boundaries,
+[LZO tests](tests/test_lzo.py) exercise individual instructions and read
+[Linux LZO and LZO-RLE files](../tests/fixtures/lzo-7.3.8.txt), including
+a cluster of zeroes, mixed storage and data with a valid checksum but an
+invalid stream. [Cluster tests](tests/test_clusters.py) read across cluster boundaries,
 exercise cache replacement and retry after a failed read. Separate
 [LZ4](tests/test_lz4_reference.py) and [Zstandard](tests/test_zstd_reference.py)
 tests compare the output with independent user-mode libraries.
+
+For an optional [LZO1X comparison](tests/test_lzo_reference.py), generate
+a new archive on 64-bit Linux with liblzo2 2.10, then replay it on Windows
+after running `Run-CoreTests.ps1`. Both commands below use the same checkout.
+They require `uv` on both systems. The reference library covers LZO1X.
+The LZO-RLE tests use the Linux file system image.
+
+```powershell
+wsl.exe --exec uv run --no-project -- python -I native/tests/test_lzo_reference.py .lab/lzo.json.gz --generate
+uv run --no-project -- python -I native/tests/test_lzo_reference.py .lab/lzo.json.gz --replay .lab/native_tests/f2core-tests.dll
+```
 
 ### Windows 11 guest results
 

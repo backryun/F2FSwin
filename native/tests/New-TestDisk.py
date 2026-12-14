@@ -97,6 +97,16 @@ LZ4_READ_ONLY = DiskLayout(
     UUID("0d6dd4fc-4caa-4ff5-ae3e-a380c5dc190d"),
     GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
 )
+LZO_READ_ONLY = DiskLayout(
+    "lzo-7.3.8",
+    Fixture(FIXTURES / "lzo-7.3.8.img.gz",
+            "93e49bbd418684e89c9ef48c44df47cf04d935f1f323788d8000999237293400",
+            "F2FS LZO"),
+    UUID("9a790742-0c44-412d-9cc1-e6e3e0ba1cbd"),
+    UUID("93c57e6d-4ece-4b10-954e-12eabc310819"),
+    UUID("43fb31ca-f309-46af-b87c-b4824e75addf"),
+    GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
+)
 LZ4_BAD_HEADERS = DiskLayout(
     "lz4-bad-headers",
     Fixture(LZ4_READ_ONLY.fixture.path,
@@ -371,6 +381,8 @@ def main():
                          help="Create a read-only Linux 7.3.8 disk with hard and symbolic links.")
     options.add_argument("--lz4", dest="layout", action="store_const", const=LZ4_READ_ONLY,
                          help="Create a read-only Linux 7.3.8 LZ4 test disk.")
+    options.add_argument("--lzo", dest="layout", action="store_const", const=LZO_READ_ONLY,
+                         help="Create a read-only Linux 7.3.8 LZO and LZO-RLE test disk.")
     options.add_argument("--lz4-bad-headers", dest="layout", action="store_const", const=LZ4_BAD_HEADERS,
                          help="Dedicated negative test with bad cluster CRC and length on a new disk.")
     options.add_argument("--clusters", dest="layout", action="store_const", const=CLUSTERS,

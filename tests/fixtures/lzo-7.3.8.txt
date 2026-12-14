@@ -1,0 +1,54 @@
+SPDX-License-Identifier: GPL-3.0-only
+
+lzo-7.3.8.img.gz
+
+This 128 MiB volume was formatted as F2FS-LZO with f2fs-tools 1.16.0.
+Alpine Linux 7.3.8-0-virt wrote the files in QEMU. A second QEMU boot
+attached the image read-only and mounted it with ro,norecovery. Linux
+verified every file's SHA-256, and the on-disk inode lengths matched the
+generated payloads.
+
+File            Bytes    Codec  Cluster  CRC  Compressed  Ordinary
+lzo-2.cmp         49955  LZO     16 KiB  yes           2         2
+lzo-8.cmp       1048576  LZO      1 MiB   no           1         0
+lzorle-2.cmp      16384  LZO-RLE  16 KiB   no           1         0
+lzorle-8.cmp    3146531  LZO-RLE   1 MiB  yes           2         2
+rle-zero.cmp      16384  LZO-RLE  16 KiB  yes           1         0
+tiny.txt             46  Ordinary
+
+For each mixed file, the order is compressed, ordinary, compressed, and
+one ordinary 803-byte tail. The lzorle-8.cmp file uses a direct node for
+the tail. Inode inspection verified the compressed headers and checksums.
+Each LZO-RLE file's first stream is version 1. The first zero-run
+instruction in rle-zero.cmp represents 2,051 zero bytes.
+
+SHA-256 of the raw image before and after read-only verification
+93e49bbd418684e89c9ef48c44df47cf04d935f1f323788d8000999237293400
+
+SHA-256 of the gzip archive
+0980bad0514b168aab2786c5c17ba2d462ada06db32d18ccf1ab3dea6bae13ca
+
+SHA-256 of the file contents
+28524c168c345c944599a5d691a556badb3e13272409ce56f87502f927fdcee9  lzo-2.cmp
+67a07043ef7c3170b690106d93e8f8ab2c815a15588a32d9d9236e0a42940063  lzo-8.cmp
+4d75a13934288d52b118602eb62d64bc4277992ac9709cfa80ea508ee6891bd2  lzorle-2.cmp
+ea73646ceebfbbb4c581316719ddf29bf48c8d3728d69bfdb5def7acf430d503  lzorle-8.cmp
+4fe7b59af6de3b665b67788cc2f99892ab827efae3a467342b3bb4e3bc8e5bfe  rle-zero.cmp
+b4ef91e3ddde411bf29cc346a22786b7a9763ceb57a6396145d445bc0ec1f591  tiny.txt
+
+SHA-256 of the Alpine runtime inputs
+b01c5edf1c31e7083e477d10347d02f57f9c252ddddfb50c18476caea61f9e30  linux-virt-7.3.8-r0.apk
+cdae11b1caaa204b398d735e159020e8a4d0387a43bf39315454b95d2b3ed0ca  vmlinuz-virt
+e2a8dd5f0d83411b35cb0d6940e160d43060e8687379757ef9f7ad610955f99b  busybox-static.apk
+7415717fd66e6af108291f09d2d4aaefd8c411e2cf87988a3f3458e3e9999c22  f2fs-tools-1.16.0-r4.apk
+
+To regenerate from the repository root in PowerShell, set $runtime to
+the directory containing the kernel APK, BusyBox APK and
+qemu/qemu-system-x86_64.exe. Set $tools to the directory containing the
+Alpine APKs listed by TOOL_APKS in native/tests/make_lz4_fixture.py.
+
+uv run --no-project -- python -I -B native/tests/make_lzo_fixture.py --runtime $runtime --tools $tools --workdir .lab/lzo-rebuild
+
+The new work directory contains the raw image, gzip archive, reference
+SHA-256 manifest, layout checks and both QEMU console logs. A regenerated
+volume has a new UUID and timestamps, so its image SHA-256 can differ.

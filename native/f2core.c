@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 #include "f2core.h"
 #include "f2lz4.h"
+#include "f2lzo.h"
 #include "f2zstd.h"
 #include <string.h>
 
@@ -65,11 +66,15 @@
 #define INODE_COMPRESS 0x0004u
 #define INODE_NOCOMPRESS 0x0400u
 #define COMPRESS_ADDR (UINT32_MAX - 1u)
+#define CODEC_LZO 0u
 #define CODEC_LZ4 1u
 #define CODEC_ZSTD 2u
+#define CODEC_LZORLE 3u
 #define MODE_LZ4 1u
 #define MODE_CHECKSUM 2u
 #define MODE_ZSTD 4u
+#define MODE_LZO 8u
+#define MODE_LZORLE 16u
 #define CLUSTER_HEADER 24u
 #define POINTERS (NODE_FOOTER / 4u)
 #define DIRENT_SIZE 11u
@@ -725,6 +730,10 @@ int f2_inode(F2_VOLUME *v, uint32_t ino, F2_NODE *out)
                 node.compression = MODE_LZ4;
             else if (p[392] == CODEC_ZSTD && level <= 22)
                 node.compression = MODE_ZSTD;
+            else if (p[392] == CODEC_LZO && !level)
+                node.compression = MODE_LZO;
+            else if (p[392] == CODEC_LZORLE && !level)
+                node.compression = MODE_LZORLE;
             else
                 node.unsupported = 1;
             if ((p[394] & ~1u) != 0)
@@ -910,6 +919,8 @@ static int read_cluster(F2_VOLUME *v, const F2_NODE *node, uint8_t version, F2_P
     if (node->compression & MODE_ZSTD)
         valid = v->decode_zstd(packed + CLUSTER_HEADER, length, plain, output_size,
             packed + buffers, context_size);
+    else if (node->compression & (MODE_LZO | MODE_LZORLE))
+        valid = f2_lzo_decode(packed + CLUSTER_HEADER, length, plain, output_size);
     else
         valid = f2_lz4_decode(packed + CLUSTER_HEADER, length, plain, output_size);
     if (valid != 1)
@@ -929,10 +940,13 @@ static int read_cluster(F2_VOLUME *v, const F2_NODE *node, uint8_t version, F2_P
 static int load_inode_page(F2_VOLUME *v, const F2_NODE *node, uint8_t *version)
 {
     uint32_t pages = node->cluster_pages;
-    if (pages && (pages < 4 || pages > F2_MAX_CLUSTER_PAGES || (pages & (pages - 1u)) ||
-        node->kind != F2_FILE || node->inline_data || node->addresses % pages != 0 ||
-        !(node->compression & (MODE_LZ4 | MODE_ZSTD))))
-        return F2_BAD;
+    if (pages) {
+        uint32_t codec = node->compression & ~MODE_CHECKSUM;
+        if (pages < 4 || pages > F2_MAX_CLUSTER_PAGES || (pages & (pages - 1u)) ||
+            node->kind != F2_FILE || node->inline_data || node->addresses % pages != 0 ||
+            (codec != MODE_LZ4 && codec != MODE_ZSTD && codec != MODE_LZO && codec != MODE_LZORLE))
+            return F2_BAD;
+    }
     if (!is_main(v, node->block) || node->data_start < INODE_ADDR_START ||
         node->data_start > INODE_NIDS || (!pages && !node->addresses) ||
         node->addresses > (INODE_NIDS - node->data_start) / 4)

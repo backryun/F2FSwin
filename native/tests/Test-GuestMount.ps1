@@ -14,6 +14,7 @@ param(
     [Parameter(ParameterSetName='BadLz4Tokens')][switch]$BadLz4Tokens,
     [Parameter(ParameterSetName='Lz4BadHeaders')][switch]$Lz4BadHeaders,
     [Parameter(ParameterSetName='Lz4')][switch]$Lz4,
+    [Parameter(ParameterSetName='Lzo')][switch]$Lzo,
     [Parameter(ParameterSetName='Sample')][switch]$Sample
 )
 $ErrorActionPreference = 'Stop'
@@ -62,6 +63,9 @@ if ($Bulk) {
 } elseif ($Lz4) {
     $diskId = [guid]'f44a63bd-26ab-4918-be54-0d84fe36d7dc'
     $partId = [guid]'4d00cbf4-529f-4a8c-a3ca-63190b48d317'
+} elseif ($Lzo) {
+    $diskId = [guid]'9a790742-0c44-412d-9cc1-e6e3e0ba1cbd'
+    $partId = [guid]'93c57e6d-4ece-4b10-954e-12eabc310819'
 } elseif ($WritableBacking) {
     $diskId = [guid]'09f9339e-0e98-49c0-af3d-ff80e7fce1bb'
     $partId = [guid]'96c310cc-2cfb-401c-85b4-e953d30ffe08'

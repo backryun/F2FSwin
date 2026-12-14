@@ -2,6 +2,29 @@
 
 시험 결과의 SHA-256과 수치는 각 절에 명시된 당시 빌드를 기준으로 한다.
 
+## LZO와 LZO-RLE · 2026년 12월 14일
+
+Windows 11 x64 게스트에서 `f2fswin.sys`에만 Driver Verifier 표준 검사를 한 번의 부팅 동안 적용했다. SDK·WDK 10.0.28000.3231로 빌드한 서명 전 SYS의 SHA-256은 `ae1739ccc1a3a0b4fab0c5f99701d4c7fdb8a9eb5ff1ff224765949181ddc49a`이다.
+
+[Linux 7.3.8 표본](../../tests/fixtures/lzo-7.3.8.txt)의 압축 파일 5개와 일반 파일 1개를 [게스트 시험](Test-GuestLzo.ps1)으로 읽었다. 두 코덱 모두 16 KiB와 1 MiB 클러스터, 체크섬 유무, 압축 구간과 일반 구간이 섞인 파일을 포함한다. `rle-zero.cmp`는 첫 번째 0 반복 명령 하나로 2,051바이트를 복원하는 LZO-RLE 표본이다.
+
+같은 마운트에서 10회 실행했다. 매회 6개 파일의 전체 4,277,876바이트를 읽어 Linux SHA-256과 대조하고, 별도 핸들로 블록·클러스터 경계와 파일 끝을 포함한 28개 위치를 확인했다. 매회 해시와 부분 읽기 결과가 일치했고 모든 압축 파일에서 쓰기용 열기가 거부됐다.
+
+호스트에서 새 디렉터리에 시험용 디스크를 생성하고 복사본만 게스트에 연결한다.
+
+```powershell
+uv run --no-project -- python -I native/tests/New-TestDisk.py --lzo --output-dir .lab/lzo
+Copy-Item -LiteralPath .lab/lzo/lzo-7.3.8.vhd -Destination .lab/lzo/trial.vhd
+```
+
+게스트에서 드라이버를 시작한 후 `Test-GuestMount.ps1`과 같은 폴더의 `.\Test-GuestLzo.ps1 -VMId $VMId -Letter T`를 실행한다. `$VMId`는 호스트에서 확인한 시험 VM의 GUID다. 디스크를 분리하고 호스트에서 다음 명령으로 원본과 비교한다.
+
+```powershell
+uv run --no-project -- python -I native/tests/New-TestDisk.py --lzo --output-dir .lab/lzo --verify-copy .lab/lzo/trial.vhd
+```
+
+Hyper-V가 기록한 해당 VHD 쓰기 바이트는 0이었다. 오류 카운터는 연결 직후와 분리 직전 모두 3이었다. GPT, 파티션, VHD 푸터와 전체 SHA-256(`6490fcd735cb75a98e7208ce7474fad5345e1b93420e29c8b62397070020d932`)이 원본과 일치했다.
+
 ## 하드 링크와 심볼릭 링크 · 2026년 12월 14일
 
 Windows 11 x64 게스트에서 `f2fswin.sys`에만 Driver Verifier 표준 검사를 한 번의 부팅 동안 적용했다. SDK·WDK 10.0.28000.3231로 빌드한 서명 전 SYS의 SHA-256은 `f66c08f0a44490131367c4664bd42686a0182b5886d8d5d8a333809736dc9d4f`이다.

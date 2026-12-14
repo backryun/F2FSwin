@@ -137,7 +137,7 @@ def check_clusters(dll, raw, node, unchecked, expected):
 
 
 def check_inode(dll, raw, node):
-    for offset, fmt, value in ((392, "B", 0), (392, "B", 3), (392, "B", 255),
+    for offset, fmt, value in ((392, "B", 4), (392, "B", 255),
                                (395, "B", 1), (395, "B", 2), (395, "B", 17),
                                (394, "B", 3), (395, "B", 255), (2, "B", 4), (2, "B", 64)):
         image = Image(raw)
