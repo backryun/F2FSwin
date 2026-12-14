@@ -2,8 +2,8 @@
 
 [Build and test instructions](../README.md#build) · [F2FS disk layout](../docs/linux-7.3.8/disk.md) · [Hyper-V tests](tests/HyperV.md)
 
-Windows must expose the partition as a local volume. The Windows service is
-named `F2fsRo`. The driver reports the file system name `F2FS`.
+Windows must expose the partition as a local volume. The [`F2FSwin` service](f2fswin.inf)
+loads `f2fswin.sys` on demand. The driver reports the file system name `F2FS`.
 It does not parse a partition table, attach a raw image or assign a drive
 letter. For VM tests, [New-TestDisk.py](tests/New-TestDisk.py) wraps a
 fixture in a partitioned VHD.

@@ -18,7 +18,7 @@ Set-StrictMode -Version 2
 if ($Letter -cnotmatch '^[D-Z]$') { throw 'Use a single uppercase drive letter from D through Z.' }
 $guest = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Virtual Machine\Guest\Parameters'
 if (!$VMId -or $VMId -eq [guid]::Empty -or [guid]$guest.VirtualMachineId -ne $VMId) { throw 'Wrong guest.' }
-if ((Get-CimInstance Win32_SystemDriver -Filter "Name='F2fsRo'").State -ne 'Running') { throw 'F2fsRo is not running.' }
+if ((Get-CimInstance Win32_SystemDriver -Filter "Name='F2FSwin'").State -ne 'Running') { throw 'F2FSwin is not running.' }
 $diskId = [guid]'28b3f4d5-fc78-4d7a-8a5f-7c4283f90de5'
 $partId = [guid]'cb075c11-9f57-44bb-8f53-c0aa7f6c204c'
 $writeProbe = 'tiny.txt'

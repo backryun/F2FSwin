@@ -5,32 +5,32 @@ Class = System
 ClassGuid = {4d36e97d-e325-11ce-bfc1-08002be10318}
 Provider = %Provider%
 DriverVer = 12/13/2026,0.2.0.0
-CatalogFile = F2fsRo.cat
+CatalogFile = f2fswin.cat
 PnpLockdown = 1
 
 [DestinationDirs]
-F2fsRo.CopyFiles = 13
+F2FSwin.CopyFiles = 13
 
 [DefaultInstall.NTamd64]
-CopyFiles = F2fsRo.CopyFiles
+CopyFiles = F2FSwin.CopyFiles
 
 [DefaultInstall.NTamd64.Services]
-AddService = F2fsRo,0x00000000,F2fsRo.Service
+AddService = F2FSwin,0x00000000,F2FSwin.Service
 
-[F2fsRo.Service]
+[F2FSwin.Service]
 DisplayName = %ServiceName%
 Description = %ServiceDescription%
 ServiceType = 2
 StartType = 3
 ErrorControl = 1
-ServiceBinary = %13%\F2fsRo.sys
+ServiceBinary = %13%\f2fswin.sys
 LoadOrderGroup = File System
 
-[F2fsRo.CopyFiles]
-F2fsRo.sys
+[F2FSwin.CopyFiles]
+f2fswin.sys
 
 [SourceDisksFiles]
-F2fsRo.sys = 1
+f2fswin.sys = 1
 
 [SourceDisksNames]
 1 = %Media%

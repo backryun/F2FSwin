@@ -417,9 +417,9 @@ _Use_decl_annotations_
 NTSTATUS DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING servicePath)
 {
     UNREFERENCED_PARAMETER(servicePath);
-    /* The filesys service already owns \FileSystem\F2fsRo as a driver
+    /* The filesys service already owns \FileSystem\F2FSwin as a driver
      * object. Its control device must have a distinct object name. */
-    UNICODE_STRING name = RTL_CONSTANT_STRING(L"\\FileSystem\\F2fsRoControl");
+    UNICODE_STRING name = RTL_CONSTANT_STRING(L"\\FileSystem\\F2FSwinControl");
     for (ULONG i = 0; i <= IRP_MJ_MAXIMUM_FUNCTION; ++i) driver->MajorFunction[i] = Dispatch;
     NTSTATUS status = IoCreateDevice(driver, 0, &name, FILE_DEVICE_DISK_FILE_SYSTEM,
                                     FILE_DEVICE_SECURE_OPEN, FALSE, &Control);

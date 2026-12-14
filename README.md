@@ -35,9 +35,10 @@ Run this command from the repository root in PowerShell 7.
 pwsh -NoProfile -File .\native\Build.ps1 -Analyze
 ```
 
-`-Analyze` enables MSVC static analysis. The build writes `F2fsRo.sys`,
-the INF and the catalog to `artifacts/native/`. It does not sign or install
-the driver.
+`-Analyze` enables MSVC static analysis. The build writes `f2fswin.sys`,
+`f2fswin.inf` and `f2fswin.cat` to `artifacts/native/`. The [INF](native/f2fswin.inf)
+defines a demand-start service named `F2FSwin`. The build does not sign or
+install the driver.
 
 ## Test without loading the driver
 

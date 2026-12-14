@@ -1,4 +1,4 @@
-# Read-only ETW collector for the F2fsRo test VM. Start before attaching a test disk.
+# Read-only ETW collector for the F2FSwin test VM. Start before attaching a test disk.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][guid]$VMId,
@@ -9,9 +9,9 @@ Set-StrictMode -Version 2
 $ErrorActionPreference = 'Stop'
 $guest = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Virtual Machine\Guest\Parameters'
 if ($VMId -eq [guid]::Empty -or [guid]$guest.VirtualMachineId -ne $VMId -or
-    (Get-Service F2fsRo).Status -ne 'Running') { throw 'Unexpected guest or service state.' }
+    (Get-Service F2FSwin).Status -ne 'Running') { throw 'Unexpected guest or service state.' }
 $provider = '{5e875281-c3cc-48eb-9e98-dae83edafa6d}'
-$session = 'F2fsRoLife-' + $Trial
+$session = 'F2FSwinLife-' + $Trial
 $path = Join-Path $env:TEMP ($session + '.etl')
 if ($Phase -eq 'Start') {
     if (Test-Path -LiteralPath $path) { throw "An earlier trace exists at $path." }

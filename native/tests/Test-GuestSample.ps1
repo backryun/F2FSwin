@@ -10,7 +10,7 @@ Set-StrictMode -Version 2
 $ErrorActionPreference = 'Stop'
 $mount = & "$PSScriptRoot\Test-GuestMount.ps1" -VMId $VMId -Letter $Letter -Sample
 $root = $mount.Root
-$lab = Join-Path $env:ProgramFiles 'F2fsRoLab'
+$lab = Join-Path $env:ProgramFiles 'F2FSwinLab'
 if ((Get-Item -LiteralPath $lab).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unexpected lab directory.' }
 $dst = Join-Path $lab ('sample-' + [guid]::NewGuid().ToString('N'))
 $null = New-Item -ItemType Directory -Path $dst

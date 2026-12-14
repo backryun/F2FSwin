@@ -11,7 +11,7 @@ if ($WithoutLetter) {
     # Test the fresh --sample disk before assigning any drive letter.
     $guest = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Virtual Machine\Guest\Parameters'
     if ($VMId -eq [guid]::Empty -or [guid]$guest.VirtualMachineId -ne $VMId -or
-        (Get-CimInstance Win32_SystemDriver -Filter "Name='F2fsRo'").State -ne 'Running') {
+        (Get-CimInstance Win32_SystemDriver -Filter "Name='F2FSwin'").State -ne 'Running') {
         throw 'Wrong VM or driver state.'
     }
     $disks = @(Get-Disk | Where-Object { $_.PartitionStyle -eq 'GPT' -and $_.Guid -and

@@ -36,7 +36,7 @@ $mode = switch ($PSCmdlet.ParameterSetName) {
 $m = & "$PSScriptRoot\Test-GuestMount.ps1" -VMId $VMId -Letter $Letter @mode
 if (!$m.PartitionReadOnly -or $m.Label -cne $label) { throw 'Unexpected volume.' }
 "Mounted $($m.Root) $($m.Label), write open denied Win32 $($m.WriteOpenDeniedWin32)"
-$folder = Join-Path $env:ProgramFiles 'F2fsRoLab'
+$folder = Join-Path $env:ProgramFiles 'F2FSwinLab'
 if (!(Test-Path -LiteralPath $folder -PathType Container) -or
     ((Get-Item -LiteralPath $folder).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
     throw 'Expected the guest driver staging directory.'

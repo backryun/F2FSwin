@@ -1,10 +1,12 @@
 # F2FSwin의 Hyper-V 시험 기록
 
+시험 결과의 SHA-256과 수치는 각 절에 명시된 당시 빌드를 기준으로 한다.
+
 ## 설치형 Windows SDK·WDK 28000 기본 빌드 · 2026년 12월 14일
 
 [공통 빌드 설정](../WindowsKit.ps1)은 Visual Studio의 x64 도구와 설치된 28000 키트를 선택한다. SDK와 UCRT의 폴더 버전이 `10.0.28000.0`인지 검사하고 같은 루트에서 WDK 헤더, 커널 라이브러리, InfVerif와 Inf2Cat을 찾는다. 기본 빌드에 사용한 SDK는 10.0.28000.2957, WDK는 10.0.28000.3231이다. 코어와 조회 형식 12종을 포함해 시험했고, 링크 결과의 외부 의존성은 ntoskrnl.exe 하나였다.
 
-미서명 `F2fsRo.sys`의 SHA-256은 `0a46c464947f67c07c1ea9b46e4db935a16f9fee67675035954982220f701f60`이다. 게스트에서 28000 SDK의 SignTool로 복사본에만 시험 서명한 뒤 Driver Verifier를 한 번의 부팅에 한정했다. 실행한 드라이버의 해시는 시험 서명된 복사본과 일치했다.
+당시 미서명 드라이버의 SHA-256은 `0a46c464947f67c07c1ea9b46e4db935a16f9fee67675035954982220f701f60`이다. 게스트에서 28000 SDK의 SignTool로 복사본에만 시험 서명한 뒤 Driver Verifier를 한 번의 부팅에 한정했다. 실행한 드라이버의 해시는 시험 서명된 복사본과 일치했다.
 
 | 시험 | 관측 결과 |
 |---|---|
@@ -49,7 +51,7 @@ ETW 공급자는 `{5e875281-c3cc-48eb-9e98-dae83edafa6d}`이며 키워드 1, 수
 
 ## 공식 Zstandard v1.6.0 해제기 · 2026년 12월 14일
 
-WDK 빌드에서 생성한 미서명 `F2fsRo.sys`의 SHA-256은 `17b538417aded87aeeb1d372719b80e877f485066af55d3568c752689be5796d`이다. 게스트 복사본 서명 후 Driver Verifier 표준 검사를 한 번의 부팅에만 적용했다. 게스트에서 시작한 드라이버의 파일 해시는 서명한 복사본과 일치했다.
+당시 WDK 빌드에서 생성한 미서명 드라이버의 SHA-256은 `17b538417aded87aeeb1d372719b80e877f485066af55d3568c752689be5796d`이다. 게스트 복사본 서명 후 Driver Verifier 표준 검사를 한 번의 부팅에만 적용했다. 게스트에서 시작한 드라이버의 파일 해시는 서명한 복사본과 일치했다.
 
 | 시험 | 관측 결과 |
 |---|---|
@@ -85,7 +87,7 @@ uv run --no-project -- python -I native/tests/New-TestDisk.py --zstd160 --output
 
 ## 공식 LZ4 v1.11.1 해제기 · 2026년 12월 14일
 
-Zstd 1.5.7 사용 당시 WDK 빌드의 미서명 `F2fsRo.sys` SHA-256은 `f88f10ae6883ec832b67982b3de25c4bd7d91ccda870828098ef268fb65bc45c`이다. [공식 릴리스의 소스·라이선스](../vendor/lz4/README.md)를 사용했다. 링크 결과에서 해제 함수와 드라이버 검사 함수만 포함되고 압축 함수는 제외됐음을 확인했다. Hyper-V 게스트에서 복사본에만 서명한 후 Driver Verifier 표준 검사를 한 번의 부팅에 한정했다. 시작된 드라이버의 파일 해시는 서명한 복사본과 일치했다.
+Zstd 1.5.7 사용 당시 미서명 드라이버의 SHA-256은 `f88f10ae6883ec832b67982b3de25c4bd7d91ccda870828098ef268fb65bc45c`이다. [공식 릴리스의 소스·라이선스](../vendor/lz4/README.md)를 사용했다. 링크 결과에서 해제 함수와 드라이버 검사 함수만 포함되고 압축 함수는 제외됐음을 확인했다. Hyper-V 게스트에서 복사본에만 서명한 후 Driver Verifier 표준 검사를 한 번의 부팅에 한정했다. 시작된 드라이버의 파일 해시는 서명한 복사본과 일치했다.
 
 | 시험 | 결과 |
 |---|---|
@@ -121,7 +123,7 @@ uv run --no-project -- python -I native/tests/New-TestDisk.py --bad-lz4-tokens -
 
 ## LZ4HC·Zstd와 가변 클러스터 읽기 · 2026년 12월 14일
 
-공식 LZ4 도입 전 WDK 빌드에서 생성한 미서명 `F2fsRo.sys`의 SHA-256은 `d4f18abf1f2c7f305f398b019f01f85940cf21e392d7564b83c9916ab233564a`이다. 게스트의 복사본에만 서명하고 일회용 키를 삭제했다. 한 번의 부팅에만 Driver Verifier 표준 검사를 적용했다. 실행 중인 드라이버의 파일 해시는 시험 서명한 복사본과 일치했다.
+공식 LZ4 도입 전 WDK 빌드에서 생성한 미서명 드라이버의 SHA-256은 `d4f18abf1f2c7f305f398b019f01f85940cf21e392d7564b83c9916ab233564a`이다. 게스트의 복사본에만 서명하고 일회용 키를 삭제했다. 한 번의 부팅에만 Driver Verifier 표준 검사를 적용했다. 실행 중인 드라이버의 파일 해시는 시험 서명한 복사본과 일치했다.
 
 | 시험 | 결과 |
 |---|---|
@@ -170,7 +172,7 @@ uv run --no-project -- python -I native/tests/make_cluster_fixture.py --runtime 
 
 ## LZ4 압축 파일 읽기 · 2026년 12월 14일
 
-이전 LZ4 전용 빌드의 미서명 `F2fsRo.sys`는 SHA-256 `facecba88109dea750fd76530544c1fa138c60a0cba19a6a0d18510b5bb1648d`이다. 게스트에서 복사본에 서명하고 표준 Driver Verifier를 한 번의 부팅에만 적용했다. 시작한 드라이버의 해시는 게스트에서 서명한 복사본과 일치했다.
+이전 LZ4 전용 빌드의 미서명 드라이버는 SHA-256 `facecba88109dea750fd76530544c1fa138c60a0cba19a6a0d18510b5bb1648d`이다. 게스트에서 복사본에 서명하고 표준 Driver Verifier를 한 번의 부팅에만 적용했다. 시작한 드라이버의 해시는 게스트에서 서명한 복사본과 일치했다.
 
 | 범위 | 결과 |
 |---|---|
@@ -208,7 +210,7 @@ uv run --no-project -- python -I native/tests/make_lz4_fixture.py --runtime .lab
 
 ## Driver Verifier와 볼륨 분리 시험 · 2026년 12월 14일
 
-LZ4 추가 전 빌드의 미서명 SYS는 SHA-256 `a08938cd06282927f5fe5be10fffbad6f71fea710148c14551d1688c8cfa13e2`이다. Windows 11 x64 시험 VM에서 표준 검사 대상을 F2fsRo.sys 하나로 제한하고 부팅 한 번만 적용했다. 게스트에서 서명과 시작을 확인한 뒤 표본 디스크를 연결했다. 검사 설정은 [Microsoft의 Verifier 명령 설명](https://learn.microsoft.com/en-us/windows-hardware/drivers/devtest/verifier-command-line)을 참고했다.
+LZ4 추가 전 빌드의 미서명 SYS는 SHA-256 `a08938cd06282927f5fe5be10fffbad6f71fea710148c14551d1688c8cfa13e2`이다. Windows 11 x64 시험 VM에서 표준 검사 대상을 당시 시험 드라이버 하나로 제한하고 부팅 한 번만 적용했다. 게스트에서 서명과 시작을 확인한 뒤 표본 디스크를 연결했다. 검사 설정은 [Microsoft의 Verifier 명령 설명](https://learn.microsoft.com/en-us/windows-hardware/drivers/devtest/verifier-command-line)을 참고했다.
 
 | 시험 | 관측 결과 |
 |---|---|
@@ -231,7 +233,7 @@ LZ4 추가 전 빌드의 미서명 SYS는 SHA-256 `a08938cd06282927f5fe5be10fffb
 
 ## 최초 커널 마운트 시험 · 2026년 12월 14일
 
-Hyper-V 2세대 게스트에서 `F2fsRo.sys`를 요청 시 시작하는 로컬 파일시스템 서비스로 등록했다. 첫 실행에서 Windows 오류 6이 발생했다. [DriverEntry](../driver.c)에서 제어 장치 이름을 `\FileSystem\F2fsRoControl`로 바꿔 드라이버 객체 `\FileSystem\F2fsRo`와 구별한 후 다시 빌드했다. 테스트 서명과 실행을 확인한 뒤에만 시험 디스크를 연결했다.
+Hyper-V 2세대 게스트에서 당시 빌드를 요청 시 시작하는 로컬 파일시스템 서비스로 등록했다. 첫 실행에서 Windows 오류 6이 발생했다. [DriverEntry](../driver.c)에서 드라이버 객체와 구별되는 제어 장치 이름을 지정한 후 다시 빌드했다. 테스트 서명과 실행을 확인한 뒤에만 시험 디스크를 연결했다.
 
 최초 시험에 사용한 이전 빌드의 미서명 SYS는 SHA-256 `fd078e7aafd05b92f6daeb14eb4126d4a1409b1976f0f97dc295105f79451265`이다. 탐색기 화면은 이 빌드에서 캡처했다. 게스트에서만 사용한 일회용 서명 키는 삭제했다.
 
@@ -267,8 +269,8 @@ uv run --no-project -- python native/tests/New-TestDisk.py --sample --output-dir
 | 단계 | 역할 |
 |---|---|
 | Inspect | VM ID, OS, 보안 부팅, BitLocker, 기존 서비스와 파일 유무 확인 |
-| Sign | 게스트의 Program Files 아래 F2fsRoLab 폴더에 제공한 드라이버와 Microsoft SDK SignTool의 SHA-256을 대조하고 복사본에 테스트 서명. 개인 키는 사용 후 제거하고 신뢰 루트는 추가하지 않음 |
-| Load | 승인된 시험 구성에서 서명한 이미지의 해시를 대조한 후 수동 시작 파일시스템 서비스로 등록·시작. 기존 드라이버 덮어쓰기 금지 |
+| Sign | 게스트의 Program Files 아래 `F2FSwinLab` 폴더의 `f2fswin.sys`와 Microsoft SDK SignTool의 SHA-256을 대조하고 복사본에 테스트 서명. 개인 키는 사용 후 제거하고 신뢰 루트는 추가하지 않음 |
+| Load | 승인된 시험 구성에서 서명한 이미지의 해시를 대조한 후 수동 시작 파일시스템 서비스 `F2FSwin`으로 등록·시작. 기존 드라이버 덮어쓰기 금지 |
 
 [Microsoft의 테스트 서명 요구 사항](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/the-testsigning-boot-configuration-option)을 충족해야 한다. 개발용 커널 모듈은 게스트를 중단시킬 수 있다. 별도의 승인 없이 호스트에 시험 구성을 적용하지 않는다.
 

@@ -16,7 +16,7 @@ if ($mount.FileSystem -cne 'F2FS' -or $mount.Label -cne 'F2FS-RO' -or !$mount.Pa
 $path = $mount.Root + 'folder\large.bin'
 $length = 13MB
 $expected = '327ebca47b0cb611ada6dfcbcae6d404a8f42045c105bee023bb412e589eb291'
-if (-not ('F2fsRoTests.GuestCancelProbe' -as [type])) {
+if (-not ('F2FSwinTests.GuestCancelProbe' -as [type])) {
     Add-Type -TypeDefinition @'
 using System;
 using System.ComponentModel;
@@ -27,7 +27,7 @@ using System.Security.Cryptography;
 using System.Threading;
 using Microsoft.Win32.SafeHandles;
 
-namespace F2fsRoTests
+namespace F2FSwinTests
 {
     public static class GuestCancelProbe
     {
@@ -249,7 +249,7 @@ namespace F2fsRoTests
 '@
 }
 "Cancellation trial on $path with a $length-byte ReadFile request"
-$report = [F2fsRoTests.GuestCancelProbe]::Run(
+$report = [F2FSwinTests.GuestCancelProbe]::Run(
     $path, $length, $expected, $Attempts, $ReadTimeoutSeconds * 1000, $TrialSeconds * 1000)
 $report | Format-List
 if ($report.AbortedAfterAcceptedCancel -eq 0) {
