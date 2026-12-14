@@ -2,6 +2,45 @@
 
 시험 결과의 SHA-256과 수치는 각 절에 명시된 당시 빌드를 기준으로 한다.
 
+## INF 설치와 제거 · 2026년 12월 14일
+
+호스트에서 SDK·WDK 10.0.28000.3231로 빌드한 패키지를 Windows 11 x64 게스트에서 시험했다. Windows가 [INF](../f2fswin.inf)를 처리해 서비스를 등록했다. 서명 전 `f2fswin.sys`의 SHA-256은 `eaf4cb52582afc70c688aa418e14be8b5c3ae6cb0b0b6bf3033d12bcae7c6a0d`이다.
+
+| 단계 | 결과 |
+|---|---|
+| 최초 설치 | `DiInstallDriverW`가 성공했다. 게시된 OEM INF와 Driver Store의 INF·SYS·CAT를 시험 패키지와 대조했다. 서비스 형식은 파일시스템, 시작 방식은 수동, 실행 경로는 Driver Store였다. 첫 부팅에만 `f2fswin.sys`에 Driver Verifier 표준 검사를 적용했다. |
+| 탐색기와 파일 복사 | 탐색기에 `T:\`의 항목 4개와 `crowded` 폴더의 파일 240개가 표시됐다. [복사 시험](Test-GuestSample.ps1)에서 247개 파일의 이름, 원본과 복사본의 SHA-256이 일치했다. 기존 파일에 대한 쓰기용 열기는 거부됐다. |
+| 재부팅과 재설치 | 재부팅 후 서비스는 중지 상태였다. 다시 시작한 뒤와 제거·재설치 후에 같은 복사 시험을 반복했다. 세 번 모두 13,900,359바이트를 복사했고 매번 분리한 VHD의 GPT, 파티션, 푸터와 전체 해시가 원본과 일치했다. |
+| 제거 | 두 번 모두 `DiUninstallDriverW`가 성공하고 재부팅 플래그는 거짓이었다. OEM INF는 사라졌지만 서비스에 `DeleteFlag=1`이 남았다. 게스트를 재부팅한 뒤 패키지와 서비스가 사라졌는지 확인했다. |
+
+[시험 스크립트](Test-GuestPackage.ps1)는 실행 중인 서비스의 제거를 거부한다. 삭제 대기 중에는 설치를 중단한다. 두 조건 모두 게스트에서 확인했다. 시험 후에는 보안 부팅을 복원하고 시험 서명 옵션과 임시 인증서를 제거했다. 게스트에서 서비스 조회가 오류 1060을 반환하고 Driver Verifier에 검사 중인 드라이버가 없는 것을 확인했다.
+
+### INF 시험 재현
+
+1. 체크포인트가 있는 일회용 게스트에서 [테스트 서명 부팅](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/the-testsigning-boot-configuration-option)을 준비한다. [패키지 시험 서명](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/test-signing-driver-packages) 절차에 따라 SYS 복사본을 서명한 다음 Inf2Cat으로 CAT를 다시 만들고 CAT에 서명한다. 이 시험에서는 게스트 전용 인증서의 공개 부분만 게스트의 로컬 컴퓨터 `Root` 및 `TrustedPublisher` 저장소에 등록했다. 서명 직후 개인 키를 지우고 SignTool로 INF와 SYS가 서명된 CAT에 포함되는지 확인했다.
+2. 게스트의 관리자 권한 Windows PowerShell에서 호스트가 확인한 VM ID를 `$vmId`에, 서명된 패키지 디렉터리를 `$package`에 지정한다. 재부팅할 때마다 두 변수를 다시 설정한다. [직접 등록 스크립트](Start-GuestDriver.ps1)의 `Load` 단계와 함께 사용하지 않는다.
+
+```powershell
+.\Test-GuestPackage.ps1 -VMId $vmId -Phase Install -Package $package
+.\Test-GuestPackage.ps1 -VMId $vmId -Phase Start -Package $package
+```
+
+3. 아래의 `--sample` VHD 사본을 연결한다. 게스트에 `$env:ProgramFiles\F2FSwinLab`을 준비하고 [검증 목록](../../tests/fixtures/expected.sha256)과 `Test-GuestSample.ps1`, `Test-GuestMount.ps1`이 있는 디렉터리에서 실행한다.
+
+```powershell
+.\Test-GuestSample.ps1 -VMId $vmId -Letter T -Manifest .\expected.sha256
+```
+
+4. 사본을 분리해 비교한 뒤 게스트를 재부팅한다. 재시작 시험에서는 `Start`부터 반복한다. 제거 시험에서는 드라이버를 시작하기 전에 `Remove`를 실행한다.
+
+```powershell
+.\Test-GuestPackage.ps1 -VMId $vmId -Phase Remove -Package $package
+# 삭제 대기 상태이면 게스트를 재부팅하고 VM ID를 다시 지정한다.
+.\Test-GuestPackage.ps1 -VMId $vmId -Phase Absent
+```
+
+`Absent`가 통과한 뒤에만 재설치한다. 시험을 마치면 인증서의 지문을 확인해 두 저장소에서 제거하고 게스트 부팅 설정을 복원한다.
+
 ## 설치형 Windows SDK·WDK 28000 기본 빌드 · 2026년 12월 14일
 
 [공통 빌드 설정](../WindowsKit.ps1)은 Visual Studio의 x64 도구와 설치된 28000 키트를 선택한다. SDK와 UCRT의 폴더 버전이 `10.0.28000.0`인지 검사하고 같은 루트에서 WDK 헤더, 커널 라이브러리, InfVerif와 Inf2Cat을 찾는다. 기본 빌드에 사용한 SDK는 10.0.28000.2957, WDK는 10.0.28000.3231이다. 코어와 조회 형식 12종을 포함해 시험했고, 링크 결과의 외부 의존성은 ntoskrnl.exe 하나였다.

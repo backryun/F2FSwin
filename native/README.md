@@ -90,6 +90,14 @@ same SHA-256 hashes before attachment and after detachment. The
 [guest test notes](tests/HyperV.md) describe the test builds,
 including their original SDK and WDK versions.
 
-The kernel tests used disposable virtual disks. Physical device removal,
-long-running concurrent workloads and installation through the INF still
-need testing. The driver does not support unloading while Windows is running.
+The [INF test](tests/Test-GuestPackage.ps1) installed the package in the
+Driver Store and verified the service path and the INF, SYS and CAT hashes.
+The guest copied the same 247 files after installation, after a reboot and
+after reinstallation. Each copy matched its reference hash. On removal,
+Windows reported that no reboot was required but left the service pending
+deletion. Reboot the guest and check that both the service and the package
+are gone before reinstalling.
+
+The kernel tests used disposable virtual disks. Physical device removal
+and long-running concurrent workloads still need testing. The driver
+does not support unloading while Windows is running.
