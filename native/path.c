@@ -1,19 +1,46 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 #include "fsd.h"
 
+NTSTATUS F2NameKey(const F2_VCB *v, PCUNICODE_STRING name, F2_NAME_KEY *key)
+{
+    key->Length = f2_fold_name(name->Buffer, name->Length / sizeof(WCHAR), key->Bytes);
+    if (key->Length < 0 || (!key->Length && (v->Fs.encoding_flags & F2_ENCODING_STRICT)))
+        return STATUS_OBJECT_NAME_INVALID;
+    return STATUS_SUCCESS;
+}
+
+BOOLEAN F2MatchesKey(const F2_NAME_KEY *key, PCUNICODE_STRING name)
+{
+    if (key->Length <= 0) return FALSE;
+    uint8_t bytes[F2_KEY_BYTES];
+    int length = f2_fold_name(name->Buffer, name->Length / sizeof(WCHAR), bytes);
+    return length == key->Length && RtlEqualMemory(bytes, key->Bytes, (SIZE_T)length);
+}
+
+typedef struct {
+    WCHAR Buffer[F2_NAME_MAX];
+    USHORT Length;
+} F2_SPELLING;
+
 /* Exact matches take precedence. Do not pick a file arbitrarily if multiple
  * on-disk names have the same case-insensitive spelling. */
-static NTSTATUS Child(F2_VCB *v, F2_NODE *node, UNICODE_STRING *part, BOOLEAN sensitive)
+static NTSTATUS Child(F2_VCB *v, F2_NODE *node, PCUNICODE_STRING part, BOOLEAN sensitive,
+                      F2_SPELLING *spelling)
 {
     F2_ENTRY entry;
     WCHAR wide[F2_NAME_MAX + 1];
-    WCHAR spelling[F2_NAME_MAX + 1];
+    F2_NAME_KEY key;
     UNICODE_STRING candidate = { 0, sizeof(wide), wide };
     uint64_t cursor = 0;
     uint32_t found = 0;
     BOOLEAN ambiguous = FALSE;
     if (node->kind != F2_DIR) return STATUS_NOT_A_DIRECTORY;
     if (node->unsupported) return STATUS_NOT_SUPPORTED;
+    BOOLEAN fold = node->casefold && !sensitive;
+    if (fold) {
+        NTSTATUS status = F2NameKey(v, part, &key);
+        if (!NT_SUCCESS(status)) return status;
+    }
 
     for (;;) {
         int rc = f2_next(&v->Fs, node, &cursor, &entry);
@@ -22,22 +49,22 @@ static NTSTATUS Child(F2_VCB *v, F2_NODE *node, UNICODE_STRING *part, BOOLEAN se
         NTSTATUS status = F2DecodeName(&entry, &candidate);
         if (status == STATUS_OBJECT_NAME_INVALID) continue;
         if (!NT_SUCCESS(status)) return status;
-        if (candidate.Length != part->Length) continue;
-        if (RtlEqualUnicodeString(&candidate, part, FALSE)) {
-            found = entry.ino;
-            ambiguous = FALSE;
-            RtlCopyMemory(spelling, candidate.Buffer, part->Length);
-            break;
+        BOOLEAN exact = RtlEqualUnicodeString(&candidate, part, FALSE);
+        if (!exact) {
+            if (sensitive) continue;
+            if (fold ? !F2MatchesKey(&key, &candidate) : !RtlEqualUnicodeString(&candidate, part, TRUE))
+                continue;
         }
-        if (!sensitive && RtlEqualUnicodeString(&candidate, part, TRUE)) {
-            if (found != 0) ambiguous = TRUE;
-            found = entry.ino;
-            RtlCopyMemory(spelling, candidate.Buffer, part->Length);
+        ambiguous = !exact && found != 0;
+        found = entry.ino;
+        if (spelling) {
+            spelling->Length = candidate.Length;
+            RtlCopyMemory(spelling->Buffer, candidate.Buffer, candidate.Length);
         }
+        if (exact) break;
     }
     if (ambiguous) return STATUS_OBJECT_NAME_COLLISION;
     if (!found) return STATUS_OBJECT_NAME_NOT_FOUND;
-    RtlCopyMemory(part->Buffer, spelling, part->Length);
     return F2Status(v, f2_inode(&v->Fs, found, node));
 }
 
@@ -48,6 +75,7 @@ static NTSTATUS Child(F2_VCB *v, F2_NODE *node, UNICODE_STRING *part, BOOLEAN se
 typedef struct {
     uint8_t Pending[F2_PATH_BYTES];
     WCHAR Path[F2_PATH_BYTES / sizeof(WCHAR) + 1];
+    F2_SPELLING Spelling;
 } LINK_WORK;
 
 typedef struct {
@@ -70,7 +98,7 @@ static NTSTATUS Ascend(F2_VCB *v, LINK_WORK *work, ULONG *length, F2_NODE *node,
         USHORT bytes = (USHORT)((i - start) * sizeof(WCHAR));
         UNICODE_STRING part = {bytes, bytes, work->Path + start};
         if (++limit->Lookups > F2_PATH_BYTES / sizeof(WCHAR)) return STATUS_NAME_TOO_LONG;
-        NTSTATUS status = Child(v, node, &part, TRUE);
+        NTSTATUS status = Child(v, node, &part, TRUE, NULL);
         if (!NT_SUCCESS(status)) return status;
         if (node->kind != F2_DIR || node->unsupported) return STATUS_OBJECT_PATH_NOT_FOUND;
     }
@@ -124,21 +152,22 @@ static NTSTATUS WalkLink(F2_VCB *v, const F2_NODE *parent, F2_NODE *node, LINK_W
         if (!NT_SUCCESS(status)) return status;
         directory = *node;
         if (++limit->Lookups > F2_PATH_BYTES / sizeof(WCHAR)) return STATUS_NAME_TOO_LONG;
-        status = Child(v, node, &part, TRUE);
+        /* Linux link text follows the policy of each directory on disk. */
+        status = Child(v, node, &part, !directory.casefold, &work->Spelling);
         if (!NT_SUCCESS(status)) return status;
         if (node->kind == F2_SYMLINK) continue;
 
-        ULONG chars = part.Length / sizeof(WCHAR);
+        ULONG chars = work->Spelling.Length / sizeof(WCHAR);
         if (*length + (*length > 1 ? 1u : 0u) + chars > F2_PATH_BYTES / sizeof(WCHAR))
             return STATUS_NAME_TOO_LONG;
         if (*length > 1) work->Path[(*length)++] = L'\\';
-        RtlCopyMemory(work->Path + *length, part.Buffer, part.Length);
+        RtlCopyMemory(work->Path + *length, work->Spelling.Buffer, work->Spelling.Length);
         *length += chars;
     }
 }
 
 /* On success the caller owns the resolved name, including any unparsed
- * Windows suffix. Link targets themselves always use exact spelling. */
+ * Windows suffix. The resolved prefix always uses on-disk spelling. */
 static NTSTATUS Follow(F2_VCB *v, const F2_NODE *parent, PCWCH base, ULONG chars,
                        F2_NODE *node, LINK_LIMIT *limit, UNICODE_STRING *result,
                        PCWCH tail, ULONG remaining, ULONG *resume)
@@ -197,6 +226,35 @@ NTSTATUS F2LinkDirectory(F2_VCB *v, const F2_CCB *parent, const F2_NODE *link, B
     *directory = NT_SUCCESS(status) && target.kind == F2_DIR;
     /* A bad target does not invalidate the directory entry itself. */
     return Unresolved(status) ? STATUS_SUCCESS : status;
+}
+
+/* A Unicode match can grow or shrink the component. Only the untouched
+ * suffix is moved. Grow geometrically for paths with many expanding names. */
+static NTSTATUS SetSpelling(UNICODE_STRING *path, ULONG start, ULONG end, const F2_SPELLING *name)
+{
+    ULONG prefix = start * sizeof(WCHAR);
+    ULONG suffix = end * sizeof(WCHAR);
+    ULONG tail = path->Length - suffix;
+    ULONG bytes = prefix + name->Length + tail;
+    if (bytes > F2_PATH_BYTES) return STATUS_NAME_TOO_LONG;
+    PWCHAR buffer = path->Buffer;
+    if (bytes + sizeof(WCHAR) > path->MaximumLength) {
+        ULONG capacity = max(bytes + sizeof(WCHAR), 2u * path->MaximumLength);
+        capacity = min(capacity, F2_PATH_BYTES + sizeof(WCHAR));
+        buffer = ExAllocatePool2(POOL_FLAG_NON_PAGED, capacity, F2_TAG);
+        if (!buffer) return STATUS_INSUFFICIENT_RESOURCES;
+        RtlCopyMemory(buffer, path->Buffer, prefix);
+        path->MaximumLength = (USHORT)capacity;
+    }
+    /* The name buffers always reserve a trailing WCHAR. Move it with the
+     * suffix even for a final component that shrinks. */
+    if (buffer != path->Buffer || prefix + name->Length != suffix)
+        RtlMoveMemory((PUCHAR)buffer + prefix + name->Length, path->Buffer + end, tail + sizeof(WCHAR));
+    RtlCopyMemory(buffer + start, name->Buffer, name->Length);
+    if (buffer != path->Buffer) ExFreePoolWithTag(path->Buffer, F2_TAG);
+    path->Buffer = buffer;
+    path->Length = (USHORT)bytes;
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS F2Resolve(F2_VCB *v, PIO_STACK_LOCATION sp, F2_CCB *c, F2_NODE *node)
@@ -258,9 +316,15 @@ NTSTATUS F2Resolve(F2_VCB *v, PIO_STACK_LOCATION sp, F2_CCB *c, F2_NODE *node)
         part.Length = part.MaximumLength = (USHORT)((pos - start) * sizeof(WCHAR));
         part.Buffer = full + start;
         F2_NODE directory = *node;
-        NTSTATUS status = Child(v, node, &part, sensitive);
+        F2_SPELLING spelling;
+        NTSTATUS status = Child(v, node, &part, sensitive, &spelling);
         if (status == STATUS_OBJECT_NAME_NOT_FOUND && pos < n) return STATUS_OBJECT_PATH_NOT_FOUND;
         if (!NT_SUCCESS(status)) return status;
+        status = SetSpelling(&c->Name, start, pos, &spelling);
+        if (!NT_SUCCESS(status)) return status;
+        full = c->Name.Buffer;
+        pos = start + spelling.Length / sizeof(WCHAR);
+        n = c->Name.Length / sizeof(WCHAR);
         if (node->kind != F2_SYMLINK) {
             ++pos;
             continue;

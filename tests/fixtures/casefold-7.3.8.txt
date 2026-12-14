@@ -1,0 +1,62 @@
+SPDX-License-Identifier: GPL-3.0-only
+
+casefold-7.3.8.img.gz
+
+This 128 MiB volume was formatted by f2fs-tools 1.16.0 with label
+F2FS-CASEFOLD and Unicode 12.1 casefold enabled. Alpine Linux 7.3.8-0-virt
+wrote the volume in QEMU. A separate boot attached the image read-only and
+mounted it with ro,norecovery. Linux verified the SHA-256 of every open
+listed below, confirmed each spelling variant opened the same inode, and
+confirmed directory enumeration returned the stored names.
+
+Path                        Linux spelling variant
+folded/Straße.txt            folded/STRASSE.TXT
+folded/CAFÉ.txt               folded/cafe\u0301.txt
+folded/한글.txt               folded/한글.txt
+folded/ΟΣ.txt                folded/ος.txt
+folded/𐐀.txt                 folded/𐐨.txt
+folded/join\u200der.txt       folded/joiner.txt
+folded/Å\u0323.txt            folded/A\u0323\u030a.TXT
+folded/Nested/dot.txt        folded/NESTED/DOT.TXT
+
+The \u notation represents the corresponding Unicode code point. The
+examples exercise an expanding fold, canonical decomposition and combining
+mark order, Hangul, Greek final sigma, supplementary characters, and a
+default ignorable character. The byte content of each file is the UTF-8
+string "F2FS casefold 7.3.8: " followed by its stored path and a newline.
+
+Linux also opened plain/Base.txt, plain/base.txt, plain/control.txt, and
+plain/Straße.txt. The two ASCII spellings have distinct file contents.
+Linux returned no file at plain/BASE.txt or plain/STRASSE.TXT. The relative
+symbolic link plain/tofold points to ../folded/STRASSE.TXT and yields the
+Straße.txt content. folded/current points to NESTED/DOT.TXT and yields the
+dot.txt content.
+
+The raw superblock has encoding 1 and encoding flags 0. Linux reported
+casefold for folded and folded/Nested. The raw inodes confirmed folded
+(inode 4) stores directory entries inline and folded/Nested (inode 6)
+stores them in a separate data block. The plain directory (inode 5)
+uses inline entries and its casefold flag is clear.
+
+Raw image SHA-256 before and after the read-only verification boot
+07bc05204c565451403b5160909950890e53c382ed6b0cd14cd04f09f2f9df80
+
+Gzip archive SHA-256
+0cc5784b5aff7f625d08dd955a979b999150f5068d25d9ed0d896053fa6cbb3c
+
+Alpine runtime input SHA-256
+b01c5edf1c31e7083e477d10347d02f57f9c252ddddfb50c18476caea61f9e30  linux-virt-7.3.8-r0.apk
+cdae11b1caaa204b398d735e159020e8a4d0387a43bf39315454b95d2b3ed0ca  vmlinuz-virt
+e2a8dd5f0d83411b35cb0d6940e160d43060e8687379757ef9f7ad610955f99b  busybox-static.apk
+7415717fd66e6af108291f09d2d4aaefd8c411e2cf87988a3f3458e3e9999c22  f2fs-tools-1.16.0-r4.apk
+
+To regenerate from the repository root in PowerShell, set $runtime to the
+directory containing the kernel APK, BusyBox APK, and qemu/qemu-system-x86_64.exe.
+Set $tools to the directory containing the six Alpine APKs in TOOL_APKS in
+native/tests/make_lz4_fixture.py. Run the following command.
+
+uv run --no-project -- python -I -B native/tests/make_casefold_fixture.py --runtime $runtime --tools $tools --workdir .lab/casefold-rebuild
+
+The new work directory contains the image, gzip archive, the fixture SHA-256
+manifest, and both console logs. A regenerated volume receives a new UUID
+and timestamps, so its image hash can differ.

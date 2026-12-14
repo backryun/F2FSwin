@@ -175,6 +175,16 @@ SAMPLE_READ_ONLY = DiskLayout(
     UUID("97be445b-25db-487b-87ca-9ef0ff71b25c"),
     GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
 )
+CASEFOLD_READ_ONLY = DiskLayout(
+    "casefold-7.3.8",
+    Fixture(FIXTURES / "casefold-7.3.8.img.gz",
+            "07bc05204c565451403b5160909950890e53c382ed6b0cd14cd04f09f2f9df80",
+            "F2FS Casefold"),
+    UUID("75563867-da13-4f09-bdcc-0a32b7799d7f"),
+    UUID("a64d6dd7-9273-4d71-9b60-4966bdc885a4"),
+    UUID("fbb20c80-ac55-4626-8758-a3b0c5248dde"),
+    GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
+)
 LINKS_READ_ONLY = DiskLayout(
     "links-7.3.8",
     Fixture(FIXTURES / "links-7.3.8.img.gz",
@@ -377,6 +387,8 @@ def main():
                          help="Create a separate Linux 7.3.8 test image without the GPT read-only attribute.")
     options.add_argument("--sample", dest="layout", action="store_const", const=SAMPLE_READ_ONLY,
                          help="Create a read-only VHD with the 247-file F2FS sample.")
+    options.add_argument("--casefold", dest="layout", action="store_const", const=CASEFOLD_READ_ONLY,
+                         help="Create a read-only Linux 7.3.8 disk with casefold directories.")
     options.add_argument("--links", dest="layout", action="store_const", const=LINKS_READ_ONLY,
                          help="Create a read-only Linux 7.3.8 disk with hard and symbolic links.")
     options.add_argument("--lz4", dest="layout", action="store_const", const=LZ4_READ_ONLY,

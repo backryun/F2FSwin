@@ -36,7 +36,7 @@ Linux `v7.3.8`의 `fs/f2fs/` 하위 31개 파일을 기준으로 정리했습니
 - **공간 회수.** GC는 유효 블록 수, 세그먼트 나이, 필요 공간 등에 따라 대상을 선택합니다. foreground에서 간단한 비용으로 즉시 회수하거나 background에서 비용-편익·나이 기반 정책을 적용할 수 있습니다. summary의 역참조를 NAT·노드 주소와 비교한 후 살아 있는 블록만 이동합니다. 체크포인트와 연계해 빈 영역을 재사용하고 discard·reset을 처리합니다. [gc.c][victim] · [gc.c][gc-move] · [segment.c][discard]
 - **암호화와 인증.** fscrypt는 디렉터리 이름과 파일 데이터를 별도로 처리하며, 이름 준비·검색·출력과 I/O의 암호화 문맥을 F2FS가 연결합니다. fs-verity는 EOF 이후의 메타데이터 공간에 Merkle 트리와 descriptor를 저장하고, 일반 읽기의 후처리에서 Linux 공용 검증 계층으로 넘깁니다. Windows의 슈퍼블록·체크포인트·inode CRC는 이러한 콘텐츠 검증을 제공하지 않습니다. [super.c][crypto] · [dir.c][filename] · [data.c][post-read] · [verity.c][verity] · [fscrypt 문서][fscrypt-doc] · [fs-verity 문서][verity-doc]
 - **압축.** 클러스터의 논리 블록과 압축 payload 물리 블록을 구별합니다. 압축 쓰기에 유리한지 판단해 LZO, LZO-RLE, LZ4, Zstandard를 사용하며, 읽기에서는 클러스터 전체를 모은 뒤 길이·선택적 체크섬을 검사하고 원래 페이지로 돌립니다. 부분 overwrite·truncate는 클러스터의 기존 데이터를 보존하는 경로를 거칩니다. [compress.c][compress] · [compress.c][decompress]
-- **디렉터리 특성.** 일반 디렉터리는 해시 수준·버킷에 블록을 배치하고, 긴 이름은 여러 연속 슬롯을 사용합니다. 인라인 디렉터리가 가득 차면 inode 밖으로 옮깁니다. Linux의 casefold는 볼륨에 지정된 인코딩에 따라 이름을 정규화하고 비교하며, 암호화 이름 검색도 별도 처리합니다. Windows 드라이버의 UTF-8 변환과 Unicode 대소문자 비교는 Linux의 casefold와 동등하지 않습니다. [dir.c][find-directory] · [inline.c][inline-convert] · [super.c][casefold]
+- **디렉터리 특성.** 일반 디렉터리는 해시 수준·버킷에 블록을 배치하고, 긴 이름은 여러 연속 슬롯을 사용합니다. 인라인 디렉터리가 가득 차면 inode 밖으로 옮깁니다. Linux의 casefold는 볼륨에 지정된 인코딩에 따라 이름을 정규화하고 비교하며, 암호화 이름 검색도 별도 처리합니다. F2FSwin은 `+F` 디렉터리에서 [Unicode 12.1로 이름을 비교](../../native/README.md#file-name-lookup)하고 원래 표기를 반환합니다. 와일드카드 검색과 대소문자 구분을 명시한 요청은 Windows 규칙을 따릅니다. [dir.c][find-directory] · [inline.c][inline-convert] · [super.c][casefold]
 
 ## 파일별 기능
 

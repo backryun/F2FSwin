@@ -44,6 +44,7 @@ class Node(c.Structure):
         ("links", c.c_uint32),
         ("compression", c.c_uint32),
         ("cluster_pages", c.c_uint32),
+        ("casefold", c.c_uint32),
     ]
 
 

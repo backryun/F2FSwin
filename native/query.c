@@ -324,7 +324,7 @@ F2QueryFile(F2_VCB *v, F2_CCB *ccb, PFILE_OBJECT file, FILE_INFORMATION_CLASS ty
 #endif
     case FileCaseSensitiveInformation: {
         F2_FIXED(FILE_CASE_SENSITIVE_INFORMATION, out);
-        out->Flags = standard.Directory ? FILE_CS_FLAG_CASE_SENSITIVE_DIR : 0;
+        out->Flags = standard.Directory && !node->casefold ? FILE_CS_FLAG_CASE_SENSITIVE_DIR : 0;
         break;
     }
     case FileIdInformation: {
@@ -553,12 +553,30 @@ CapturePattern(PCUNICODE_STRING source, UNICODE_STRING *out)
     return status;
 }
 
+/* Windows wildcard syntax includes DOS_STAR, DOS_QM and DOS_DOT. Folding
+ * a whole expression could change the number of characters matched by ?. */
+static BOOLEAN LiteralPattern(PCUNICODE_STRING pattern)
+{
+    for (ULONG i = 0; i < pattern->Length / sizeof(WCHAR); ++i) {
+        switch (pattern->Buffer[i]) {
+        case L'*': case L'?': case L'<': case L'>': case L'"':
+            return FALSE;
+        }
+    }
+    return pattern->Length != 0;
+}
+
 static NTSTATUS
-MatchName(UNICODE_STRING *pattern, UNICODE_STRING *name, BOOLEAN ignoreCase, BOOLEAN *matches)
+MatchName(UNICODE_STRING *pattern, UNICODE_STRING *name, BOOLEAN ignoreCase,
+          const F2_NAME_KEY *key, BOOLEAN *matches)
 {
     *matches = TRUE;
     if (pattern->Length == 0)
         return STATUS_SUCCESS;
+    if (key) {
+        *matches = RtlEqualUnicodeString(pattern, name, FALSE) || F2MatchesKey(key, name);
+        return STATUS_SUCCESS;
+    }
 
     /* FsRtl may allocate temporary matching state and raise on allocation failure. */
     __try {
@@ -626,6 +644,16 @@ F2QueryDirectory(F2_VCB *v, F2_CCB *ccb, PIO_STACK_LOCATION stack,
     if (BooleanFlagOn(stack->Flags, SL_INDEX_SPECIFIED))
         cursor = stack->Parameters.QueryDirectory.FileIndex;
 
+    F2_NAME_KEY key;
+    BOOLEAN fold = ccb->Fcb->Node.casefold && ignoreCase && LiteralPattern(pattern);
+    if (fold) {
+        status = F2NameKey(v, pattern, &key);
+        if (!NT_SUCCESS(status)) {
+            if (temporary.Buffer) ExFreePoolWithTag(temporary.Buffer, F2_TAG);
+            return status;
+        }
+    }
+
     name.Buffer = nameBuffer;
     name.MaximumLength = sizeof(nameBuffer);
     for (;;) {
@@ -648,7 +676,7 @@ F2QueryDirectory(F2_VCB *v, F2_CCB *ccb, PIO_STACK_LOCATION stack,
             cursor = candidate;
             continue;
         }
-        status = MatchName(pattern, &name, ignoreCase, &matches);
+        status = MatchName(pattern, &name, ignoreCase, fold ? &key : NULL, &matches);
         if (!NT_SUCCESS(status)) {
             if (*written != 0)
                 status = STATUS_SUCCESS;

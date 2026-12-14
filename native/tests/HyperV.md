@@ -2,6 +2,29 @@
 
 시험 결과의 SHA-256과 수치는 각 절에 명시된 당시 빌드를 기준으로 한다.
 
+## 디렉터리별 Unicode 12.1 이름 조회 · 2026년 12월 14일
+
+Windows 11 x64 게스트에서 `f2fswin.sys`에만 Driver Verifier 표준 검사를 한 번의 부팅 동안 적용했다. SDK·WDK 10.0.28000.3231로 빌드한 서명 전 SYS의 SHA-256은 `7c040fdc44612a3a695f967f22c1dcc8e70c78245ae3aa1db596d076eb95bdc3`이다.
+
+[Linux 7.3.8에서 만든 표본](../../tests/fixtures/casefold-7.3.8.txt)을 마운트하고 [게스트 시험](Test-GuestCasefold.ps1)을 10회 실행했다. 매회 `+F` 디렉터리에서 `Straße.txt`와 `STRASSE.TXT`, 완성형과 자모로 쓴 한글 등 표기 8쌍이 같은 파일 ID와 내용을 반환했다. 이름 조회와 열거에서는 디스크의 원래 표기를 확인했다. 중간 디렉터리, 심볼릭 링크 대상, 디렉터리별 대소문자 구분 플래그와 쓰기 거부도 검사했다.
+
+일반 디렉터리의 `Base.txt`와 `base.txt`는 파일 ID가 달랐다. `BASE.txt`로 열면 이름 충돌이 발생했다. 첫 실행에서 `CreateFileW`가 오류 80을 반환해 183만 예상했던 시험을 수정했다. 이후 10회는 같은 드라이버로 두 충돌 오류만 허용해 모두 통과했다.
+
+연결 직후와 분리 직전 Hyper-V 가상 디스크의 누적 오류 수는 모두 3이었고 기록량은 0바이트였다. 분리 후 GPT, 파티션, 푸터를 확인했다. VHD 전체의 SHA-256은 원본과 같은 `c5bb9e64bd841d254dbedbb55a22a0ab00ac95565834aae92ddb2fa381b4daa1`이었다.
+
+호스트에서 새 디렉터리에 디스크를 만들고 복사본만 게스트에 연결한다.
+
+```powershell
+uv run --no-project -- python -I native/tests/New-TestDisk.py --casefold --output-dir .lab/casefold
+Copy-Item -LiteralPath .lab/casefold/casefold-7.3.8.vhd -Destination .lab/casefold/trial.vhd
+```
+
+게스트에서 드라이버를 시작하고 `Test-GuestMount.ps1`과 같은 폴더에서 `.\Test-GuestCasefold.ps1 -VMId $VMId -Letter T`를 실행한다. `$VMId`는 시험 VM의 GUID다. 디스크를 분리하고 호스트에서 다음 명령으로 비교한다.
+
+```powershell
+uv run --no-project -- python -I native/tests/New-TestDisk.py --casefold --output-dir .lab/casefold --verify-copy .lab/casefold/trial.vhd
+```
+
 ## LZO와 LZO-RLE · 2026년 12월 14일
 
 Windows 11 x64 게스트에서 `f2fswin.sys`에만 Driver Verifier 표준 검사를 한 번의 부팅 동안 적용했다. SDK·WDK 10.0.28000.3231로 빌드한 서명 전 SYS의 SHA-256은 `ae1739ccc1a3a0b4fab0c5f99701d4c7fdb8a9eb5ff1ff224765949181ddc49a`이다.

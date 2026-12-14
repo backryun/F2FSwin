@@ -62,6 +62,9 @@
 #define FEATURE_EXTRA_ATTR 0x0008u
 #define FEATURE_EXTRA_DEPENDENTS (0x0010u | 0x0020u | 0x0040u | 0x0100u | 0x2000u)
 #define FEATURE_FLEX_XATTR 0x0040u
+#define FEATURE_CASEFOLD 0x1000u
+#define ENCODING_UTF8_12_1 1u
+#define INODE_CASEFOLD 0x40000000u
 #define FEATURE_COMPRESSION 0x2000u
 #define INODE_COMPRESS 0x0004u
 #define INODE_NOCOMPRESS 0x0400u
@@ -285,6 +288,11 @@ static int parse_super(F2_VOLUME *v, const uint8_t *s)
         return F2_UNSUPPORTED;
     if ((features & FEATURE_EXTRA_DEPENDENTS) != 0 && (features & FEATURE_EXTRA_ATTR) == 0)
         return F2_BAD;
+    if (features & FEATURE_CASEFOLD) {
+        if (le16(s + 2758) != ENCODING_UTF8_12_1 ||
+            (le16(s + 2760) & ~(F2_ENCODING_STRICT | F2_ENCODING_NO_COMPAT_FALLBACK)))
+            return F2_UNSUPPORTED;
+    }
 
     uint32_t sector_bits = le32(s + 8);
     if (sector_bits < 9 || sector_bits > 12 || le32(s + 12) != 12 - sector_bits)
@@ -326,6 +334,7 @@ static int parse_super(F2_VOLUME *v, const uint8_t *s)
     v->main_end = end;
     v->payload = payload;
     v->features = features;
+    v->encoding_flags = (features & FEATURE_CASEFOLD) ? le16(s + 2760) : 0;
     memcpy(v->uuid, s + 108, sizeof(v->uuid));
     v->seed = crc32(UINT32_MAX, v->uuid, sizeof(v->uuid));
     v->serial = crc32(SUPER_MAGIC, v->uuid, sizeof(v->uuid));
@@ -712,6 +721,11 @@ int f2_inode(F2_VOLUME *v, uint32_t ino, F2_NODE *out)
     node.size = le64(p + 16);
     /* A directory can carry an inheritance flag without compressed data. */
     uint32_t attributes = le32(p + 80);
+    if (attributes & INODE_CASEFOLD) {
+        if (node.kind != F2_DIR || !(v->features & FEATURE_CASEFOLD))
+            return F2_BAD;
+        node.casefold = 1;
+    }
     if (node.kind == F2_SYMLINK && (attributes & INODE_COMPRESS) != 0)
         node.unsupported = 1;
     if ((node.kind == F2_FILE || node.kind == F2_DIR) && (attributes & INODE_COMPRESS) != 0) {

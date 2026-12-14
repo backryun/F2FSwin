@@ -21,6 +21,8 @@
 #define F2_SPECIAL 3u
 #define F2_SYMLINK 4u
 #define F2_SYMLINK_MAX (F2_BLOCK - 1u)
+#define F2_ENCODING_STRICT 1u
+#define F2_ENCODING_NO_COMPAT_FALLBACK 2u
 
 typedef int (*F2_READ_BLOCK)(void *context, uint32_t block, uint8_t *out);
 /* Optional synchronous read of 2..F2_MAX_READ_BLOCKS consecutive blocks.
@@ -40,6 +42,7 @@ typedef struct {
     uint32_t inline_data, data_start, addresses, links;
     uint32_t compression; /* Parser-private mode. Zero for ordinary files. */
     uint32_t cluster_pages; /* Zero or a power of two from 4 through 256. */
+    uint32_t casefold; /* Only a directory can apply folding to its children. */
 } F2_NODE;
 
 typedef struct {
@@ -50,6 +53,7 @@ typedef struct {
     uint64_t bytes, cp_version, main_end;
     uint32_t features, cp_flags, journal_count, serial;
     uint16_t label[32]; /* NUL-terminated or 32 code units */
+    uint16_t encoding_flags;
     F2_NODE root;
     uint8_t uuid[16];
     /* Parser implementation may extend below this line. No dynamic storage. */

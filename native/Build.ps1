@@ -18,7 +18,7 @@ Invoke-F2KitBuild -DriverKit -Action {
         '/external:W0',"/external:I$inc\km","/external:I$inc\shared",
         "/Fd$obj\f2fswin-compile.pdb")
     if ($Analyze) { $opts += @('/analyze','/analyze:external-') }
-    $sources = @('f2core','f2lz4','f2lzo','f2zstd','path','open','query','volume','driver')
+    $sources = @('f2core','f2lz4','f2lzo','f2zstd','f2unicode','path','open','query','volume','driver')
     $objects = @()
     foreach ($source in $sources) {
         $inputFile = "$native\$source.c"
@@ -42,6 +42,7 @@ Invoke-F2KitBuild -DriverKit -Action {
     Copy-Item -LiteralPath "$native\vendor\minilzo\COPYING" -Destination "$licenses\miniLZO-COPYING.txt"
     Copy-Item -LiteralPath "$native\vendor\minilzo\README.md" -Destination "$licenses\miniLZO.md"
     Copy-Item -LiteralPath "$native\vendor\zstd\LICENSE" -Destination "$licenses\Zstandard.txt"
+    Copy-Item -LiteralPath "$native\vendor\unicode\LICENSE" -Destination "$licenses\Unicode.txt"
     Get-FileHash -LiteralPath "$package\f2fswin.sys",$inf,"$package\f2fswin.cat" | Format-Table Hash,Path -AutoSize
     Write-Output 'Development package only. No signing, installation or change to the boot configuration.'
 }

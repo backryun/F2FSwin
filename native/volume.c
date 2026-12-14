@@ -323,7 +323,8 @@ NTSTATUS F2Verify(F2_VCB *v, PVPB vpb)
         } else if (rc != F2_OK || capacity != v->Capacity ||
             !RtlEqualMemory(check->uuid, v->Fs.uuid, sizeof(check->uuid)) ||
             check->bytes != v->Fs.bytes || check->cp_version != v->Fs.cp_version ||
-            check->root.block != v->Fs.root.block || check->features != v->Fs.features) {
+            check->root.block != v->Fs.root.block || check->features != v->Fs.features ||
+            check->encoding_flags != v->Fs.encoding_flags || check->root.casefold != v->Fs.root.casefold) {
             status = STATUS_WRONG_VOLUME;
         } else {
             check->reserve = ReserveWorkspace;

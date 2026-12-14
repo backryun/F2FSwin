@@ -21,8 +21,7 @@ fixture in a partitioned VHD.
    owner before returning bytes. Inline files are read from the inode.
    Holes and unwritten reservations read as zeroes.
 4. [query.c](query.c) converts UTF-8 names to UTF-16 and keeps a directory
-   cursor for each handle. An exact match takes precedence over a
-   case-insensitive match. This can differ from Linux Unicode casefolding.
+   cursor for each handle. Directory listings retain the spelling on disk.
 
 Within one read or directory query, the parser remembers the validated
 node at each depth of the block tree. A node ID and its logical offset must
@@ -40,6 +39,29 @@ keeps the initial 4 KiB buffer and reads one block at a time.
 volume. The parser has no block write callback. It does not apply Linux
 UIDs, GIDs, POSIX ACLs or SELinux policies.
 
+## File name lookup
+
+The volume's `CASEFOLD` feature enables per-directory matching. Only a
+directory marked `+F` uses [Unicode 12.1 tables](vendor/unicode/README.md).
+For ordinary opens and literal directory queries, [f2unicode.c](f2unicode.c)
+applies full case folding, canonical decomposition and combining mark
+ordering, and removes default ignorable characters. For example, a caller
+can use decomposed Hangul to open a name stored as composed syllables.
+The driver returns the original spelling, even if its length differs.
+
+F2FS limits the original component to 255 UTF-8 bytes. The comparison
+key must also fit a terminating NUL in 255 bytes. Empty or oversized keys
+require an exact match, or fail the lookup when strict encoding is set.
+Unknown encodings and unknown encoding flags prevent mounting.
+
+An ordinary directory can contain both `Base.txt` and `base.txt`, so
+it reports `FILE_CS_FLAG_CASE_SENSITIVE_DIR`. For a normal Windows open
+the driver tries the exact spelling first, then accepts a unique match
+under Windows case comparison. It rejects an ambiguous request such as
+`BASE.txt`. A `+F` directory reports the flag clear. Explicit case-sensitive
+Windows requests use exact spelling. Wildcard expressions keep Windows
+matching semantics. Encrypted directories remain unsupported.
+
 ## Hard links and symbolic links
 
 Hard links to the same inode share a file ID and share-access checks.
@@ -48,7 +70,8 @@ with `FileHardLinkInformation` is not implemented.
 
 The driver reads symbolic links stored inline or in one data block. It
 resolves each target from the containing directory or, for an absolute
-target, the mounted F2FS root. The target must use exact UTF-8 names.
+target, the mounted F2FS root. Each component uses exact UTF-8 spelling
+in ordinary directories and Unicode lookup in `+F` directories.
 The driver rejects paths that climb above the root, Windows drive and UNC
 paths, and chains that require more than 40 links per open.
 

@@ -4,10 +4,15 @@
 #include <ntdddisk.h>
 #include <ntddstor.h>
 #include "f2core.h"
+#include "f2unicode.h"
 
 #define F2_TAG 'oR2F'
 #define F2_NAME_MAX 255
 #define F2_PATH_BYTES 32760u
+typedef struct {
+    int Length;
+    uint8_t Bytes[F2_KEY_BYTES];
+} F2_NAME_KEY;
 typedef struct _F2_FCB {
     FSRTL_ADVANCED_FCB_HEADER Header;
     FAST_MUTEX Mutex;
@@ -77,6 +82,8 @@ VOID F2ScheduleRetirement(F2_VCB *v);
 NTSTATUS F2Open(F2_VCB *v, PIO_STACK_LOCATION stack);
 NTSTATUS F2Resolve(F2_VCB *v, PIO_STACK_LOCATION sp, F2_CCB *c, F2_NODE *node);
 NTSTATUS F2LinkDirectory(F2_VCB *v, const F2_CCB *parent, const F2_NODE *link, BOOLEAN *directory);
+NTSTATUS F2NameKey(const F2_VCB *v, PCUNICODE_STRING name, F2_NAME_KEY *key);
+BOOLEAN F2MatchesKey(const F2_NAME_KEY *key, PCUNICODE_STRING name);
 NTSTATUS F2GetReparse(F2_CCB *c, PVOID buffer, ULONG size, PULONG_PTR written);
 PSECTION_OBJECT_POINTERS F2ReleaseFile(F2_VCB *v, PFILE_OBJECT file, BOOLEAN close);
 VOID F2Unlock(F2_VCB *v);

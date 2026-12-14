@@ -18,9 +18,13 @@ The driver reads regular files, including inline data and sparse files.
 Compressed files can use LZO, LZO-RLE, LZ4, LZ4HC or Zstandard with
 clusters from 16 KiB to 1 MiB.
 
+In directories marked for casefolding (`+F`), F2FSwin uses the volume's
+Unicode 12.1 rules. For example, opening `STRASSE.TXT` can find `Straße.txt`.
+Directory listings preserve the original spelling.
+
 Hard links share a file ID. F2FSwin follows symbolic links within the
 mounted volume. An absolute target such as `/data.bin` starts at the root
-of that volume. Names in the link target must match the spelling on disk.
+of that volume. Link targets use exact spelling outside `+F` directories.
 
 F2FSwin cannot open encrypted files or files protected by fs-verity.
 Directory listings may omit names that
@@ -69,6 +73,7 @@ F2FSwin is licensed under the [GNU General Public License, version 3 only](LICEN
 The driver includes [LZ4](native/vendor/lz4/LICENSE) under BSD-2-Clause,
 [Zstandard](native/vendor/zstd/LICENSE) under BSD-3-Clause and a
 [modified miniLZO](native/vendor/minilzo/README.md) under GPL-2.0-or-later.
+The [Unicode tables](native/vendor/unicode/README.md) use the Unicode License v3.
 The build copies the license texts to `artifacts/native/licenses/`. When distributing
 the driver, include these notices and provide the corresponding source for
 that build as required by GPLv3.

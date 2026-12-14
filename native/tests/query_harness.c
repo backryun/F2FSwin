@@ -36,7 +36,12 @@ BOOLEAN (NTAPI *__imp_FsRtlIsNameInUnUpcasedExpression)(PUNICODE_STRING, PUNICOD
 static const char *rows[] = {"a.txt", "bad:ads", "\xED\x95\x9C\xEA\xB8\x80.txt",
                              "e\xF0\x9F\x99\x82.txt", "last.bin"};
 
-enum { LINK_ROOT = 3, LINK_SUB, LINK_NESTED, LINK_DATA, LINK_CHILD };
+enum {
+    LINK_ROOT = 3, LINK_SUB, LINK_NESTED, LINK_DATA, LINK_CHILD,
+    FOLD_DIR = 60, FOLD_STREET, FOLD_CAFE, FOLD_SUBDIR, FOLD_DATA,
+    FOLD_ABSOLUTE_LINK, FOLD_RELATIVE_LINK, PLAIN_STREET, PLAIN_FIRST, PLAIN_SECOND,
+    FOLD_EXPANDING_DIR, FOLD_EXPANDING_FILE
+};
 static BOOLEAN TestLinks;
 static const struct {
     ULONG parent;
@@ -72,6 +77,18 @@ static const struct {
     {LINK_ROOT, 38, F2_SYMLINK, "self", "."},
     {LINK_ROOT, 39, F2_SYMLINK, "double-root", "//Sub"},
     {LINK_NESTED, 40, F2_SYMLINK, "outside-dir", "../../Data.bin"},
+    {LINK_ROOT, FOLD_DIR, F2_DIR, "Folded", NULL},
+    {FOLD_DIR, FOLD_STREET, F2_FILE, "Stra\xC3\x9F" "e.txt", NULL},
+    {FOLD_DIR, FOLD_CAFE, F2_FILE, "CAF\xC3\x89.txt", NULL},
+    {FOLD_DIR, FOLD_SUBDIR, F2_DIR, "Ma\xC3\x9F" "e", NULL},
+    {FOLD_SUBDIR, FOLD_DATA, F2_FILE, "Data.bin", NULL},
+    {LINK_ROOT, FOLD_ABSOLUTE_LINK, F2_SYMLINK, "to-fold", "/Folded/MASSE/DATA.BIN"},
+    {FOLD_DIR, FOLD_RELATIVE_LINK, F2_SYMLINK, "within", "STRASSE.TXT"},
+    {LINK_SUB, PLAIN_STREET, F2_FILE, "Stra\xC3\x9F" "e.txt", NULL},
+    {LINK_SUB, PLAIN_FIRST, F2_FILE, "ReadMe.TXT", NULL},
+    {LINK_SUB, PLAIN_SECOND, F2_FILE, "README.txt", NULL},
+    {FOLD_DIR, FOLD_EXPANDING_DIR, F2_DIR, "E\xCC\x81tage", NULL},
+    {FOLD_EXPANDING_DIR, FOLD_EXPANDING_FILE, F2_FILE, "End.txt", NULL},
 };
 
 int f2_next(F2_VOLUME *v, const F2_NODE *dir, uint64_t *cursor, F2_ENTRY *out)
@@ -116,6 +133,7 @@ int f2_inode(F2_VOLUME *v, uint32_t ino, F2_NODE *out)
             if (links[i].ino != ino)
                 continue;
             out->kind = links[i].kind;
+            out->casefold = ino == FOLD_DIR || ino == FOLD_SUBDIR || ino == FOLD_EXPANDING_DIR;
             out->links = ino == LINK_DATA ? 3 : (out->kind == F2_DIR ? 2 : 1);
             out->size = links[i].target ? (uint64_t)strlen(links[i].target) :
                 (out->kind == F2_DIR ? 0 : 14);
@@ -591,6 +609,80 @@ static void Paths(void)
     puts("PASS WDK path resolution, hard link identities, scoped symbolic links, and reparse data.");
 }
 
+static void CheckNameQuery(PCWSTR pattern, PCWSTR expected, ULONG ino)
+{
+    UNICODE_STRING search;
+    RtlInitUnicodeString(&search, pattern);
+    NTSTATUS status = RunQ(FileIdExtdDirectoryInformation, SL_RETURN_SINGLE_ENTRY, sizeof(output), &search);
+    if (expected == NULL) {
+        Check(status == STATUS_NO_SUCH_FILE && written == 0);
+        return;
+    }
+    Check(status == STATUS_SUCCESS && written != 0);
+    PFILE_ID_EXTD_DIR_INFORMATION row = (PFILE_ID_EXTD_DIR_INFORMATION)output;
+    ULONG id;
+    memcpy(&id, &row->FileId, sizeof(id));
+    Check(id == ino && row->NextEntryOffset == 0);
+    CheckName(expected, row->FileName, row->FileNameLength);
+    Check(RunQ(FileIdExtdDirectoryInformation, SL_RETURN_SINGLE_ENTRY,
+               sizeof(output), NULL) == STATUS_NO_MORE_FILES && written == 0);
+}
+
+static void Casefold(void)
+{
+    TestLinks = TRUE;
+    Check(f2_inode(&volume.Fs, LINK_ROOT, &volume.Fs.root) == F2_OK);
+    CheckPath(L"\\Folded\\STRASSE.TXT", L"\\Folded\\Stra\u00DFe.txt", FOLD_STREET, F2_FILE, 1);
+    CheckPath(L"\\Folded\\cafe\u0301.txt", L"\\Folded\\CAF\u00C9.txt", FOLD_CAFE, F2_FILE, 1);
+    CheckPath(L"\\Folded\\MASSE\\DATA.BIN", L"\\Folded\\Ma\u00DFe\\Data.bin", FOLD_DATA, F2_FILE, 1);
+    CheckPath(L"\\Folded\\\u00C9TAGE\\END.TXT", L"\\Folded\\E\u0301tage\\End.txt",
+              FOLD_EXPANDING_FILE, F2_FILE, 1);
+    CheckPath(L"\\Folded\\strasse.txt", L"\\Folded\\Stra\u00DFe.txt", FOLD_STREET, F2_FILE, 1);
+    CheckPathError(L"\\Folded\\STRASSE.TXT", SL_CASE_SENSITIVE, STATUS_OBJECT_NAME_NOT_FOUND);
+    CheckPath(L"\\Sub\\Stra\u00DFe.TXT", L"\\Sub\\Stra\u00DFe.txt", PLAIN_STREET, F2_FILE, 1);
+    CheckPathError(L"\\Sub\\STRASSE.TXT", 0, STATUS_OBJECT_NAME_NOT_FOUND);
+    CheckPathError(L"\\Sub\\readme.txt", 0, STATUS_OBJECT_NAME_COLLISION);
+    CheckPath(L"\\Sub\\README.txt", L"\\Sub\\README.txt", PLAIN_SECOND, F2_FILE, 1);
+
+    CheckPath(L"\\to-fold", L"\\Folded\\Ma\u00DFe\\Data.bin", FOLD_DATA, F2_FILE, 1);
+    CheckPath(L"\\Folded\\within", L"\\Folded\\Stra\u00DFe.txt", FOLD_STREET, F2_FILE, 1);
+    Reparse(L"\\Folded\\within", L"\\Folded\\Stra\u00DFe.txt", L"Stra\u00DFe.txt", FALSE);
+
+    Check(f2_inode(&volume.Fs, FOLD_DIR, &fcb.Node) == F2_OK);
+    Handle();
+    Check(F2QueryFile(&volume, &ccb, &file, FileCaseSensitiveInformation, output,
+                      sizeof(output), &written) == STATUS_SUCCESS);
+    Check(written == sizeof(FILE_CASE_SENSITIVE_INFORMATION) &&
+          ((PFILE_CASE_SENSITIVE_INFORMATION)output)->Flags == 0);
+    CheckNameQuery(L"STRASSE.TXT", L"Stra\u00DFe.txt", FOLD_STREET);
+    Handle();
+    CheckNameQuery(L"cafe\u0301.txt", L"CAF\u00C9.txt", FOLD_CAFE);
+    Handle();
+    file.Flags |= FO_OPENED_CASE_SENSITIVE;
+    CheckNameQuery(L"STRASSE.TXT", NULL, 0);
+    Handle();
+    CheckNameQuery(L"Stra\u00DFe.txt", L"Stra\u00DFe.txt", FOLD_STREET);
+    file.Flags &= ~FO_OPENED_CASE_SENSITIVE;
+    Handle();
+    CheckNameQuery(L"*.BIN", NULL, 0);
+    Handle();
+    CheckNameQuery(L"Str*.txt", L"Stra\u00DFe.txt", FOLD_STREET);
+
+    Check(f2_inode(&volume.Fs, LINK_SUB, &fcb.Node) == F2_OK);
+    Handle();
+    Check(F2QueryFile(&volume, &ccb, &file, FileCaseSensitiveInformation, output,
+                      sizeof(output), &written) == STATUS_SUCCESS);
+    Check(written == sizeof(FILE_CASE_SENSITIVE_INFORMATION) &&
+          ((PFILE_CASE_SENSITIVE_INFORMATION)output)->Flags == FILE_CS_FLAG_CASE_SENSITIVE_DIR);
+    CheckNameQuery(L"STRASSE.TXT", NULL, 0);
+    Handle();
+    CheckNameQuery(L"Stra\u00DFe.TXT", L"Stra\u00DFe.txt", PLAIN_STREET);
+    Handle();
+    Check(allocations == 0);
+    TestLinks = FALSE;
+    puts("PASS WDK casefold lookup, preserved spelling, relative and absolute link targets, and directory queries.");
+}
+
 int main(void)
 {
     volume.Target = &disk;
@@ -600,6 +692,7 @@ int main(void)
     Directory();
     Attributes();
     Paths();
+    Casefold();
     puts("PASS  WDK query object and NTDLL string routines. UTF-8, name filtering, directory flags, case, pagination, boundary lengths, SEH and file/volume attributes.");
     return 0;
 }
