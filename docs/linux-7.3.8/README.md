@@ -30,7 +30,7 @@
 2. CP 팩의 시작과 끝을 모두 검증하고 버전이 최신인 완결 팩을 선택한다. 롤포워드나 고아 정리가 필요하면 쓰기 없이 중단한다.
 3. 루트 inode 3부터 시작한다. NID를 NAT 저널에서 먼저 찾고 없을 때만 버전 비트맵이 가리키는 NAT 사본을 사용한다. SIT와 노드 푸터로 해당 블록이 유효한지 확인한다.
 4. 디렉터리에서 이름이 차지한 8바이트 슬롯 수를 계산해 자식 inode 번호를 얻는다. 디렉터리가 inode 내부에 있는 경우와 별도 블록인 경우를 구분한다.
-5. 데이터가 inode 내부에 있으면 검증한 길이만 복사한다. 일반 데이터는 inode 주소, 직접 노드 두 개, 간접 노드 두 개, 이중 간접 노드 한 개 순으로 찾는다. 0과 미기록 예약 주소에서는 0을 반환한다. 할당된 블록은 SIT 확인 후 SSA 또는 현재 세그먼트 요약의 부모 NID·버전·슬롯을 검사한다.
+5. 데이터가 inode 내부에 있으면 검증한 길이만 복사한다. 일반 데이터는 inode 주소, 직접 노드 두 개, 간접 노드 두 개, 이중 간접 노드 한 개 순으로 찾는다. 0과 미기록 예약 주소에서는 0을 반환한다. 할당된 블록은 SIT 확인 후 SSA 또는 현재 세그먼트 요약의 부모 NID·버전·슬롯을 검사한다. SSA가 없는 `RO` 형식은 마운트할 때 전체 주소 트리와 SIT의 할당 내역을 대조한다.
 6. Windows는 원본 장치를 파일시스템 아래에서 읽는다. 반환 경로에는 파일·볼륨 정보, 핸들별 디렉터리 커서, 파일 위치, 공유 접근, 읽기 전용 상태가 필요하다.
 
 ## 구현 순서와 완료 조건
@@ -51,7 +51,7 @@
 | 10 | SSA 역참조, 현재 세그먼트 요약, 타 파일 오연결 | 이미지 통과. 일반 SSA와 현재 세그먼트의 일반·compact 요약을 확인. 다른 파일이나 다른 슬롯의 유효 블록 거부. 2페이지 compact SSR은 합성 검사 |
 | 11 | 7.3.8 기록 표본, 서명과 Windows 검증 VM | Linux·C·테스트 서명한 Windows 드라이버에서 일반 파일 7개와 압축 시험 디스크 3개의 파일 22개 해시 일치. [Hyper-V 시험](../../native/tests/HyperV.md)에서 Driver Verifier 표준 검사와 대조군 병렬 읽기 64회 수행. 손상 볼륨의 커널 마운트 거부, 장기 부하와 배포용 서명은 남아 있다. |
 | 12 | xattr·ACL·소유권, 하드 링크, 심볼릭 링크, casefold | 부분. [`user.*` 확장 속성 조회, 하드 링크의 파일 ID·공유 모드, 볼륨 내부 심볼릭 링크, `+F` 디렉터리의 Unicode 12.1 이름 조회](../../native/tests/HyperV.md)를 검증했다. 하드 링크 전체 이름 열거, Linux 권한 적용, 암호화된 이름 조회는 미지원 |
-| 13 | 특수 RO, packed SSA, 큰 페이지, 다중 장치·존 | 미지원. 각 형식의 실이미지·잘못된 장치 조합을 별도로 검증 |
+| 13 | 특수 RO, packed SSA, 큰 페이지, 다중 장치·존 | 부분. [Linux 7.3.8 특수 RO 이미지](../../tests/fixtures/readonly-7.3.8.txt)는 SSA가 없고 main 영역이 72 GiB 이하인 경우 지원한다. [파서 시험](../../native/tests/test_readonly.py)에서 중복·누락 주소와 간접·이중 간접 트리를 검사했다. packed SSA, 큰 페이지, 다중 장치·존은 미지원 |
 | 14 | LZO, LZ4, Zstd, LZO-RLE | 네 가지 형식의 읽기를 [Windows 게스트](../../native/tests/HyperV.md)에서 확인. [miniLZO 2.10과 RLE 확장](../../native/vendor/minilzo/README.md), [LZ4 v1.11.1](../../native/vendor/lz4/README.md), [Zstd v1.6.0](../../native/vendor/zstd/README.md)을 사용한다. LZ4HC와 일반 구간 혼합, 선택적 체크섬도 지원한다. Linux 표본으로 LZ4는 16 KiB~1 MiB의 7가지 크기, LZO·LZO-RLE는 16 KiB와 1 MiB를 검사했다. 압축 쓰기는 미지원 |
 | 15 | fs-verity, fscrypt | 부분. 비압축·비암호화 파일의 [fs-verity v1 검증](../../native/README.md#fs-verity)을 구현했다. 내장 서명 확인, 압축과 verity를 함께 쓴 파일, fscrypt는 미지원 |
 | 16 | 비정상 종료의 읽기 전용 복구 뷰 | 미구현. 메모리 안에서만 복구하고 Linux 기준 결과와 대조 |
@@ -85,7 +85,7 @@
 | [D20](disk.md#d20) | `parse_sit_journal`, `check_live_block` | SIT 저널 항목 수와 중복 검사. 테이블보다 우선 |
 | [D21](disk.md#d21) | 생략 | 누적 쓰기 통계는 파일 읽기에 사용하지 않음 |
 | [D22](disk.md#d22) | `parse_checkpoint` | compact와 일반 요약에서 NAT·SIT 저널의 위치 구분 |
-| [D23](disk.md#d23) | `parse_data_segments`, `check_data_owner` | 일반 SSA, LFS·SSR 현재 세그먼트 처리. packed SSA는 13단계 |
+| [D23](disk.md#d23) | `parse_data_segments`, `check_data_owner`, `check_ro_allocation` | 일반 SSA, LFS·SSR 현재 세그먼트와 SSA 없는 RO 형식의 할당 검사. packed SSA는 미지원 |
 | [D24](disk.md#d24) | `f2_next` | inode 번호, 이름 길이와 연속 슬롯 검사. 이름 해시를 이용한 가속 생략 |
 | [D25](disk.md#d25) | `f2_next` | 인라인·블록 디렉터리의 할당 비트맵과 이름 배열, 재개 커서 |
 | [D26](disk.md#d26) | `f2_xattrs` | 인라인과 외부 노드의 결합 영역에서 헤더 매직과 참조 수 검사 |

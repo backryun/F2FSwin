@@ -78,6 +78,8 @@ Linux `v7.3.8`의 `fs/f2fs/` 하위 31개 파일을 기준으로 정리했습니
 
 일반 데이터 블록은 SIT에서 사용 여부와 종류를 검사한 뒤 소유권을 확인합니다. 닫힌 세그먼트는 SSA를, 현재 세그먼트는 체크포인트의 [compact 요약](https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/fs/f2fs/segment.c?h=v7.3.8#n4460) 또는 [일반 요약](https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/fs/f2fs/segment.c?h=v7.3.8#n4524)을 봅니다. 부모 노드 번호·NAT 버전·주소 슬롯을 대조해 다른 파일의 유효 블록을 잘못 읽는 경우를 거부합니다. 이는 메타데이터 일관성 검사이며 파일 내용의 암호학적 무결성을 증명하지 않습니다.
 
+`mkfs.f2fs -O ro`로 만든 [특수 RO 표본](../../tests/fixtures/readonly-7.3.8.txt)은 SSA가 없습니다. 활성 로그는 hot data와 hot node 두 개입니다. NAT·SIT 저널을 적용한 뒤 마운트와 미디어 재검증 때 모든 활성 inode의 주소 트리를 따라갑니다. 물리 데이터 블록의 SIT 비트를 한 번씩 지우면서 중복, 미할당 참조와 누락을 검출합니다. 유효한 주소 두 개가 서로 바뀐 경우에는 이를 구별할 수 없습니다. 활성 노드가 많으면 초기 검사가 길어지며 main 영역 1 GiB마다 임시 버퍼 32 KiB가 필요합니다.
+
 - **구현된 기본 읽기 경로.** 단일 장치의 4 KiB 블록 F2FS, 체크포인트 정본 선택, NAT·SIT 사본과 저널, inode·노드와 참조 블록의 검증, 슬롯 열거, 인라인과 일반/희소 파일 읽기입니다. Windows가 이해하는 속성과 디렉터리 레코드를 만들어 로컬 볼륨에 제공합니다. [C 파서](../../native/f2core.c) · [Windows 조회 처리](../../native/query.c)
 - **읽기 호환성을 늘리려면 필요한 기능.** 압축 클러스터는 코덱만 추가해서 읽을 수 없으며 블록 매핑·길이·체크섬·실패 처리가 함께 필요합니다. 암호화는 암호화 정책 및 파일별 context·키와 이름/데이터 변환, verity 보장은 descriptor와 파일 페이지 검증이 필요합니다. 여러 장치와 zoned 및 특수 요약 배치를 지원하려면 위치 변환과 장치별 경계를 다시 확인해야 합니다. Unicode 이름 규칙과 Linux 권한·xattr, 심볼릭 링크를 노출하려면 Windows에서 충돌·보안을 어떻게 처리할지 결정해야 합니다. [압축 I/O][decompress] · [fscrypt 연결][crypto] · [verity 접점][verity] · [장치 검색][devices]
 - **원본에 쓰는 기능.** Linux의 할당, GC, discard, 체크포인트 쓰기, quota 갱신, 복구 재생은 원본을 수정합니다. 현재 드라이버는 읽기 전용이며 커널을 로드한 운영체제에서 쓰기 동작을 제공하지 않습니다. [공간 회수][gc-move] · [CP 쓰기][cp-write] · [롤포워드][recover]

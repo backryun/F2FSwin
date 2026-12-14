@@ -40,9 +40,15 @@ TEST_API void workspace_limit(F2_VOLUME *volume, uint32_t limit)
 {
     TEST_VOLUME *v = (TEST_VOLUME *)volume;
     v->limit = limit;
-    v->fs.reserve = reserve_test;
+}
+
+TEST_API int mount_image(F2_VOLUME *volume, F2_READ_BLOCK read_block, uint64_t bytes)
+{
+    TEST_VOLUME *v = (TEST_VOLUME *)volume;
+    int status = f2_mount(volume, read_block, v, bytes, reserve_test);
     v->fs.decode_zstd = f2_zstd_decode;
     v->fs.hash = hash_test;
+    return status;
 }
 
 TEST_API uint32_t workspace_bytes(F2_VOLUME *volume)

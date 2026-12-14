@@ -1,0 +1,52 @@
+SPDX-License-Identifier: GPL-3.0-only
+
+readonly-7.3.8.img.gz
+
+Alpine Linux 7.3.8-0-virt and f2fs-tools 1.16.0-r4 generated this 128 MiB
+F2FS image in QEMU with mkfs.f2fs -O ro and sload.f2fs. The only superblock
+feature is F2FS_FEATURE_RO (0x4000). The label is F2FS-READONLY.
+An independent Linux 7.3.8 boot attached the device read-only and mounted it
+with ro,norecovery. Linux reported active_logs=2 and verified all four file
+hashes. Comparing the whole raw image before and after the mount confirmed
+that the image was unchanged.
+
+Path               Bytes     Inode  Contents
+bulk.bin         4194441         4  1,024 full blocks and a 137-byte tail
+empty.bin              0         5  empty
+short.txt             22         6  ASCII "F2FS read-only layout" plus LF
+sub/nested.txt        22         9  ASCII "Nested read-only file" plus LF
+
+Every byte of logical block i of bulk.bin is 65 + (i modulo 26).
+Block numbering starts at 0. Linux FIEMAP reports a single 1,025-block
+extent beginning at physical block 3076. It covers closed main segments 0
+and 1 and ends in current data segment 2. The last block reaches EOF after
+137 bytes. The file also uses one direct node (NID 8).
+
+The device has 512-byte sectors, 4 KiB blocks and 512 blocks per segment.
+Checkpoint, SIT, NAT and main areas begin at blocks 2, 1026, 2050 and 3074.
+The SSA segment count is zero and its address equals the main address.
+There are 57 main segments.
+
+Both checkpoint packs have the same version. Linux selects the first.
+The active pack has eight blocks, summary start index 1, flags 0x81
+(clean unmount and NAT bits), no GC-reserved segments and two
+overprovisioned segments. Hot data is segment 2 with next offset 3.
+Hot node is segment 56 with next offset 505. The valid hot-node offsets
+in the SIT are 0 and 506 through 511. The warm and cold slots store
+segment number zero. The hot-data and hot-node summary entry areas
+contain repeated data bytes on this image, with no NAT or SIT journal
+entries. Linux read the mapped file data successfully.
+
+SHA-256 of the files
+5cf1dc0cfaf3f4164c1083617db376b4407184d132bd761036fbdb49f4277f29  bulk.bin
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  empty.bin
+8faecbd571df7ffd633acb16745fb790ac707500bf87adeefa350c79af71112f  short.txt
+952db536778b29d28f6a4030e932ace8c65dc04bbc67e88a7b522e46a2fe971d  sub/nested.txt
+
+SHA-256 of the published image
+ebec20c45c911fd132423e1dab6414d7c26c1c4d23cbbc6a607d7ba388aeb5f2  readonly-7.3.8.img
+14dae4e7d73ac29f4f8a4094555883bd42f38dcf4548c2d90602ecd0a5a536be  readonly-7.3.8.img.gz
+
+Run native/tests/make_readonly_fixture.py with the Linux 7.3.8 runtime
+and Alpine x86-64 f2fs-tools APKs to generate and verify an equivalent
+image. The tools generate a new volume UUID and checkpoint version.

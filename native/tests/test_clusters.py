@@ -101,10 +101,9 @@ def check_cache(dll, raw, entries, contents):
         assert vol.read(b, 0, 16) == (IO, b"")
         backing.failed.clear()
         assert vol.read(a, 0, 64) == (OK, first[:64])
-        # A successful remount resets the key and both callbacks.
+        # A successful remount resets the key and restores the callbacks.
         backing.failed.add(src[0])
-        assert dll.f2_mount(vol.handle, backing.callback, vol.handle, len(raw)) == OK
-        dll.workspace_limit(vol.handle, 0xffffffff)
+        assert dll.mount_image(vol.handle, backing.callback, len(raw)) == OK
         assert vol.read(vol.inode(a.ino), 0, 64) == (IO, b"")
         assert vol.read(vol.inode(b.ino), 0, 64) == (OK, second[:64])
 

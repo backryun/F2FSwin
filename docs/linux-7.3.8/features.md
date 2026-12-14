@@ -24,7 +24,7 @@
 | S12 | 00800 | SB_CHKSUM | 슈퍼블록 CRC | 처리. 정상 복사본을 선택하며 두 사본 손상 시 거부 |
 | S13 | 01000 | CASEFOLD | 디렉터리별 Unicode 정규화·대소문자 무시 | `+F` 디렉터리의 일반 열기와 이름 지정 조회에 [Unicode 12.1 비교](../../native/README.md#file-name-lookup)를 적용한다. 암호화된 이름은 미지원 |
 | S14 | 02000 | COMPRESSION | 클러스터 단위 압축 | 읽기 지원. LZO·LZO-RLE·LZ4·LZ4HC·Zstd의 4~256페이지 클러스터와 선택적 CRC32 검증 |
-| S15 | 04000 | RO | 읽기 전용으로 제작한 특수 레이아웃 | 현재 볼륨 거부. 일반 볼륨을 Windows에서 읽기 전용으로 여는 동작과 구별 |
+| S15 | 04000 | RO | 읽기 전용으로 제작한 특수 레이아웃 | [SSA가 없는 4 KiB 단일 장치 이미지](../../native/README.md#read-only-images)를 지원한다. 마운트와 미디어 재검증 때 SIT와 모든 활성 inode의 주소 트리를 대조한다. main 영역은 최대 72 GiB |
 | S16 | 08000 | DEVICE_ALIAS | 하나의 inode에 별도 장치를 연결 | 볼륨 거부. 장치별 주소·경계·동일성 검증 필요 |
 | S17 | 10000 | PACKED_SSA | 한 블록에 여러 4 KiB 요약을 배치 가능 | 현재 볼륨 거부. 4 KiB 동등 배치와 큰 페이지 배치를 따로 검증할 것 |
 

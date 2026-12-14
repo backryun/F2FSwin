@@ -12,6 +12,8 @@
 #define SUPER_OFFSET 1024u
 #define SUPER_CRC 3068u
 #define BLOCKS_PER_SEGMENT 512u
+#define CP_CUR_NODE_SEG 36u
+#define CP_CUR_NODE_OFF 68u
 #define CP_CUR_DATA_SEG 84u
 #define CP_CUR_DATA_OFF 116u
 #define CP_FLAGS 132u
@@ -74,6 +76,7 @@
 #define ENCODING_UTF8_12_1 1u
 #define INODE_CASEFOLD 0x40000000u
 #define FEATURE_COMPRESSION 0x2000u
+#define FEATURE_RO 0x4000u
 #define INODE_COMPRESS 0x0004u
 #define INODE_NOCOMPRESS 0x0400u
 #define COMPRESS_ADDR (UINT32_MAX - 1u)
@@ -204,12 +207,9 @@ static int bitmap_selects_second(F2_VOLUME *v, uint32_t start, uint32_t bit,
     return F2_OK;
 }
 
-static int check_live_block(F2_VOLUME *v, uint32_t address, int is_node)
+/* A returned record can point into SIT_PAGE. Consume it before the next lookup. */
+static int sit_record(F2_VOLUME *v, uint32_t segment, const uint8_t **result)
 {
-    if (!is_main(v, address))
-        return F2_BAD;
-    uint32_t relative = address - v->main_blk;
-    uint32_t segment = relative / BLOCKS_PER_SEGMENT;
     const uint8_t *entry = NULL;
     for (uint32_t i = 0; i < v->sit_journal_count; ++i) {
         if (v->sit_journal[i].segment == segment) {
@@ -232,6 +232,19 @@ static int check_live_block(F2_VOLUME *v, uint32_t address, int is_node)
         if (!valid_sit_record(entry))
             return F2_BAD;
     }
+    *result = entry;
+    return F2_OK;
+}
+
+static int check_live_block(F2_VOLUME *v, uint32_t address, int is_node)
+{
+    if (!is_main(v, address))
+        return F2_BAD;
+    uint32_t relative = address - v->main_blk;
+    const uint8_t *entry;
+    int status = sit_record(v, relative / BLOCKS_PER_SEGMENT, &entry);
+    if (status != F2_OK)
+        return status;
     uint32_t type = le16(entry) >> SIT_TYPE_SHIFT;
     if ((type >= DATA_SUMMARIES) != is_node ||
         !msb_bit(entry + 2, relative % BLOCKS_PER_SEGMENT))
@@ -291,10 +304,10 @@ static int parse_super(F2_VOLUME *v, const uint8_t *s)
     if ((features & 0x0800u) != 0 &&
         (le32(s + 32) != SUPER_CRC || crc32(SUPER_MAGIC, s, SUPER_CRC) != le32(s + SUPER_CRC)))
         return F2_BAD;
-    /* Unknown extensions, zoned storage, read-only layout and multiple devices
-     * can change the mapping and summary geometry supported below. */
+    /* Unknown extensions, zoned storage and multiple devices can change
+     * the mapping and summary geometry supported below. */
     if (le32(s + 16) != 12 || le32(s + 20) != 9 ||
-        (features & ~UINT32_C(0x3ffd)) != 0 || s[2201] != 0)
+        (features & ~(UINT32_C(0x3ffd) | FEATURE_RO)) != 0 || s[2201] != 0)
         return F2_UNSUPPORTED;
     if ((features & FEATURE_EXTRA_DEPENDENTS) != 0 && (features & FEATURE_EXTRA_ATTR) == 0)
         return F2_BAD;
@@ -329,9 +342,17 @@ static int parse_super(F2_VOLUME *v, const uint8_t *s)
         return F2_BAD;
     uint32_t ssa = le32(s + 88);
     uint32_t main_block = le32(s + 92);
-    /* Unpacked SSA has one 4 KiB summary per main segment. */
-    if (main_block - ssa < le32(s + 68))
+    /* The RO format omits the SSA entirely. Never let a feature bit on
+     * an ordinary volume turn off the existing reverse mapping checks. */
+    if (features & FEATURE_RO) {
+        if (main_block != ssa)
+            return F2_UNSUPPORTED;
+        if (le32(s + 68) < 2 || !le32(s + 24) || !le32(s + 28) ||
+            (uint64_t)le32(s + 44) * le32(s + 24) != le32(s + 68))
+            return F2_BAD;
+    } else if (main_block - ssa < le32(s + 68)) {
         return F2_BAD;
+    }
 
     v->bytes = blocks * F2_BLOCK;
     v->cp = cp;
@@ -437,9 +458,19 @@ static int parse_data_segments(F2_VOLUME *v, const uint8_t *head, int compact,
         if (segment >= main_segments(v) || next >= BLOCKS_PER_SEGMENT ||
             (alloc != ALLOC_LFS && alloc != ALLOC_SSR))
             return F2_BAD;
-        for (unsigned j = 0; j < i; ++j) {
-            if (v->current_data[j].segment == segment)
+        if (v->features & FEATURE_RO) {
+            /* Only hot data and hot node are active. The unused fields
+             * can repeat segment zero, but must still be in range. */
+            uint32_t node_segment = le32(head + CP_CUR_NODE_SEG + 4 * i);
+            if (node_segment >= main_segments(v) ||
+                le16(head + CP_CUR_NODE_OFF + 2 * i) >= BLOCKS_PER_SEGMENT ||
+                (i == 0 && node_segment == segment))
                 return F2_BAD;
+        } else {
+            for (unsigned j = 0; j < i; ++j) {
+                if (v->current_data[j].segment == segment)
+                    return F2_BAD;
+            }
         }
         /* LFS records the used prefix. SSR keeps summaries for every slot
          * because live blocks can precede and follow the next free slot. */
@@ -553,12 +584,16 @@ static int parse_checkpoint(F2_VOLUME *v, uint32_t address, unsigned slot)
     return F2_OK;
 }
 
-int f2_mount(F2_VOLUME *v, F2_READ_BLOCK read_block, void *context, uint64_t capacity)
+static int check_ro_allocation(F2_VOLUME *v, const uint8_t *head);
+
+int f2_mount(F2_VOLUME *v, F2_READ_BLOCK read_block, void *context, uint64_t capacity,
+             F2_RESERVE reserve)
 {
     memset(v, 0, sizeof(*v));
     if (capacity < 2u * F2_BLOCK)
         return F2_NOT_F2FS;
     v->read_block = read_block;
+    v->reserve = reserve;
     v->context = context;
     v->bytes = capacity;
 
@@ -592,6 +627,11 @@ int f2_mount(F2_VOLUME *v, F2_READ_BLOCK read_block, void *context, uint64_t cap
         use_second ? CP_SECOND_PAGE : CP_FIRST_PAGE);
     if (status != F2_OK)
         return status;
+    if (v->features & FEATURE_RO) {
+        status = check_ro_allocation(v, v->scratch[use_second ? CP_SECOND_PAGE : CP_FIRST_PAGE]);
+        if (status != F2_OK)
+            return status;
+    }
     status = f2_inode(v, 3, &v->root);
     if (status != F2_OK)
         return status;
@@ -787,6 +827,197 @@ int f2_inode(F2_VOLUME *v, uint32_t ino, F2_NODE *out)
     return F2_OK;
 }
 
+/* mkfs -O ro has no SSA. Even current summary entries can contain stale
+ * bytes after sload. Collect the live data bits from SIT once, then consume
+ * each exactly once while following the address trees of all live inodes. */
+typedef struct {
+    uint8_t *data;
+    uint32_t nodes_left, inodes_left, data_left;
+} RO_MAP;
+
+static int ro_claim_data(F2_VOLUME *v, RO_MAP *map, const uint8_t *p, uint32_t count,
+                         uint32_t cluster_pages)
+{
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t block = le32(p + i * 4);
+        if (!block || block == UINT32_MAX)
+            continue;
+        if (block == COMPRESS_ADDR && cluster_pages && i % cluster_pages == 0)
+            continue;
+        if (!is_main(v, block))
+            return F2_BAD;
+        uint32_t bit = block - v->main_blk;
+        if (!msb_bit(map->data, bit) || !map->data_left)
+            return F2_BAD;
+        map->data[bit / 8] &= (uint8_t)~(0x80u >> (bit % 8));
+        --map->data_left;
+    }
+    return F2_OK;
+}
+
+/* A node cannot be used twice: NAT fixes its physical location and the
+ * footer fixes its unique owner and tree offset. No recursive kernel calls.
+ * Each level keeps its own page, just as in address_for_page(). */
+static int ro_claim_tree(F2_VOLUME *v, RO_MAP *map, const F2_NODE *inode,
+                         uint32_t nid, uint32_t offset, unsigned depth)
+{
+    static const unsigned slots[] = { NODE_PAGE, CP_FIRST_PAGE, CP_SECOND_PAGE };
+    struct { uint32_t offset, next; } path[3];
+    unsigned level = depth;
+    for (;;) {
+        uint32_t address;
+        if (!map->nodes_left)
+            return F2_BAD;
+        int status = map_node(v, nid, inode->ino, offset, slots[level], &address, NULL);
+        if (status != F2_OK)
+            return status;
+        --map->nodes_left;
+        if (level == 0) {
+            status = ro_claim_data(v, map, v->scratch[slots[0]], direct_slots(inode),
+                                   inode->cluster_pages);
+            if (status != F2_OK)
+                return status;
+            ++level;
+        } else {
+            path[level].offset = offset;
+            path[level].next = 0;
+        }
+        while (level <= depth) {
+            if (path[level].next == POINTERS) {
+                ++level;
+                continue;
+            }
+            uint32_t index = path[level].next++;
+            nid = le32(v->scratch[slots[level]] + index * 4);
+            if (nid) {
+                offset = path[level].offset + 1 + index * (level == 2 ? POINTERS + 1 : 1);
+                --level;
+                break;
+            }
+        }
+        if (level > depth)
+            return F2_OK;
+    }
+}
+
+static int ro_claim_inode(F2_VOLUME *v, RO_MAP *map, uint32_t ino, uint32_t address)
+{
+    static const uint32_t offsets[] = { 1, 2, 3, 4 + POINTERS, 5 + 2 * POINTERS };
+    F2_NODE inode;
+    int status = f2_inode(v, ino, &inode);
+    if (status != F2_OK)
+        return status;
+    if (inode.block != address || !map->nodes_left || !map->inodes_left)
+        return F2_BAD;
+    --map->nodes_left;
+    --map->inodes_left;
+    if (inode.xattr_nid) {
+        uint32_t block;
+        if (!map->nodes_left)
+            return F2_BAD;
+        status = map_node(v, inode.xattr_nid, ino, XATTR_NODE_OFFSET, NODE_PAGE, &block, NULL);
+        if (status != F2_OK)
+            return status;
+        --map->nodes_left;
+    }
+    if (inode.inline_data || inode.kind == F2_SPECIAL)
+        return F2_OK;
+    const uint8_t *raw = v->scratch[INODE_PAGE];
+    status = ro_claim_data(v, map, raw + inode.data_start, inode.addresses, inode.cluster_pages);
+    if (status != F2_OK)
+        return status;
+    for (unsigned i = 0; i < 5; ++i) {
+        uint32_t nid = le32(raw + INODE_NIDS + i * 4);
+        if (!nid)
+            continue;
+        status = ro_claim_tree(v, map, &inode, nid, offsets[i], i / 2);
+        if (status != F2_OK)
+            return status;
+    }
+    return F2_OK;
+}
+
+/* Only the two active logs have meaningful allocation cursors. SSR can
+ * have live blocks beyond the next free slot, whereas LFS cannot. */
+static int ro_free_cursor(const uint8_t *entry, uint32_t next, uint8_t alloc)
+{
+    if (alloc != ALLOC_LFS && alloc != ALLOC_SSR)
+        return 0;
+    uint32_t end = alloc == ALLOC_SSR ? next + 1 : BLOCKS_PER_SEGMENT;
+    for (uint32_t i = next; i < end; ++i)
+        if (msb_bit(entry + 2, i))
+            return 0;
+    return 1;
+}
+
+static int check_ro_allocation(F2_VOLUME *v, const uint8_t *head)
+{
+    uint32_t segments = main_segments(v);
+    uint64_t users = le64(head + 8), valid = le64(head + 16);
+    RO_MAP map = {0};
+    map.nodes_left = le32(head + 144);
+    map.inodes_left = le32(head + 148);
+    if (!map.inodes_left || map.inodes_left > map.nodes_left || map.nodes_left > valid ||
+        valid > users || users > v->main_end - v->main_blk)
+        return F2_BAD;
+    if (segments > F2_WORKSPACE_LIMIT / SIT_MAP_BYTES)
+        return F2_UNSUPPORTED;
+    map.data = v->reserve ? v->reserve(v->context, segments * SIT_MAP_BYTES) : NULL;
+    if (!map.data)
+        return F2_NO_MEMORY;
+    uint32_t nodes = 0;
+    for (uint32_t s = 0; s < segments; ++s) {
+        const uint8_t *entry;
+        int status = sit_record(v, s, &entry);
+        if (status != F2_OK)
+            return status;
+        if (s == le32(head + CP_CUR_DATA_SEG) &&
+            !ro_free_cursor(entry, le16(head + CP_CUR_DATA_OFF), head[CP_ALLOC_TYPE]))
+            return F2_BAD;
+        if (s == le32(head + CP_CUR_NODE_SEG) &&
+            !ro_free_cursor(entry, le16(head + CP_CUR_NODE_OFF), head[CP_ALLOC_TYPE + DATA_SUMMARIES]))
+            return F2_BAD;
+        uint8_t *bits = map.data + s * SIT_MAP_BYTES;
+        uint32_t count = le16(entry) & SIT_COUNT_MASK;
+        if ((le16(entry) >> SIT_TYPE_SHIFT) < DATA_SUMMARIES) {
+            memcpy(bits, entry + 2, SIT_MAP_BYTES);
+            map.data_left += count;
+        } else {
+            memset(bits, 0, SIT_MAP_BYTES);
+            nodes += count;
+        }
+    }
+    if (nodes != map.nodes_left || nodes + map.data_left != valid)
+        return F2_BAD;
+
+    /* Read all checkpoint fields above before reusing the CP scratch pages. */
+    for (uint32_t s = 0; s < segments; ++s) {
+        const uint8_t *entry;
+        int status = sit_record(v, s, &entry);
+        if (status != F2_OK)
+            return status;
+        if ((le16(entry) >> SIT_TYPE_SHIFT) < DATA_SUMMARIES || !(le16(entry) & SIT_COUNT_MASK))
+            continue;
+        uint8_t bits[SIT_MAP_BYTES];
+        memcpy(bits, entry + 2, sizeof(bits));
+        for (uint32_t i = 0; i < BLOCKS_PER_SEGMENT; ++i) {
+            if (!msb_bit(bits, i))
+                continue;
+            uint32_t address = v->main_blk + s * BLOCKS_PER_SEGMENT + i;
+            status = load_page(v, address, INODE_PAGE);
+            if (status != F2_OK)
+                return status;
+            const uint8_t *footer = v->scratch[INODE_PAGE] + NODE_FOOTER;
+            if (le32(footer) == le32(footer + 4)) {
+                status = ro_claim_inode(v, &map, le32(footer), address);
+                if (status != F2_OK)
+                    return status;
+            }
+        }
+    }
+    return map.inodes_left || map.nodes_left || map.data_left ? F2_BAD : F2_OK;
+}
+
 static uint32_t xattr_entry_size(const uint8_t *entry)
 {
     uint32_t payload = (uint32_t)entry[1] + le16(entry + 2);
@@ -948,9 +1179,11 @@ static int address_for_page(F2_VOLUME *v, const F2_NODE *node, uint8_t inode_ver
         int status = check_live_block(v, block, 0);
         if (status != F2_OK)
             return status;
-        status = check_data_owner(v, block, parent_nid, parent_offset, parent_version);
-        if (status != F2_OK)
-            return status;
+        if (!(v->features & FEATURE_RO)) {
+            status = check_data_owner(v, block, parent_nid, parent_offset, parent_version);
+            if (status != F2_OK)
+                return status;
+        }
     }
     *address = block;
     return F2_OK;
@@ -1066,8 +1299,8 @@ static int load_inode_page(F2_VOLUME *v, const F2_NODE *node, uint8_t *version)
     return address == node->block ? F2_OK : F2_BAD;
 }
 
-/* A verity descriptor and its tree follow EOF. Apply the same NAT, SIT and
- * SSA checks as for data, with an independent upper bound on logical pages.
+/* A verity descriptor and its tree follow EOF. Apply the normal allocation
+ * checks for this layout, with an independent upper bound on logical pages.
  * Bypass the payload cache so verification always covers this read's bytes. */
 int f2_verity_page(F2_VOLUME *v, const F2_NODE *node, uint64_t page, uint8_t *out, int metadata)
 {

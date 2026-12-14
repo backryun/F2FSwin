@@ -2,6 +2,29 @@
 
 시험 결과의 SHA-256과 수치는 각 절에 명시된 당시 빌드를 기준으로 한다.
 
+## SSA가 없는 읽기 전용 이미지 · 2026년 12월 15일
+
+Windows 11 x64 게스트에서 `f2fswin.sys`에만 한 번의 부팅 동안 Driver Verifier 표준 검사를 적용했다. SDK·WDK 10.0.28000.3231로 빌드한 서명 전 SYS의 SHA-256은 `a5c5f867a8a3abcb7bcf29e6ab700b77e1bb601b9700f3e5ea9c43638cb91184`이다.
+
+[Linux 7.3.8에서 검증한 표본](../../tests/fixtures/readonly-7.3.8.txt)은 `mkfs.f2fs -O ro`와 `sload.f2fs`로 만들었다. SSA는 없고 체크포인트의 두 팩은 버전이 같다. Linux와 Windows 양쪽에서 첫 팩에 기록된 파일을 읽었다.
+
+[게스트 시험](Test-GuestReadonly.ps1)은 첫 실행과 이후 연속 10회 모두 통과했다. 매회 파일 4개의 크기와 SHA-256, 구간 읽기 9건, NTFS 복사본과 쓰기 열기 거부를 확인했다. `bulk.bin`은 논리 블록 510과 1022에서 각각 다음 물리 세그먼트로 넘어간다. 873에서는 inode의 주소 배열에서 직접 노드로 넘어간다. 마지막 블록은 137바이트다.
+
+접속 직후와 분리 직전 Hyper-V의 가상 디스크 누적 오류 수는 모두 3이었고 기록량은 0바이트였다. 분리 후 GPT, 파티션, 푸터를 검사했다. VHD 전체의 SHA-256은 원본과 같은 `7d9d4e0b55fef06a9a372c24829cbfa30ddd7c8edcd082866568e08c3c2cacca`였다.
+
+호스트에서 새 디렉터리에 표본 디스크를 만들고 복사본만 시험 VM에 연결한다.
+
+```powershell
+uv run --no-project -- python -I native/tests/New-TestDisk.py --readonly-layout --output-dir .lab/readonly
+Copy-Item -LiteralPath .lab/readonly/readonly-7.3.8.vhd -Destination .lab/readonly/trial.vhd
+```
+
+게스트에서 드라이버를 시작한 뒤 `Test-GuestMount.ps1`과 같은 폴더에서 `.\Test-GuestReadonly.ps1 -VMId $VMId -Letter T`를 실행한다. `$VMId`는 시험 VM의 GUID다. 복사본을 분리하고 호스트에서 검증한다.
+
+```powershell
+uv run --no-project -- python -I native/tests/New-TestDisk.py --readonly-layout --output-dir .lab/readonly --verify-copy .lab/readonly/trial.vhd
+```
+
 ## fs-verity 읽기 · 2026년 12월 15일
 
 Windows 11 x64 게스트에서 `f2fswin.sys`에만 Driver Verifier 표준 검사를 한 번의 부팅 동안 적용했다. SDK·WDK 10.0.28000.3231로 빌드한 서명 전 SYS의 SHA-256은 `e6772e1c5eda6919d6f7746bdade921813aeaa0e5f30660b7ce87e9514627410`이다.

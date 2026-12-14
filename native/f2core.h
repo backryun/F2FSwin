@@ -55,7 +55,7 @@ typedef struct {
 
 typedef struct {
     F2_READ_BLOCK read_block;
-    F2_RESERVE reserve; /* Shared by decompression and verified reads. */
+    F2_RESERVE reserve; /* Shared by the RO mount check, decompression and verified reads. */
     F2_DECODE_ZSTD decode_zstd;
     void *context;
     uint64_t bytes, cp_version, main_end;
@@ -88,7 +88,8 @@ typedef struct {
     uint8_t name[256]; /* exact UTF-8 bytes followed by NUL, no dot entries */
 } F2_ENTRY;
 
-int f2_mount(F2_VOLUME *v, F2_READ_BLOCK read_block, void *context, uint64_t capacity);
+int f2_mount(F2_VOLUME *v, F2_READ_BLOCK read_block, void *context, uint64_t capacity,
+             F2_RESERVE reserve);
 int f2_inode(F2_VOLUME *v, uint32_t ino, F2_NODE *out);
 /* Read raw, aligned xattr entries with no header or terminator. Supply
  * F2_XATTR_MAX bytes of caller-owned scratch and discard it on error. */

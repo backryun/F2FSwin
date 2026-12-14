@@ -206,6 +206,9 @@ static uint8_t *ReserveWorkspace(void *context, uint32_t bytes)
 {
     F2_VCB *v = context;
     if (!bytes || bytes > F2_WORKSPACE_LIMIT) return NULL;
+    /* A candidate RO image may overwrite the mounted volume's cached
+     * cluster during verification, even if the candidate is rejected. */
+    v->Fs.decoded = NULL;
     if (v->WorkspaceBytes < bytes) {
         /* Do not transiently double the per-volume pool budget on growth. */
         FreeWorkspace(v);
@@ -308,15 +311,15 @@ NTSTATUS F2Mount(PDRIVER_OBJECT driver, PIO_STACK_LOCATION stack)
     v->Vpb = vpb;
     v->Capacity = capacity;
     v->Verifying = TRUE;
-    int rc = f2_mount(&v->Fs, ReadBlock, v, capacity);
+    int rc = f2_mount(&v->Fs, ReadBlock, v, capacity, ReserveWorkspace);
     v->Verifying = FALSE;
+    FreeWorkspace(v); /* The mount-time allocation map is no longer needed. */
     if (rc != F2_OK) {
         status = F2Status(v, rc);
         FreeVolume(device);
         return rc == F2_BAD ? STATUS_DISK_CORRUPT_ERROR : status;
     }
 
-    v->Fs.reserve = ReserveWorkspace;
     v->Fs.decode_zstd = DecodeZstd;
     v->Fs.hash = HashBytes;
     EnableReadBatches(v);
@@ -356,11 +359,12 @@ NTSTATUS F2Verify(F2_VCB *v, PVPB vpb)
     NTSTATUS status = LengthOfDevice(v->Target, &capacity);
     if (NT_SUCCESS(status)) {
         v->Verifying = TRUE;
-        int rc = f2_mount(check, ReadBlock, v, min(capacity, v->Capacity));
+        int rc = f2_mount(check, ReadBlock, v, min(capacity, v->Capacity), ReserveWorkspace);
         v->Verifying = FALSE;
+        if (!v->Fs.decoded) FreeWorkspace(v);
         /* A failed read says nothing about media identity. Keep verification
          * pending and let the caller retry instead of invalidating open files. */
-        if (rc == F2_IO) {
+        if (rc == F2_IO || rc == F2_NO_MEMORY) {
             status = F2Status(v, rc);
         } else if (rc != F2_OK || capacity != v->Capacity ||
             !RtlEqualMemory(check->uuid, v->Fs.uuid, sizeof(check->uuid)) ||
@@ -369,7 +373,6 @@ NTSTATUS F2Verify(F2_VCB *v, PVPB vpb)
             check->encoding_flags != v->Fs.encoding_flags || check->root.casefold != v->Fs.root.casefold) {
             status = STATUS_WRONG_VOLUME;
         } else {
-            check->reserve = ReserveWorkspace;
             check->decode_zstd = DecodeZstd;
             check->hash = HashBytes;
             check->read_blocks = v->Fs.read_blocks;

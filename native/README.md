@@ -17,8 +17,8 @@ fixture in a partitioned VHD.
    and handle state. The parser checks the NAT journal before looking up a node in the
    active copy of the node address table.
 3. For a regular file, the parser follows the inode and its direct and
-   indirect nodes. It checks the segment validity bitmap and the data block's
-   owner before returning bytes. Inline files are read from the inode.
+   indirect nodes. It checks the segment validity bitmap and, on volumes
+   with summaries, the data block's owner. Inline files are read from the inode.
    Holes and unwritten reservations read as zeroes.
 4. [query.c](query.c) converts UTF-8 names to UTF-16 and keeps a directory
    cursor for each handle. Directory listings retain the spelling on disk.
@@ -26,7 +26,7 @@ fixture in a partitioned VHD.
 Within one read or directory query, the parser remembers the validated
 node at each depth of the block tree. A node ID and its logical offset must
 both match before the parser reuses that node. Each data block still gets
-its own allocation and ownership checks.
+its own allocation check.
 
 For an uncompressed file, the parser groups up to 32 consecutive full
 blocks into a single read of at most 128 KiB. Both the file offsets and
@@ -38,6 +38,31 @@ keeps the initial 4 KiB buffer and reads one block at a time.
 [driver.c](driver.c) dispatches I/O requests and rejects changes to the
 volume. The parser has no block write callback. It does not apply Linux
 UIDs, GIDs, POSIX ACLs or SELinux policies.
+
+## Read-only images
+
+The [`ro` format option](https://man.archlinux.org/man/mkfs.f2fs.8.en)
+creates an image without a segment summary area (SSA). The active data
+and node logs may share segment numbers with unused checkpoint fields.
+The checkpoint still holds the NAT and SIT journals, but its summary
+entries cannot establish block ownership.
+
+At mount and media verification, F2FSwin copies the live data bits from
+the segment information table (SIT) into a temporary bitmap. It walks
+each live inode's address tree and clears one bit per physical data block.
+A duplicate, unallocated or unclaimed block fails the mount. Node addresses,
+owners and tree positions must match the node address table (NAT) and
+node footers. Live block, node and inode counts must match the checkpoint.
+This check cannot detect a swap of two otherwise valid data addresses.
+
+The scan reads all live nodes, so a volume with many files takes longer
+to mount. The bitmap uses one bit per 4 KiB main block, up to 2.25 MiB
+for 72 GiB of main area. Larger `ro` layouts and `ro` images with space
+reserved for the SSA are unsupported. Ordinary volumes keep their
+existing per-read summary checks and do not require this scan.
+
+The [parser tests](tests/test_readonly.py) and [Windows guest tests](tests/Test-GuestReadonly.ps1)
+use the same [Linux 7.3.8 image](../tests/fixtures/readonly-7.3.8.txt).
 
 ## File name lookup
 

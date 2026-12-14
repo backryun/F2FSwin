@@ -215,6 +215,16 @@ VERITY_CORRUPT = DiskLayout(
     UUID("d1bd163f-782d-42c0-b7b9-57408db3843e"),
     GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
 )
+READONLY_LAYOUT = DiskLayout(
+    "readonly-7.3.8",
+    Fixture(FIXTURES / "readonly-7.3.8.img.gz",
+            "ebec20c45c911fd132423e1dab6414d7c26c1c4d23cbbc6a607d7ba388aeb5f2",
+            "F2FS Read-only Layout"),
+    UUID("8a6c813b-a026-49ef-bd8e-1902e7429bf2"),
+    UUID("e39d9700-09b4-4183-a558-40cd9012b0e9"),
+    UUID("45e37e25-8ea9-423f-b7a1-76d9a02edaf9"),
+    GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
+)
 LINKS_READ_ONLY = DiskLayout(
     "links-7.3.8",
     Fixture(FIXTURES / "links-7.3.8.img.gz",
@@ -437,6 +447,8 @@ def main():
                          help="Create a read-only Linux 7.3.8 fs-verity test disk.")
     options.add_argument("--verity-corrupt", dest="layout", action="store_const", const=VERITY_CORRUPT,
                          help="Corrupt one data byte and one tree byte on a distinct test disk.")
+    options.add_argument("--readonly-layout", dest="layout", action="store_const", const=READONLY_LAYOUT,
+                         help="Create a Linux 7.3.8 test disk with the F2FS read-only layout.")
     options.add_argument("--links", dest="layout", action="store_const", const=LINKS_READ_ONLY,
                          help="Create a read-only Linux 7.3.8 disk with hard and symbolic links.")
     options.add_argument("--lz4", dest="layout", action="store_const", const=LZ4_READ_ONLY,

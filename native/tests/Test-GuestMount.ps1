@@ -9,6 +9,7 @@ param(
     [Parameter(ParameterSetName='Xattr')][switch]$Xattr,
     [Parameter(ParameterSetName='Verity')][switch]$Verity,
     [Parameter(ParameterSetName='VerityCorrupt')][switch]$VerityCorrupt,
+    [Parameter(ParameterSetName='ReadonlyLayout')][switch]$ReadonlyLayout,
     [Parameter(ParameterSetName='Links')][switch]$Links,
     [Parameter(ParameterSetName='Control')][switch]$WritableBacking,
     [Parameter(ParameterSetName='Clusters')][switch]$Clusters,
@@ -55,6 +56,10 @@ if ($Bulk) {
         $partId = [guid]'707a627d-c711-413e-a6ef-982332410543'
     }
     $writeProbe = 'plain.txt'
+} elseif ($ReadonlyLayout) {
+    $diskId = [guid]'8a6c813b-a026-49ef-bd8e-1902e7429bf2'
+    $partId = [guid]'e39d9700-09b4-4183-a558-40cd9012b0e9'
+    $writeProbe = 'short.txt'
 } elseif ($Links) {
     $diskId = [guid]'7bf6d25e-4808-4106-8d0c-7d2e61b95137'
     $partId = [guid]'aad0b984-5ab6-48ca-9f82-58d6c3fb518d'

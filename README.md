@@ -14,6 +14,10 @@ F2FSwin supports single-device volumes with 4 KiB blocks and 512 blocks per
 segment. Unmount the volume cleanly on Linux first. The driver refuses to
 mount a volume that needs roll-forward recovery or orphan cleanup.
 
+F2FSwin can also mount [images made with `mkfs.f2fs -O ro`](native/README.md#read-only-images)
+that omit the segment summary area. It checks their allocation maps at
+mount time and supports up to 72 GiB of main area in this layout.
+
 The driver reads regular files, including inline data and sparse files.
 Compressed files can use LZO, LZO-RLE, LZ4, LZ4HC or Zstandard with
 clusters from 16 KiB to 1 MiB.

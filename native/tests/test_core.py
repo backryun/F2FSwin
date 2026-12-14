@@ -76,8 +76,8 @@ def bind(dll):
         exported.argtypes = []
         exported.restype = c.c_uint32
         assert c.sizeof(object_type) == exported(), object_type
-    dll.f2_mount.argtypes = [c.c_void_p, READ_BLOCK, c.c_void_p, c.c_uint64]
-    dll.f2_mount.restype = c.c_int
+    dll.mount_image.argtypes = [c.c_void_p, READ_BLOCK, c.c_uint64]
+    dll.mount_image.restype = c.c_int
     dll.f2_inode.argtypes = [c.c_void_p, c.c_uint32, c.POINTER(Node)]
     dll.f2_inode.restype = c.c_int
     dll.f2_read.argtypes = [
@@ -157,8 +157,8 @@ class Volume:
         self.image = image
         self.handle = dll.new_volume()
         assert self.handle
-        self.mount_status = dll.f2_mount(self.handle, image.callback, self.handle, image.capacity)
         dll.workspace_limit(self.handle, 0xffffffff)
+        self.mount_status = dll.mount_image(self.handle, image.callback, image.capacity)
         if self.mount_status == OK and image.batch_callback is not None:
             dll.set_read_blocks(self.handle, image.batch_callback)
 
