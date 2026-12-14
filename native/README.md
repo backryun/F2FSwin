@@ -24,6 +24,11 @@ fixture in a partitioned VHD.
    cursor for each handle. An exact match takes precedence over a
    case-insensitive match. This can differ from Linux Unicode casefolding.
 
+Within one read or directory query, the parser remembers the validated
+node at each depth of the block tree. A node ID and its logical offset must
+both match before the parser reuses that node. Each data block still gets
+its own allocation and ownership checks.
+
 [driver.c](driver.c) dispatches I/O requests and rejects changes to the
 volume. The parser has no block write callback. It does not apply Linux
 UIDs, GIDs, POSIX ACLs or SELinux policies.
@@ -71,6 +76,13 @@ against their [expected sizes and hashes](../tests/fixtures/linux-7.3.8-expected
 It also checks the length and three ranges of a 5 GiB sparse file. The
 fixture was written on Linux and remounted there with `ro,norecovery` before
 the Windows tests.
+
+The [bulk test](tests/Test-GuestBulk.ps1) copies a non-sparse file larger
+than 4 GiB to NTFS. It also compares a single reader with eight independent
+readers using the same requests on two files. The optional
+[parser test](tests/test_bulk.py) checks every 1 MiB chunk and counts
+4 KiB block reads. See the [Hyper-V guide](tests/HyperV.md) for fixture
+generation, timings and test conditions.
 
 [Cluster tests](tests/test_clusters.py) read across cluster boundaries,
 exercise cache replacement and retry after a failed read. Separate

@@ -517,6 +517,43 @@ def test_data_owner(dll, data, large, other):
     print("PASS SSA and current SSR: parent NID, version, node offset, footer and live block ownership.")
 
 
+def test_node_path(dll, data, large):
+    footer = BLOCK_SIZE - 24
+    first_nid = large.block * BLOCK_SIZE + footer - 5 * 4
+    nid = u32(data, first_nid)
+    # Locate the sample's first direct node independently of the parser.
+    leaf, = (b for b in range(len(data) // BLOCK_SIZE)
+             if struct.unpack_from("<II", data, b * BLOCK_SIZE + footer) == (nid, large.ino))
+    first, second = struct.unpack_from("<II", data, leaf * BLOCK_SIZE)
+    segment, slot = divmod(second - u32(data, 1024 + 92), BLOCKS_PER_SEGMENT)
+    assert segment not in struct.unpack_from("<III", checkpoint(data)[1], 84)
+    summary = (u32(data, 1024 + 88) + segment) * BLOCK_SIZE + 7 * slot
+    assert struct.unpack_from("<IBH", data, summary) == (nid, 0, 1)
+    start = large.addresses * BLOCK_SIZE
+    # A hit on the same leaf must still validate the next payload's owner.
+    for field in (0, 4, 5):
+        image = Image(data)
+        image.flip(summary + field)
+        with opened(dll, image) as volume:
+            assert volume.read(large, start, BLOCK_SIZE) == (OK, page(data, first))
+            assert volume.read(large, start, 2 * BLOCK_SIZE) == (BAD, b"")
+
+    # An identical nid at the next logical node offset must not hit the cache.
+    alias = Image(data)
+    alias.mutate(first_nid + 4, struct.pack("<I", nid))
+    boundary = start + (footer // 4) * BLOCK_SIZE
+    with opened(dll, alias) as volume:
+        assert volume.read(large, boundary - 1, 2) == (BAD, b"")
+
+    image = Image(data)
+    image.failed.add(second)
+    with opened(dll, image) as volume:
+        assert volume.read(large, start, 2 * BLOCK_SIZE) == (IO, b"")
+        image.failed.clear()
+        assert volume.read(large, start, 2 * BLOCK_SIZE) == (OK, page(data, first) + page(data, second))
+    print("PASS direct node reuse: per-block ownership, aliased node offset and retry after failed I/O.")
+
+
 def test_cancel(dll, data, node, first_pointer):
     # Trigger cancellation deterministically while the backing read is in
     # progress. Test both the middle and the final payload block.
@@ -600,6 +637,7 @@ def test_baseline(dll):
     test_cancel(dll, data, node, first_pointer)
     test_checkpoint_layouts(dll, data)
     test_data_owner(dll, data, node, files["folder/zeroes.bin"])
+    test_node_path(dll, data, node)
     test_sit_table(dll, data, root, node)
     print("PASS sample.img: 247 SHA-256 matches, 240-entry directory, UTF-8 and large-file reads.")
 

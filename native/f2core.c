@@ -739,8 +739,16 @@ int f2_inode(F2_VOLUME *v, uint32_t ino, F2_NODE *out)
     return F2_OK;
 }
 
+/* One traversal belongs to one inode and one serialized read or directory
+ * query. Each depth owns a distinct scratch page for the duration of that
+ * call. A zero nid cannot match a mapped node. */
+typedef struct {
+    uint32_t nid, offset;
+    uint8_t version;
+} F2_PATH_NODE;
+
 static int address_for_page(F2_VOLUME *v, const F2_NODE *node, uint8_t inode_version,
-    uint64_t page_index, uint32_t *address)
+    F2_PATH_NODE cached[3], uint64_t page_index, uint32_t *address)
 {
     /* The checkpoint comparison buffers are free after mount. Cache each level
      * separately so sequential reads don't keep reloading parent nodes. */
@@ -783,11 +791,22 @@ static int address_for_page(F2_VOLUME *v, const F2_NODE *node, uint8_t inode_ver
         parent_offset = path[depth - 1];
         block = le32(inode + INODE_NIDS + 4 * slot);
         for (uint32_t i = 0; i < depth && block != 0; ++i) {
-            uint32_t address_node;
             parent_nid = block;
-            int status = map_node(v, parent_nid, node->ino, offsets[i], node_pages[i], &address_node, &parent_version);
-            if (status != F2_OK)
-                return status;
+            /* Avoid alternating between NAT and SIT pages for every 4 KiB.
+             * Reuse only a fully validated node at the same logical offset.
+             * Every data block still goes through the live and owner checks. */
+            if (cached[i].nid != parent_nid || cached[i].offset != offsets[i]) {
+                uint32_t address_node;
+                int status = map_node(v, parent_nid, node->ino, offsets[i], node_pages[i],
+                    &address_node, &parent_version);
+                if (status != F2_OK)
+                    return status;
+                cached[i].nid = parent_nid;
+                cached[i].offset = offsets[i];
+                cached[i].version = parent_version;
+            } else {
+                parent_version = cached[i].version;
+            }
             block = le32(v->scratch[node_pages[i]] + 4 * path[i]);
         }
     }
@@ -813,7 +832,7 @@ static int address_for_page(F2_VOLUME *v, const F2_NODE *node, uint8_t inode_ver
 
 /* Keep one fully verified cluster per immutable volume. Never publish a
  * partially read or decoded buffer, including on cancellation and retries. */
-static int read_cluster(F2_VOLUME *v, const F2_NODE *node, uint8_t version,
+static int read_cluster(F2_VOLUME *v, const F2_NODE *node, uint8_t version, F2_PATH_NODE cached[3],
     uint64_t first, const volatile uint8_t *cancel, const uint8_t **decoded)
 {
     uint32_t pages = node->cluster_pages;
@@ -829,7 +848,7 @@ static int read_cluster(F2_VOLUME *v, const F2_NODE *node, uint8_t version,
         if (cancel && *cancel)
             return F2_CANCELLED;
         uint32_t address;
-        int status = address_for_page(v, node, version, first + i, &address);
+        int status = address_for_page(v, node, version, cached, first + i, &address);
         if (status != F2_OK)
             return status;
         if (!address)
@@ -950,6 +969,7 @@ int f2_read_cancellable(F2_VOLUME *v, const F2_NODE *node, uint64_t offset, uint
         return F2_OK;
     }
 
+    F2_PATH_NODE cached[3] = {0};
     uint32_t copied = 0;
     while (copied < length) {
         if (cancel && *cancel)
@@ -962,12 +982,12 @@ int f2_read_cancellable(F2_VOLUME *v, const F2_NODE *node, uint64_t offset, uint
         uint64_t page = offset / F2_BLOCK;
         uint64_t first = node->cluster_pages ? page - page % node->cluster_pages : page;
         uint32_t block;
-        status = address_for_page(v, node, inode_version, first, &block);
+        status = address_for_page(v, node, inode_version, cached, first, &block);
         if (status != F2_OK)
             return status;
         if (block == COMPRESS_ADDR) {
             const uint8_t *plain;
-            status = read_cluster(v, node, inode_version, first, cancel, &plain);
+            status = read_cluster(v, node, inode_version, cached, first, cancel, &plain);
             if (status != F2_OK)
                 return status;
             if (cancel && *cancel)
@@ -984,7 +1004,7 @@ int f2_read_cancellable(F2_VOLUME *v, const F2_NODE *node, uint64_t offset, uint
         }
         /* Compression-enabled files can contain ordinary and sparse clusters. */
         if (first != page)
-            status = address_for_page(v, node, inode_version, page, &block);
+            status = address_for_page(v, node, inode_version, cached, page, &block);
         if (status != F2_OK)
             return status;
         if (cancel && *cancel)
@@ -1033,13 +1053,14 @@ int f2_next(F2_VOLUME *v, const F2_NODE *dir, uint64_t *cursor, F2_ENTRY *out)
     uint64_t position = *cursor;
     uint32_t slot = (uint32_t)(position % slots);
 
+    F2_PATH_NODE cached[3] = {0};
     for (uint64_t page = position / slots; page < count; ++page, slot = 0) {
         const uint8_t *p;
         if (dir->inline_data) {
             p = v->scratch[INODE_PAGE] + dir->data_start;
         } else {
             uint32_t block;
-            status = address_for_page(v, dir, inode_version, page, &block);
+            status = address_for_page(v, dir, inode_version, cached, page, &block);
             if (status != F2_OK)
                 return status;
             if (block == 0)

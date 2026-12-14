@@ -2,6 +2,65 @@
 
 시험 결과의 SHA-256과 수치는 각 절에 명시된 당시 빌드를 기준으로 한다.
 
+## 4 GiB 경계 파일 복사와 동시 읽기 · 2026년 12월 14일
+
+Windows 11 x64 게스트(빌드 26100, 가상 프로세서 6개)에서 같은 5 GiB F2FS 파티션으로 두 빌드를 비교했다. 시험 파일은 빈 구간 없이 채운 `bulk.bin`(4,294,979,641바이트)과 `sidecar.bin`(16 MiB)이다. Driver Verifier는 끈 상태였다.
+
+| 작업 | 변경 전 (`fc89098`) | 노드 재사용 적용 후 |
+|---|---:|---:|
+| `bulk.bin` 전체를 NTFS로 복사 | 445.760초 · 9.19 MiB/s | 78.472초 · 52.20 MiB/s |
+| 두 파일에서 128개 구간 읽기, 스레드 1개 | 16.778초 · 7.63 MiB/s | 3.113초 · 41.15 MiB/s |
+| 같은 128개 구간 읽기, 스레드 8개 합계 | 17.155초 · 7.47 MiB/s | 3.494초 · 36.66 MiB/s |
+
+복사 시간은 `File.Copy` 호출만 잰 값이다. 두 복사본 모두 크기와 SHA-256이 일치했다. 첫 시험에서 읽기 전용 속성이 복사본에 남아 해시 확인 후 삭제가 실패했다. 시험 스크립트가 직접 만든 파일에만 `-Force`를 적용해 정리하고 다음 시험에서 삭제까지 확인했다.
+
+구간 읽기 시간은 핸들 열기와 SHA-256 계산을 포함한다. 각 실행에서 134,316,488바이트를 대조했고, 4 GiB 경계를 넘는 요청 8개와 파일 끝 검사도 모두 통과했다. 같은 볼륨에서 파서는 요청을 하나씩 처리한다. 표에는 각 조건의 첫 측정값을 기록했다. 호스트와 게스트의 캐시 상태는 통제하지 않았다.
+
+[파서](../f2core.c)는 한 번의 읽기 또는 디렉터리 조회 안에서 노드 번호와 논리 오프셋이 같으면 이미 검증한 노드를 재사용한다. 데이터 블록의 할당 및 소유권은 매번 확인한다. 사용자 모드에서 `bulk.bin`을 1 MiB씩 4,097회 읽었을 때 4 KiB 블록 읽기 콜백은 4,777,201회에서 1,068,276회로 77.64% 줄었다. 이는 파서가 요청한 횟수이며 물리 디스크의 I/O 횟수와 구별된다.
+
+수정 빌드는 탐색기에서 `bulk.bin`을 별도의 빈 NTFS 폴더로 복사하면서도 같은 구간 검사를 통과했다. 대상 파일이 생긴 시점에 `Concurrent`를 시작해 복사 중 스레드 1개로 7.816초, 8개로 4.580초가 걸렸다. 복사 완료 후 대상 파일의 크기와 SHA-256을 대조했다. 복사 없이 `-ReadsPerWorker 64`로 늘린 시험에서도 두 실행 모두 512개 구간, 536,969,672바이트가 일치했다(14.766초, 14.672초). 마지막으로 기본 128개 구간을 다시 읽어 각각 3.665초와 3.478초에 검증을 마쳤다.
+
+| SHA-256 대상 | 값 |
+|---|---|
+| 서명 전 `f2fswin.sys`, 변경 전 | `eaf4cb52582afc70c688aa418e14be8b5c3ae6cb0b0b6bf3033d12bcae7c6a0d` |
+| 서명 전 `f2fswin.sys`, 변경 후 | `69d3a8bb66b1a15f498d3fde185e6e20d8410e16fbddb77e4e77a804017d8a16` |
+| `bulk.bin` | `fc63b6265d6e5dfb24cc8ba9be067b486101167dee85f9cb411b26dc6ec844f3` |
+| 고정 VHD 전체 | `869699a89115a0bbc47e1de348a13aba0e98fcd4ef13c6ae67d61f0f4defc845` |
+
+두 빌드 모두 시험 후 분리한 VHD의 GPT, 파티션, 푸터 및 전체 해시가 원본과 일치했다. Hyper-V 가상 저장 장치의 누적 쓰기량은 0바이트였다. `ErrorCount`는 F2FSwin을 제거한 상태에서도 VHD 연결 직후 3이었다. 기존 빌드에서는 구간 읽기 중 3에서 4로 증가했고, 수정 빌드에서는 분리 직전까지 3이었다. 게스트에서 확인한 디스크 이벤트 157은 VHD를 분리한 시각에 기록됐다. 기존 빌드의 추가 카운트 1건은 원인을 확인하지 못했다.
+
+시험 중 게스트 시스템 로그에서 버그 검사나 비정상 종료 기록은 발견되지 않았다. 시험 후 게스트의 패키지와 서비스, 시험 인증서, 시험 서명 부팅 옵션을 제거하고 보안 부팅을 복원했다. 이 시험은 단시간의 복사와 동시 읽기를 다룬다. 장시간 부하와 Driver Verifier를 켠 상태의 검증은 별도 과제다.
+
+### 대용량 시험 재현
+
+호스트에 드라이버를 설치하거나 VHD를 탑재하지 않는다. WSL 배포판에서 `mkfs.f2fs`, `sload.f2fs`, `fsck.f2fs`를 실행할 수 있어야 한다. 기본 배포판은 `Ubuntu-26.04`이며 `--distro`로 바꿀 수 있다. 이번 시험에서는 f2fs-tools 1.16.0의 `sload.f2fs`가 확장 속성 크기를 올바르게 설정하지 않아 이 이미지에만 `flexible_inline_xattr` 옵션을 생략했다. `fsck.f2fs --dry-run -f` 검사를 통과했다. 실행 파일이 PATH에 없으면 생성기에 `--wsl-tools`로 Linux 실행 파일 디렉터리를 지정한다. WSL 임시 공간과 Windows의 원본·사본 저장 공간에 각각 약 10 GiB가 필요하다. 기존 출력 파일은 덮어쓰지 않는다.
+
+```powershell
+$dir = '.lab/bulktrial/disk'
+uv run --no-project -- python -I native/tests/New-BulkDisk.py --output-dir $dir
+pwsh -NoProfile -File native/tests/Run-CoreTests.ps1
+uv run --no-project -- python -I native/tests/test_bulk.py .lab/native_tests/f2core-tests.dll $dir
+```
+
+[생성기](New-BulkDisk.py)는 파일 이름과 구간 번호를 입력으로 SHAKE256 데이터를 생성한다. 이미지에 넣기 전에 파일 전체와 각 1 MiB 구간의 SHA-256을 `bulk.json`에 기록한다. [파서 시험](test_bulk.py)은 원본 VHD의 파티션을 읽기 전용으로 메모리에 매핑해 모든 구간과 파일 끝을 확인한다.
+
+호스트에서 `bulk.vhd`를 `.lab/bulktrial/trial.vhd`로 복사한 뒤 사본만 가상 머신의 SCSI 컨트롤러에 연결한다. 아래 [INF 시험 절차](#inf-시험-재현)로 드라이버를 시작한 뒤 게스트에서 `$env:ProgramFiles\F2FSwinLab` 폴더와 5 GiB 이상의 NTFS 여유 공간을 준비한다. [부하 시험](Test-GuestBulk.ps1)과 [마운트 검사](Test-GuestMount.ps1)를 같은 디렉터리에 두고, `bulk.json`과 함께 게스트 관리자 PowerShell에서 실행한다. `$vmId`는 호스트에서 확인한 시험 VM의 ID다.
+
+```powershell
+.\Test-GuestBulk.ps1 -VMId $vmId -Letter T -Manifest .\bulk.json -Phase Copy
+.\Test-GuestBulk.ps1 -VMId $vmId -Letter T -Manifest .\bulk.json -Phase Concurrent
+```
+
+`Copy`는 게스트의 새 폴더에 복사하고 해시 대조를 마치면 시험 복사본을 지운다. `Concurrent`는 기본값으로 스레드 8개에 각각 16개 구간을 배정한다. 같은 구간을 한 스레드로 먼저 읽고, 다시 스레드마다 별도 파일 핸들을 열어 동시에 읽는다. 각 스레드는 4 GiB 직전의 1 MiB와 경계를 넘는 마지막 12,345바이트를 한 번에 요청하고 EOF도 확인한다.
+
+탐색기와 함께 시험하려면 게스트의 빈 NTFS 폴더에 `T:\bulk.bin`을 복사한다. 복사가 진행되는 동안 위 `Concurrent` 명령을 실행한다. 복사 후 `Get-FileHash`와 `Get-Item`으로 대상 파일의 SHA-256과 길이를 `bulk.json`의 `files` 항목과 대조한다.
+
+시험이 끝나면 Hyper-V에서 VHD 사본을 분리하고 호스트에서 생성 시 기록한 해시를 기준으로 원본과 사본을 확인한다.
+
+```powershell
+uv run --no-project -- python -I native/tests/New-BulkDisk.py --output-dir $dir --verify-copy .lab/bulktrial/trial.vhd
+```
+
 ## INF 설치와 제거 · 2026년 12월 14일
 
 호스트에서 SDK·WDK 10.0.28000.3231로 빌드한 패키지를 Windows 11 x64 게스트에서 시험했다. Windows가 [INF](../f2fswin.inf)를 처리해 서비스를 등록했다. 서명 전 `f2fswin.sys`의 SHA-256은 `eaf4cb52582afc70c688aa418e14be8b5c3ae6cb0b0b6bf3033d12bcae7c6a0d`이다.
