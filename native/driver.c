@@ -75,16 +75,12 @@ static NTSTATUS ReadFileData(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION 
     if (offset < 0) return STATUS_INVALID_PARAMETER;
     if ((ULONGLONG)offset >= c->Fcb->Node.size) return STATUS_END_OF_FILE;
     uint32_t received = 0;
-    while (received < out->Length) {
-        if (irp->Cancel) return STATUS_CANCELLED;
-        uint32_t part = 0;
-        ULONG size = min(out->Length - received, 256u * 1024u);
-        int rc = f2_read(&v->Fs, &c->Fcb->Node, (uint64_t)offset + received,
-                         (PUCHAR)out->Data + received, size, &part);
-        if (rc != F2_OK) return F2Status(v, rc);
-        received += part;
-        if (part != size) break;
-    }
+    /* Leave an outstanding lower-device read alone until its completion
+     * routine releases our bounce buffer. Poll between logical blocks. */
+    int rc = f2_read_cancellable(&v->Fs, &c->Fcb->Node, (uint64_t)offset,
+                                 out->Data, out->Length, &received, &irp->Cancel);
+    if (rc != F2_OK) return F2Status(v, rc);
+    if (irp->Cancel) return STATUS_CANCELLED;
     if (paging && received < out->Length)
         RtlZeroMemory((PUCHAR)out->Data + received, out->Length - received);
     if (!paging && FlagOn(sp->FileObject->Flags, FO_SYNCHRONOUS_IO))
@@ -103,6 +99,39 @@ static NTSTATUS SetPosition(PIRP irp, PIO_STACK_LOCATION sp)
     if (position->CurrentByteOffset.QuadPart < 0) return STATUS_INVALID_PARAMETER;
     sp->FileObject->CurrentByteOffset = position->CurrentByteOffset;
     return STATUS_SUCCESS;
+}
+
+static BOOLEAN CanLockVolume(PIRP irp)
+{
+    if (irp->RequestorMode == UserMode &&
+        (irp->Tail.Overlay.Thread != PsGetCurrentThread() ||
+         IoGetRequestorProcess(irp) != PsGetCurrentProcess()))
+        return FALSE;
+    return SeSinglePrivilegeCheck(SeExports->SeManageVolumePrivilege, irp->RequestorMode);
+}
+
+/* Called with Gate held. Only an authorized live volume handle can ask
+ * other components to release references. Revalidate after notification. */
+static ULONG VolumeEvent(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp)
+{
+    PFILE_OBJECT file = sp->FileObject;
+    if (!file || v->Removing || v->Dismounted || v->Retiring) return 0;
+    if (sp->MajorFunction == IRP_MJ_CLEANUP && file == v->LockOwner)
+        return FSRTL_VOLUME_UNLOCK;
+    if (sp->MajorFunction != IRP_MJ_FILE_SYSTEM_CONTROL || irp->Cancel ||
+        (sp->MinorFunction != IRP_MN_USER_FS_REQUEST && sp->MinorFunction != IRP_MN_KERNEL_CALL))
+        return 0;
+    F2_CCB *c = file->FsContext2;
+    if (!c || c->Cleaned || !c->Volume) return 0;
+    switch (sp->Parameters.FileSystemControl.FsControlCode) {
+    case FSCTL_LOCK_VOLUME:
+        return !v->LockOwner && CanLockVolume(irp) ? FSRTL_VOLUME_LOCK : 0;
+    case FSCTL_DISMOUNT_VOLUME:
+        return !v->DismountPending && v->LockOwner == file ? FSRTL_VOLUME_DISMOUNT : 0;
+    case FSCTL_UNLOCK_VOLUME:
+        return v->LockOwner == file ? FSRTL_VOLUME_UNLOCK : 0;
+    default: return 0;
+    }
 }
 
 static NTSTATUS FileSystemControl(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp,
@@ -127,12 +156,7 @@ static NTSTATUS FileSystemControl(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCA
         *written = sizeof(ULONG);
         return STATUS_SUCCESS;
     case FSCTL_LOCK_VOLUME:
-        if (irp->RequestorMode == UserMode &&
-            (irp->Tail.Overlay.Thread != PsGetCurrentThread() ||
-             IoGetRequestorProcess(irp) != PsGetCurrentProcess()))
-            return STATUS_PRIVILEGE_NOT_HELD;
-        if (!SeSinglePrivilegeCheck(SeExports->SeManageVolumePrivilege, irp->RequestorMode))
-            return STATUS_PRIVILEGE_NOT_HELD;
+        if (!CanLockVolume(irp)) return STATUS_PRIVILEGE_NOT_HELD;
         if (v->Handles != 1 || v->LockOwner) return STATUS_ACCESS_DENIED;
         {
             KIRQL saved;
@@ -148,7 +172,9 @@ static NTSTATUS FileSystemControl(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCA
         return STATUS_SUCCESS;
     case FSCTL_DISMOUNT_VOLUME:
         if (v->LockOwner != sp->FileObject || v->Handles != 1) return STATUS_ACCESS_DENIED;
-        F2Detach(v);
+        /* The exclusive owner must be able to unlock after dismount.
+         * Do not publish a replacement VPB while that lock is held. */
+        v->DismountPending = TRUE;
         return STATUS_SUCCESS;
     default:
         return STATUS_INVALID_DEVICE_REQUEST;
@@ -209,6 +235,16 @@ static NTSTATUS VolumeRequest(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp,
     if (op == IRP_MJ_SHUTDOWN || op == IRP_MJ_FLUSH_BUFFERS) return STATUS_SUCCESS;
     if (op == IRP_MJ_PNP) return Pnp(v, irp, sp, written);
     if (v->Retiring) return STATUS_DELETE_PENDING;
+    if (v->DismountPending) {
+        if (op == IRP_MJ_CREATE) return STATUS_ACCESS_DENIED;
+        if (op == IRP_MJ_FILE_SYSTEM_CONTROL && file && file == v->LockOwner &&
+            (sp->MinorFunction == IRP_MN_USER_FS_REQUEST || sp->MinorFunction == IRP_MN_KERNEL_CALL) &&
+            sp->Parameters.FileSystemControl.FsControlCode == FSCTL_UNLOCK_VOLUME) {
+            F2Unlock(v);
+            return STATUS_SUCCESS;
+        }
+        return STATUS_VOLUME_DISMOUNTED;
+    }
     if (op == IRP_MJ_FILE_SYSTEM_CONTROL && sp->MinorFunction == IRP_MN_VERIFY_VOLUME)
         return F2Verify(v, sp->Parameters.VerifyVolume.Vpb);
     if (v->Dismounted || v->Removing) return STATUS_VOLUME_DISMOUNTED;
@@ -270,6 +306,14 @@ static NTSTATUS DispatchVolume(PDEVICE_OBJECT device, PIRP irp, PIO_STACK_LOCATI
     NTSTATUS status = MapOutput(irp, sp, &out);
     if (NT_SUCCESS(status)) {
         ExAcquireResourceExclusiveLite(&v->Gate, TRUE);
+        ULONG event = VolumeEvent(v, irp, sp);
+        if (event == FSRTL_VOLUME_LOCK || event == FSRTL_VOLUME_DISMOUNT) {
+            /* Listeners may close files synchronously. Never call them
+             * with Gate held. Lifetime remains acquired throughout. */
+            ExReleaseResourceLite(&v->Gate);
+            (void)FsRtlNotifyVolumeEvent(sp->FileObject, event);
+            ExAcquireResourceExclusiveLite(&v->Gate, TRUE);
+        }
         __try {
             status = VolumeRequest(v, irp, sp, &out, written);
         } __except (FsRtlIsNtstatusExpected(GetExceptionCode()) ?
@@ -279,6 +323,12 @@ static NTSTATUS DispatchVolume(PDEVICE_OBJECT device, PIRP irp, PIO_STACK_LOCATI
         }
         if (v->Dismounted && !v->Retiring && !v->Handles) F2ScheduleRetirement(v);
         ExReleaseResourceLite(&v->Gate);
+        if (event == FSRTL_VOLUME_UNLOCK && NT_SUCCESS(status))
+            (void)FsRtlNotifyVolumeEvent(sp->FileObject, FSRTL_VOLUME_UNLOCK);
+        else if (event == FSRTL_VOLUME_LOCK && !NT_SUCCESS(status))
+            (void)FsRtlNotifyVolumeEvent(sp->FileObject, FSRTL_VOLUME_LOCK_FAILED);
+        else if (event == FSRTL_VOLUME_DISMOUNT && !NT_SUCCESS(status))
+            (void)FsRtlNotifyVolumeEvent(sp->FileObject, FSRTL_VOLUME_DISMOUNT_FAILED);
     }
     if (out.Owned) {
         MmUnlockPages(out.Owned);

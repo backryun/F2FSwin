@@ -18,7 +18,7 @@ SIT_PER_BLOCK = BLOCK_SIZE // SIT_RECORD_SIZE
 SUMMARY_JOURNAL = 7 * BLOCKS_PER_SEGMENT
 SUMMARY_JOURNAL_SIZE = BLOCK_SIZE - SUMMARY_JOURNAL - 5
 MAGIC = 0xF2F52010
-OK, END, BAD, UNSUPPORTED, IO, NOT_F2FS = range(6)
+OK, END, BAD, UNSUPPORTED, IO, NOT_F2FS, CANCELLED = range(7)
 FILE, DIR = 1, 2
 FIXTURES = Path(__file__).resolve().parents[2] / "tests" / "fixtures"
 READ_BLOCK = c.CFUNCTYPE(c.c_int, c.c_void_p, c.c_uint32, c.POINTER(c.c_uint8))
@@ -70,6 +70,8 @@ def bind(dll):
         c.POINTER(c.c_uint32),
     ]
     dll.f2_read.restype = c.c_int
+    dll.f2_read_cancellable.argtypes = [*dll.f2_read.argtypes, c.POINTER(c.c_uint8)]
+    dll.f2_read_cancellable.restype = c.c_int
     dll.f2_next.argtypes = [c.c_void_p, c.POINTER(Node), c.POINTER(c.c_uint64), c.POINTER(Entry)]
     dll.f2_next.restype = c.c_int
 
@@ -507,6 +509,39 @@ def test_data_owner(dll, data, large, other):
     print("PASS SSA and current SSR: parent NID, version, node offset, footer and live block ownership.")
 
 
+def test_cancel(dll, data, node, first_pointer):
+    # Trigger cancellation deterministically while the backing read is in
+    # progress. Test both the middle and the final payload block.
+    pages = struct.unpack_from("<III", data, first_pointer)
+    assert len(set(pages)) == 3 and min(pages) > 0
+    for target in (None, pages[1], pages[2]):
+        flag = c.c_uint8(0)
+        observed = []
+
+        class CancellingImage(Image):
+            def read_block(self, context, index, dest):
+                status = super().read_block(context, index, dest)
+                if index in pages:
+                    observed.append(index)
+                    if index == target:
+                        flag.value = 1
+                return status
+
+        with opened(dll, CancellingImage(data)) as vol:
+            size = 3 * BLOCK_SIZE
+            buf = (c.c_uint8 * size)()
+            done = c.c_uint32(0xffffffff)
+            flag.value = int(target is None)
+            status = dll.f2_read_cancellable(vol.handle, c.byref(node), 0, buf, size,
+                                             c.byref(done), c.byref(flag))
+            assert (status, done.value) == (CANCELLED, 0)
+            assert tuple(observed) == (() if target is None else pages[:pages.index(target)+1])
+            # A subsequent request must be able to reuse the same cache.
+            flag.value = 0
+            assert vol.read(node, 0, size) == (OK, b"".join(page(data, p) for p in pages))
+    print("PASS cancelled before read, during second and final blocks, zero count and clean retry.")
+
+
 def test_baseline(dll):
     data = fixture("sample")
     with opened(dll, Image(data)) as volume:
@@ -554,6 +589,7 @@ def test_baseline(dll):
         cursor = c.c_uint64(0)
         result, _entry = volume.next_entry(volume.inode(folder.ino), cursor)
         assert result not in (OK, END) and cursor.value == 0, ("dentry bounds", result)
+    test_cancel(dll, data, node, first_pointer)
     test_checkpoint_layouts(dll, data)
     test_data_owner(dll, data, node, files["folder/zeroes.bin"])
     test_sit_table(dll, data, root, node)

@@ -9,6 +9,7 @@ NTSTATUS F2Status(F2_VCB *v, int code)
     case F2_END: return STATUS_NO_MORE_FILES;
     case F2_NOT_F2FS: return STATUS_UNRECOGNIZED_VOLUME;
     case F2_UNSUPPORTED: return STATUS_NOT_SUPPORTED;
+    case F2_CANCELLED: return STATUS_CANCELLED;
     case F2_IO: return NT_SUCCESS(v->IoStatus) ? STATUS_IO_DEVICE_ERROR : v->IoStatus;
     default: return STATUS_FILE_CORRUPT_ERROR;
     }
@@ -242,6 +243,11 @@ NTSTATUS F2Verify(F2_VCB *v, PVPB vpb)
 
 VOID F2Unlock(F2_VCB *v)
 {
+    if (v->DismountPending) {
+        /* Both explicit UNLOCK and owner CLEANUP arrive here with Gate held. */
+        F2Detach(v);
+        return;
+    }
     KIRQL saved;
     IoAcquireVpbSpinLock(&saved);
     ClearFlag(v->Vpb->Flags, VPB_LOCKED);
@@ -252,6 +258,7 @@ VOID F2Unlock(F2_VCB *v)
 VOID F2Detach(F2_VCB *v)
 {
     if (v->Dismounted) return;
+    v->DismountPending = FALSE;
     v->Dismounted = TRUE;
     v->LockOwner = NULL;
     KIRQL saved;

@@ -772,7 +772,15 @@ static int load_inode_page(F2_VOLUME *v, const F2_NODE *node, uint8_t *version)
 
 int f2_read(F2_VOLUME *v, const F2_NODE *node, uint64_t offset, uint8_t *out, uint32_t length, uint32_t *done)
 {
+    return f2_read_cancellable(v, node, offset, out, length, done, NULL);
+}
+
+int f2_read_cancellable(F2_VOLUME *v, const F2_NODE *node, uint64_t offset, uint8_t *out,
+                        uint32_t length, uint32_t *done, const volatile uint8_t *cancel)
+{
     *done = 0;
+    if (cancel && *cancel)
+        return F2_CANCELLED;
     if (node->kind != F2_FILE || node->unsupported)
         return F2_UNSUPPORTED;
     if (offset >= node->size || length == 0)
@@ -789,6 +797,8 @@ int f2_read(F2_VOLUME *v, const F2_NODE *node, uint64_t offset, uint8_t *out, ui
     if (node->inline_data) {
         if (offset + length > node->addresses * 4u)
             return F2_BAD;
+        if (cancel && *cancel)
+            return F2_CANCELLED;
         memcpy(out, v->scratch[INODE_PAGE] + node->data_start + (uint32_t)offset, length);
         *done = length;
         return F2_OK;
@@ -796,6 +806,8 @@ int f2_read(F2_VOLUME *v, const F2_NODE *node, uint64_t offset, uint8_t *out, ui
 
     uint32_t copied = 0;
     while (copied < length) {
+        if (cancel && *cancel)
+            return F2_CANCELLED;
         uint32_t skip = (uint32_t)(offset % F2_BLOCK);
         uint32_t take = F2_BLOCK - skip;
         if (take > length - copied)
@@ -805,17 +817,23 @@ int f2_read(F2_VOLUME *v, const F2_NODE *node, uint64_t offset, uint8_t *out, ui
         status = address_for_page(v, node, inode_version, offset / F2_BLOCK, &block);
         if (status != F2_OK)
             return status;
+        if (cancel && *cancel)
+            return F2_CANCELLED;
         if (block == 0) {
             memset(out + copied, 0, take);
         } else {
             status = load_page(v, block, PAYLOAD_PAGE);
             if (status != F2_OK)
                 return status;
+            if (cancel && *cancel)
+                return F2_CANCELLED;
             memcpy(out + copied, v->scratch[PAYLOAD_PAGE] + skip, take);
         }
         copied += take;
         offset += take;
     }
+    if (cancel && *cancel)
+        return F2_CANCELLED;
     *done = copied;
     return F2_OK;
 }

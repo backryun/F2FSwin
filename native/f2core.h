@@ -10,6 +10,7 @@
 #define F2_UNSUPPORTED 3
 #define F2_IO 4
 #define F2_NOT_F2FS 5
+#define F2_CANCELLED 6
 #define F2_FILE 1u
 #define F2_DIR 2u
 #define F2_SPECIAL 3u
@@ -51,5 +52,9 @@ typedef struct {
 int f2_mount(F2_VOLUME *v, F2_READ_BLOCK read_block, void *context, uint64_t capacity);
 int f2_inode(F2_VOLUME *v, uint32_t ino, F2_NODE *out);
 int f2_read(F2_VOLUME *v, const F2_NODE *node, uint64_t offset, uint8_t *out, uint32_t length, uint32_t *done);
+/* The optional byte belongs to the caller for this synchronous call only.
+ * Discard the entire output on failure, including cancellation. */
+int f2_read_cancellable(F2_VOLUME *v, const F2_NODE *node, uint64_t offset, uint8_t *out,
+                        uint32_t length, uint32_t *done, const volatile uint8_t *cancel);
 /* Opaque resumable cursor, 0 initially. Returns F2_END after the final entry. */
 int f2_next(F2_VOLUME *v, const F2_NODE *dir, uint64_t *cursor, F2_ENTRY *out);

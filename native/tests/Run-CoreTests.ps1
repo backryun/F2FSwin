@@ -25,7 +25,7 @@ $buildCommands = @(
     'if errorlevel 1 exit /b %errorlevel%'
     "cd /d `"$($output.FullName)`""
     'if errorlevel 1 exit /b %errorlevel%'
-    "cl.exe /nologo /std:c17 /utf-8 /O2 /W4 /WX /LD `"$native\f2core.c`" `"$PSScriptRoot\bridge.c`" /Fe:`"$dll`" /link /EXPORT:f2_mount /EXPORT:f2_inode /EXPORT:f2_read /EXPORT:f2_next"
+    "cl.exe /nologo /std:c17 /utf-8 /O2 /W4 /WX /LD `"$native\f2core.c`" `"$PSScriptRoot\bridge.c`" /Fe:`"$dll`" /link /EXPORT:f2_mount /EXPORT:f2_inode /EXPORT:f2_read /EXPORT:f2_read_cancellable /EXPORT:f2_next"
 )
 $buildCommands | Set-Content -Encoding OEM -LiteralPath $batch
 & $env:ComSpec /d /c $batch

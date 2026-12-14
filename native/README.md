@@ -28,6 +28,12 @@ fixture in a partitioned VHD.
 volume. The parser has no block write callback. It does not apply Linux
 UIDs, GIDs, POSIX ACLs or SELinux policies.
 
+## Cancellation and dismount
+
+Requests on one volume are serialized. A read checks for cancellation
+between block reads. If the storage device is still servicing a request,
+the driver waits for that request to finish before it can return.
+
 ## Testing
 
 The [core tests](tests/test_core.py) use a DLL built from the same parser

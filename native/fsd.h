@@ -37,6 +37,7 @@ typedef struct _F2_VCB {
     ERESOURCE Gate;
     LIST_ENTRY Files;
     ULONG Handles;
+    BOOLEAN DismountPending; /* logical dismount while the owner still holds VPB_LOCKED */
     BOOLEAN Dismounted;
     BOOLEAN Removing;
     PFILE_OBJECT LockOwner;
