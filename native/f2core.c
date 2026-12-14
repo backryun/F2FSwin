@@ -1007,9 +1007,31 @@ int f2_read_cancellable(F2_VOLUME *v, const F2_NODE *node, uint64_t offset, uint
             status = address_for_page(v, node, inode_version, cached, page, &block);
         if (status != F2_OK)
             return status;
+
+        /* Only merge complete pages of ordinary files. Physical adjacency
+         * alone never establishes ownership, even within one direct node. */
+        uint32_t count = 1;
+        if (v->read_blocks && !node->cluster_pages && block && take == F2_BLOCK) {
+            uint32_t full = (length - copied) / F2_BLOCK;
+            while (count < full && count < F2_MAX_READ_BLOCKS) {
+                if (cancel && *cancel)
+                    return F2_CANCELLED;
+                uint32_t next;
+                status = address_for_page(v, node, inode_version, cached, page + count, &next);
+                if (status != F2_OK)
+                    return status;
+                if ((uint64_t)block + count != next)
+                    break;
+                ++count;
+            }
+        }
         if (cancel && *cancel)
             return F2_CANCELLED;
-        if (block == 0) {
+        if (count > 1) {
+            if (v->read_blocks(v->context, block, count, out + copied) != F2_OK)
+                return F2_IO;
+            take = count * F2_BLOCK;
+        } else if (block == 0) {
             memset(out + copied, 0, take);
         } else {
             status = load_page(v, block, PAYLOAD_PAGE);

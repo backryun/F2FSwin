@@ -53,22 +53,31 @@ static NTSTATUS BlockComplete(PDEVICE_OBJECT device, PIRP irp, PVOID context)
 
 /* The page-aligned, nonpaged bounce buffer and parser cache are protected by
  * Gate, or private to the mounting thread. The completion routine does not
- * need that lock. Only an IRP_MJ_READ can reach this path. */
-static int ReadBlock(void *context, uint32_t block, uint8_t *out)
+ * need that lock. The storage class driver splits transfers that exceed
+ * the hardware adapter's limits. */
+static int ReadBlocks(void *context, uint32_t block, uint32_t count, uint8_t *out)
 {
     F2_VCB *v = context;
-    PDEVICE_OBJECT target = v->Target;
-    LONGLONG offset = (LONGLONG)block * F2_BLOCK;
-    if ((ULONGLONG)offset + F2_BLOCK > v->Capacity) {
+    const ULONGLONG end = (ULONGLONG)block + count;
+    if (!count || count > F2_MAX_READ_BLOCKS || end > (ULONGLONG)MAXULONG + 1u ||
+        end * F2_BLOCK > v->Capacity) {
         v->IoStatus = STATUS_DISK_CORRUPT_ERROR;
         return F2_IO;
     }
+    if (count > v->BounceBlocks) {
+        v->IoStatus = STATUS_DEVICE_NOT_READY;
+        return F2_IO;
+    }
+
+    const LONGLONG offset = (LONGLONG)block * F2_BLOCK;
+    const ULONG bytes = count * F2_BLOCK;
+    PDEVICE_OBJECT target = v->Target;
     v->IoStatus = STATUS_INSUFFICIENT_RESOURCES;
     PIRP request = IoAllocateIrp(target->StackSize, FALSE);
     if (!request) return F2_IO;
     PMDL mdl = NULL;
     if (FlagOn(target->Flags, DO_DIRECT_IO)) {
-        mdl = IoAllocateMdl(v->Bounce, F2_BLOCK, FALSE, FALSE, request);
+        mdl = IoAllocateMdl(v->Bounce, bytes, FALSE, FALSE, request);
         if (!mdl) {
             IoFreeIrp(request);
             return F2_IO;
@@ -85,7 +94,7 @@ static int ReadBlock(void *context, uint32_t block, uint8_t *out)
     PIO_STACK_LOCATION next = IoGetNextIrpStackLocation(request);
     next->MajorFunction = IRP_MJ_READ;
     next->Parameters.Read.ByteOffset.QuadPart = offset;
-    next->Parameters.Read.Length = F2_BLOCK;
+    next->Parameters.Read.Length = bytes;
     if (v->Verifying) next->Flags |= SL_OVERRIDE_VERIFY_VOLUME;
     KEVENT event;
     KeInitializeEvent(&event, NotificationEvent, FALSE);
@@ -93,7 +102,7 @@ static int ReadBlock(void *context, uint32_t block, uint8_t *out)
     (void)IoCallDriver(target, request);
     KeWaitForSingleObject(&event, Executive, KernelMode, FALSE, NULL);
     NTSTATUS status = request->IoStatus.Status;
-    if (NT_SUCCESS(status) && request->IoStatus.Information != F2_BLOCK)
+    if (NT_SUCCESS(status) && request->IoStatus.Information != bytes)
         status = STATUS_DEVICE_DATA_ERROR;
     if (mdl) {
         request->MdlAddress = NULL;
@@ -102,8 +111,13 @@ static int ReadBlock(void *context, uint32_t block, uint8_t *out)
     IoFreeIrp(request);
     v->IoStatus = status;
     if (!NT_SUCCESS(status)) return F2_IO;
-    RtlCopyMemory(out, v->Bounce, F2_BLOCK);
+    RtlCopyMemory(out, v->Bounce, bytes);
     return F2_OK;
+}
+
+static int ReadBlock(void *context, uint32_t block, uint8_t *out)
+{
+    return ReadBlocks(context, block, 1, out);
 }
 
 typedef struct {
@@ -164,13 +178,15 @@ static uint8_t *ReserveWorkspace(void *context, uint32_t bytes)
     return v->Workspace;
 }
 
-/* ReadBlock completes all lower I/O before returning. After detach the
+/* Both read callbacks complete all lower I/O before returning. After detach the
  * gate excludes further block reads even if a file object outlives the disk. */
 static VOID FreeReadBuffers(F2_VCB *v)
 {
     FreeWorkspace(v);
     if (v->Bounce) ExFreePoolWithTag(v->Bounce, F2_TAG);
     v->Bounce = NULL;
+    v->BounceBlocks = 0;
+    v->Fs.read_blocks = NULL;
 }
 
 static VOID FreeVolume(_In_ __drv_freesMem(Mem) PDEVICE_OBJECT device)
@@ -189,7 +205,19 @@ static NTSTATUS AllocateBuffers(_Inout_ F2_VCB *v)
 {
     v->Bounce = ExAllocatePool2(POOL_FLAG_NON_PAGED, F2_BLOCK, F2_TAG);
     v->Spare = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(VPB), F2_TAG);
+    if (v->Bounce) v->BounceBlocks = 1;
     return v->Bounce && v->Spare ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
+}
+
+static VOID EnableReadBatches(F2_VCB *v)
+{
+    /* Keep the original block buffer if the larger allocation fails. */
+    PVOID bounce = ExAllocatePool2(POOL_FLAG_NON_PAGED, F2_MAX_READ_BLOCKS * F2_BLOCK, F2_TAG);
+    if (!bounce) return;
+    ExFreePoolWithTag(v->Bounce, F2_TAG);
+    v->Bounce = bounce;
+    v->BounceBlocks = F2_MAX_READ_BLOCKS;
+    v->Fs.read_blocks = ReadBlocks;
 }
 
 NTSTATUS F2Mount(PDRIVER_OBJECT driver, PIO_STACK_LOCATION stack)
@@ -249,6 +277,7 @@ NTSTATUS F2Mount(PDRIVER_OBJECT driver, PIO_STACK_LOCATION stack)
 
     v->Fs.reserve = ReserveWorkspace;
     v->Fs.decode_zstd = DecodeZstd;
+    EnableReadBatches(v);
     device->StackSize = (CCHAR)(target->StackSize + 1);
     device->AlignmentRequirement = max(device->AlignmentRequirement, target->AlignmentRequirement);
     device->SectorSize = target->SectorSize ? target->SectorSize : 512;
@@ -299,6 +328,7 @@ NTSTATUS F2Verify(F2_VCB *v, PVPB vpb)
         } else {
             check->reserve = ReserveWorkspace;
             check->decode_zstd = DecodeZstd;
+            check->read_blocks = v->Fs.read_blocks;
             RtlCopyMemory(&v->Fs, check, sizeof(*check));
             KIRQL saved;
             IoAcquireVpbSpinLock(&saved);

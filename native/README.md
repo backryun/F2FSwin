@@ -29,15 +29,23 @@ node at each depth of the block tree. A node ID and its logical offset must
 both match before the parser reuses that node. Each data block still gets
 its own allocation and ownership checks.
 
+For an uncompressed file, the parser groups up to 32 consecutive full
+blocks into a single read of at most 128 KiB. Both the file offsets and
+the locations on disk must be contiguous. Partial pages, holes and
+compression-enabled files keep their existing paths. The driver tries to
+allocate a 128 KiB nonpaged buffer per mounted volume. If that fails, it
+keeps the initial 4 KiB buffer and reads one block at a time.
+
 [driver.c](driver.c) dispatches I/O requests and rejects changes to the
 volume. The parser has no block write callback. It does not apply Linux
 UIDs, GIDs, POSIX ACLs or SELinux policies.
 
 ## Cancellation and dismount
 
-Requests on one volume are serialized. A read checks for cancellation
-between block reads. If the storage device is still servicing a request,
-the driver waits for that request to finish before it can return.
+Requests on one volume are serialized. The parser checks for cancellation
+while mapping blocks and before each data transfer. An outstanding read
+must finish before the driver can reuse the buffer. A cancelled request
+reports zero bytes transferred.
 
 Closing the last user handle can leave a file mapped. The driver keeps
 the volume alive until the final close and rejects lock requests while
@@ -78,11 +86,14 @@ fixture was written on Linux and remounted there with `ro,norecovery` before
 the Windows tests.
 
 The [bulk test](tests/Test-GuestBulk.ps1) copies a non-sparse file larger
-than 4 GiB to NTFS. It also compares a single reader with eight independent
-readers using the same requests on two files. The optional
-[parser test](tests/test_bulk.py) checks every 1 MiB chunk and counts
-4 KiB block reads. See the [Hyper-V guide](tests/HyperV.md) for fixture
-generation, timings and test conditions.
+than 4 GiB to NTFS. With `-Phase Copy -CompareNtfs`, it also times a second
+copy on that NTFS volume. The first copy has just been hashed, so the
+second copy may read cached data. The concurrent test compares a single
+reader with eight independent readers making the same requests on two
+files. The optional [parser test](tests/test_bulk.py) verifies each 1 MiB
+chunk and counts both requests and blocks. Pass `--single-block` to disable
+batching for comparison. See the [Hyper-V guide](tests/HyperV.md) for
+fixture generation, timings and test conditions.
 
 [Cluster tests](tests/test_clusters.py) read across cluster boundaries,
 exercise cache replacement and retry after a failed read. Separate

@@ -7,10 +7,12 @@ param(
     [Parameter(Mandatory)][ValidateSet('Copy','Concurrent')][string]$Phase,
     [string]$Letter = 'T',
     [ValidateRange(2,16)][int]$Workers = 8,
-    [ValidateRange(4,128)][int]$ReadsPerWorker = 16
+    [ValidateRange(4,128)][int]$ReadsPerWorker = 16,
+    [switch]$CompareNtfs
 )
 Set-StrictMode -Version 2
 $ErrorActionPreference = 'Stop'
+if ($CompareNtfs -and $Phase -ne 'Copy') { throw 'Use -CompareNtfs with -Phase Copy.' }
 $expectedSizes = @{ 'bulk.bin' = 4GB + 12345L; 'sidecar.bin' = 16MB }
 $expected = Get-Content -LiteralPath $Manifest -Raw -Encoding UTF8 | ConvertFrom-Json
 $chunkBytes = 1MB
@@ -253,25 +255,24 @@ if ($Phase -eq 'Copy') {
     if ($drive.DriveType -ne [IO.DriveType]::Fixed -or $drive.DriveFormat -cne 'NTFS') {
         throw 'Use a local NTFS destination for the copy.'
     }
-    if ($drive.AvailableFreeSpace -lt ($expectedSizes['bulk.bin'] + 256MB)) {
+    $needed = $expectedSizes['bulk.bin'] + 256MB
+    if ($CompareNtfs) { $needed += $expectedSizes['bulk.bin'] }
+    if ($drive.AvailableFreeSpace -lt $needed) {
         throw 'Not enough free space for the bulk copy.'
     }
 
-    $dst = Join-Path $lab.FullName ('bulk-' + [guid]::NewGuid().ToString('N'))
-    $null = New-Item -ItemType Directory -Path $dst
-    $target = Join-Path $dst 'bulk.bin'
-    try {
-        Write-Host ('Copying {0:N0} bytes from {1} to NTFS.' -f $expectedSizes['bulk.bin'], $bulkPath)
-        $copy = [F2FSwinTests.Bulk]::Copy($bulkPath, $target)
+    function Test-BulkCopy([string]$SourcePath, [string]$Destination) {
+        Write-Host ('Copying {0:N0} bytes from {1} to NTFS.' -f $expectedSizes['bulk.bin'], $SourcePath)
+        $copy = [F2FSwinTests.Bulk]::Copy($SourcePath, $Destination)
         $wait = [Diagnostics.Stopwatch]::StartNew()
         while (!$copy.Wait(10000)) {
             Write-Host ('Copy in progress, {0:N0} seconds elapsed.' -f $wait.Elapsed.TotalSeconds)
         }
         $copySeconds = $copy.GetAwaiter().GetResult()
-        $length = [IO.FileInfo]::new($target).Length
+        $length = [IO.FileInfo]::new($Destination).Length
         if ($length -ne $expectedSizes['bulk.bin']) { throw "Copied length mismatch ($length bytes)." }
         Write-Host ('Copy finished in {0:N2}s. Checking destination SHA-256.' -f $copySeconds)
-        $hash = (Get-FileHash -LiteralPath $target).Hash.ToLowerInvariant()
+        $hash = (Get-FileHash -LiteralPath $Destination).Hash.ToLowerInvariant()
         if ($hash -cne $expected.files.'bulk.bin'.sha256) { throw "Copied SHA-256 mismatch ($hash)." }
 
         [pscustomobject]@{
@@ -281,8 +282,22 @@ if ($Phase -eq 'Copy') {
             Sha256 = $hash
         } | Format-List
         'PASS full NTFS copy, matching length and SHA-256'
+    }
+
+    $dst = Join-Path $lab.FullName ('bulk-' + [guid]::NewGuid().ToString('N'))
+    $null = New-Item -ItemType Directory -Path $dst
+    $target = Join-Path $dst 'bulk.bin'
+    $control = Join-Path $dst 'ntfs-copy.bin'
+    try {
+        Test-BulkCopy $bulkPath $target
+        if ($CompareNtfs) {
+            # The source was just hashed and may be cached. This measures
+            # another File.Copy on the same NTFS volume, including its writes.
+            Test-BulkCopy $target $control
+        }
     } finally {
         # File.Copy may preserve the read-only attribute on the NTFS copy.
+        if ($CompareNtfs -and (Test-Path -LiteralPath $control)) { Remove-Item -LiteralPath $control -Force }
         if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Force }
         Remove-Item -LiteralPath $dst
     }

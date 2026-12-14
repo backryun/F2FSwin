@@ -38,6 +38,11 @@ TEST_API uint32_t workspace_bytes(F2_VOLUME *volume)
     return ((TEST_VOLUME *)volume)->bytes;
 }
 
+TEST_API void set_read_blocks(F2_VOLUME *volume, F2_READ_BLOCKS callback)
+{
+    volume->read_blocks = callback;
+}
+
 TEST_API F2_VOLUME *new_volume(void)
 {
     return calloc(1, sizeof(TEST_VOLUME));

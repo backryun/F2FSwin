@@ -13,6 +13,7 @@ import sys
 import zlib
 
 BLOCK_SIZE = 4096
+MAX_READ_BLOCKS = 32
 BLOCKS_PER_SEGMENT = 512
 SIT_RECORD_SIZE = 74
 SIT_PER_BLOCK = BLOCK_SIZE // SIT_RECORD_SIZE
@@ -23,6 +24,7 @@ OK, END, BAD, UNSUPPORTED, IO, NOT_F2FS, CANCELLED, NO_MEMORY = range(8)
 FILE, DIR = 1, 2
 FIXTURES = Path(__file__).resolve().parents[2] / "tests" / "fixtures"
 READ_BLOCK = c.CFUNCTYPE(c.c_int, c.c_void_p, c.c_uint32, c.POINTER(c.c_uint8))
+READ_BLOCKS = c.CFUNCTYPE(c.c_int, c.c_void_p, c.c_uint32, c.c_uint32, c.POINTER(c.c_uint8))
 
 
 class Node(c.Structure):
@@ -60,6 +62,8 @@ def bind(dll):
     dll.workspace_limit.restype = None
     dll.workspace_bytes.argtypes = [c.c_void_p]
     dll.workspace_bytes.restype = c.c_uint32
+    dll.set_read_blocks.argtypes = [c.c_void_p, READ_BLOCKS]
+    dll.set_read_blocks.restype = None
     dll.delete_volume.argtypes = [c.c_void_p]
     dll.delete_volume.restype = None
     dll.inspect_volume.argtypes = [c.c_void_p, c.POINTER(c.c_uint64), c.POINTER(c.c_uint16)]
@@ -84,13 +88,15 @@ def bind(dll):
 
 
 class Image:
-    def __init__(self, data, capacity=None):
+    def __init__(self, data, capacity=None, *, batch=False):
         self.data = data
         self.capacity = len(data) if capacity is None else capacity
         self.modified = {}
         self.failed = set()
         self.outside = None
+        self.invalid_batch = None
         self.callback = READ_BLOCK(self.read_block)
+        self.batch_callback = READ_BLOCKS(self.read_blocks) if batch else None
 
     def read_block(self, _context, index, dest):
         offset = index * BLOCK_SIZE
@@ -103,6 +109,27 @@ class Image:
         if block is None:
             block = self.data[offset:offset + BLOCK_SIZE]
         c.memmove(dest, block, BLOCK_SIZE)
+        return OK
+
+    def read_blocks(self, _context, index, count, dest):
+        if not 2 <= count <= MAX_READ_BLOCKS:
+            self.invalid_batch = (index, count)
+            return IO
+        start, end = index * BLOCK_SIZE, (index + count) * BLOCK_SIZE
+        if end > min(self.capacity, len(self.data)):
+            self.outside = (index, count)
+            return IO
+        if any(index <= block < index + count for block in self.failed):
+            return IO
+        data = self.data[start:end]
+        if self.modified:
+            patched = bytearray(data)
+            for block, replacement in self.modified.items():
+                if index <= block < index + count:
+                    offset = (block - index) * BLOCK_SIZE
+                    patched[offset:offset + BLOCK_SIZE] = replacement
+            data = bytes(patched)
+        c.memmove(dest, data, end - start)
         return OK
 
     def mutate(self, offset, value):
@@ -128,6 +155,8 @@ class Volume:
         assert self.handle
         self.mount_status = dll.f2_mount(self.handle, image.callback, self.handle, image.capacity)
         dll.workspace_limit(self.handle, 0xffffffff)
+        if self.mount_status == OK and image.batch_callback is not None:
+            dll.set_read_blocks(self.handle, image.batch_callback)
 
     def volume_info(self):
         info = (c.c_uint64 * 6)()
@@ -195,6 +224,7 @@ def opened(dll, image, *status):
     finally:
         dll.delete_volume(volume.handle)
     assert image.outside is None, ("parser requested block beyond source", image.outside)
+    assert image.invalid_batch is None, ("parser requested invalid batch", image.invalid_batch)
 
 
 def walk(volume, node, prefix="", ancestors=frozenset()):
@@ -554,6 +584,101 @@ def test_node_path(dll, data, large):
     print("PASS direct node reuse: per-block ownership, aliased node offset and retry after failed I/O.")
 
 
+def test_batched_reads(dll, data, node, first_pointer):
+    pages = struct.unpack_from(f"<{MAX_READ_BLOCKS + 4}I", data, first_pointer)
+    first = pages[0]
+    assert pages == tuple(range(first, first + len(pages)))
+    contents = b"".join(page(data, block) for block in pages)
+    flag = c.c_uint8(0)
+
+    class RecordingImage(Image):
+        def __init__(self):
+            super().__init__(data, batch=True)
+            self.payload = []
+            self.cancel = False
+
+        def read_block(self, context, index, dest):
+            if index in pages:
+                self.payload.append((index, 1))
+            return super().read_block(context, index, dest)
+
+        def read_blocks(self, context, index, count, dest):
+            self.payload.append((index, count))
+            result = super().read_blocks(context, index, count, dest)
+            if self.cancel:
+                flag.value = 1
+            return result
+
+    source = RecordingImage()
+    length = (MAX_READ_BLOCKS + 3) * BLOCK_SIZE
+    with opened(dll, source) as volume:
+        assert volume.read(node, 1, length) == (OK, contents[1:length + 1])
+        assert source.payload == [(first, 1), (first + 1, MAX_READ_BLOCKS),
+                                  (first + MAX_READ_BLOCKS + 1, 2), (first + MAX_READ_BLOCKS + 3, 1)]
+
+    main = u32(data, 1024 + 92)
+    ssa = u32(data, 1024 + 88)
+
+    def summary_entry(block):
+        segment, slot = divmod(block - main, BLOCKS_PER_SEGMENT)
+        assert segment not in struct.unpack_from("<III", checkpoint(data)[1], 84)
+        return (ssa + segment) * BLOCK_SIZE + 7 * slot
+
+    fragment = RecordingImage()
+    order = (0, 1, 5, 6, 4, 2, 3)
+    fragment.mutate(first_pointer, struct.pack("<7I", *(pages[i] for i in order)))
+    for logical, original in enumerate(order):
+        record = summary_entry(pages[original])
+        assert struct.unpack_from("<IBH", data, record) == (node.ino, 0, original)
+        fragment.mutate(record + 5, struct.pack("<H", logical))
+    with opened(dll, fragment) as volume:
+        expected = b"".join(page(data, pages[i]) for i in order)
+        assert volume.read(node, 0, len(expected)) == (OK, expected)
+        assert fragment.payload == [(first, 2), (first + 5, 2), (first + 4, 1), (first + 2, 2)]
+
+    sparse = RecordingImage()
+    sparse.mutate(first_pointer + 2 * 4, bytes(4))
+    with opened(dll, sparse) as volume:
+        expected = contents[:2 * BLOCK_SIZE] + bytes(BLOCK_SIZE) + contents[3 * BLOCK_SIZE:5 * BLOCK_SIZE]
+        assert volume.read(node, 0, len(expected)) == (OK, expected)
+        assert sparse.payload == [(first, 2), (first + 3, 2)]
+
+    # Invalid ownership or bounds on the second page forbid submitting the run.
+    wrong_owner = RecordingImage()
+    wrong_owner.flip(summary_entry(first + 1))
+    outside = RecordingImage()
+    outside.mutate(first_pointer + 4, struct.pack("<I", len(data) // BLOCK_SIZE))
+    for image in (wrong_owner, outside):
+        with opened(dll, image) as volume:
+            assert volume.read(node, 0, 2 * BLOCK_SIZE) == (BAD, b"")
+            assert image.payload == []
+
+    error = RecordingImage()
+    error.failed.add(first + 1)
+    with opened(dll, error) as volume:
+        assert volume.read(node, 0, 2 * BLOCK_SIZE) == (IO, b"")
+        assert error.payload == [(first, 2)]
+        error.failed.clear()
+        assert volume.read(node, 0, 2 * BLOCK_SIZE) == (OK, contents[:2 * BLOCK_SIZE])
+
+    # Cancellation of the final or an intermediate transfer discards the whole read.
+    for blocks in (2, MAX_READ_BLOCKS + 2):
+        cancel = RecordingImage()
+        cancel.cancel = True
+        size = blocks * BLOCK_SIZE
+        with opened(dll, cancel) as volume:
+            buffer = (c.c_uint8 * size)()
+            done = c.c_uint32(0xffffffff)
+            flag.value = 0
+            result = dll.f2_read_cancellable(volume.handle, c.byref(node), 0, buffer, size,
+                                              c.byref(done), c.byref(flag))
+            assert (result, done.value) == (CANCELLED, 0)
+            assert cancel.payload == [(first, min(blocks, MAX_READ_BLOCKS))]
+            cancel.cancel = False
+            assert volume.read(node, 0, size) == (OK, contents[:size])
+    print("PASS batched reads: unaligned ends, size limit, fragmentation, holes, invalid metadata, I/O and cancellation.")
+
+
 def test_cancel(dll, data, node, first_pointer):
     # Trigger cancellation deterministically while the backing read is in
     # progress. Test both the middle and the final payload block.
@@ -638,6 +763,7 @@ def test_baseline(dll):
     test_checkpoint_layouts(dll, data)
     test_data_owner(dll, data, node, files["folder/zeroes.bin"])
     test_node_path(dll, data, node)
+    test_batched_reads(dll, data, node, first_pointer)
     test_sit_table(dll, data, root, node)
     print("PASS sample.img: 247 SHA-256 matches, 240-entry directory, UTF-8 and large-file reads.")
 

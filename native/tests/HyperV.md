@@ -2,6 +2,30 @@
 
 시험 결과의 SHA-256과 수치는 각 절에 명시된 당시 빌드를 기준으로 한다.
 
+## 연속 블록 읽기 · 2026년 12월 14일
+
+Windows 11 x64 게스트에서 이전과 동일한 5 GiB F2FS 파티션으로 시험했다. 새로 만든 VHD 전체의 SHA-256이 이전 시험 이미지와 일치했다. SDK·WDK 10.0.28000.3231로 빌드한 서명 전 `f2fswin.sys`의 SHA-256은 `34f5be6365ca0e635ff51ca640465a76ebe4f13a7219923c1f605667264eb62d`이다.
+
+| 작업 | 이전 빌드 (`a19dc05`) | 연속 읽기 적용 후 |
+|---|---:|---:|
+| 4,294,979,641바이트를 NTFS로 복사, 첫 실행 | 78.472초 · 52.20 MiB/s | 8.211초 · 498.86 MiB/s |
+| 연결 직후부터 첫 복사까지 Hyper-V 원본 VHD 읽기 횟수 | 1,068,280 | 52,470 |
+| 128개 구간, 스레드 1개 | 3.113초 · 41.15 MiB/s | 0.343초 · 373.40 MiB/s |
+| 128개 구간, 스레드 8개 합계 | 3.494초 · 36.66 MiB/s | 0.282초 · 454.35 MiB/s |
+| 512개 구간, 스레드 1개 | 14.766초 · 34.68 MiB/s | 1.292초 · 396.45 MiB/s |
+| 512개 구간, 스레드 8개 합계 | 14.672초 · 34.90 MiB/s | 1.072초 · 477.91 MiB/s |
+
+표는 Driver Verifier를 끈 상태의 측정값이다. 이전 빌드의 첫 복사와 비교해 소요 시간이 89.5% 줄었다. 두 번 더 복사했을 때 7.538초(543.40 MiB/s), 8.180초(500.75 MiB/s)가 걸렸다. 세 복사본의 길이와 SHA-256은 모두 일치했다. 첫 복사본을 해시 확인 직후 같은 NTFS 볼륨에 다시 복사했을 때는 2.737초(1,496.79 MiB/s)가 걸렸다. 이 값은 캐시 및 가상 디스크 구성이 다른 참고용 측정치다.
+
+사용자 모드에서 같은 파서로 `bulk.bin`을 1 MiB씩 요청했다. `--single-block`을 지정하면 1,068,276번 읽었고, 기본 설정에서는 단일 블록 19,697회와 연속 블록 32,769회를 합쳐 52,466번 읽었다. 두 경로가 읽은 4 KiB 블록 수는 같았다. Hyper-V 수치는 시험 VHD의 `ReadOperationsPersec` 원시 카운터에서 연결 직후 값을 뺀 것으로 마운트 작업도 포함한다.
+
+이후 한 번의 부팅에서만 `f2fswin.sys`에 [Driver Verifier 표준 검사](https://learn.microsoft.com/en-us/windows-hardware/drivers/devtest/verifier-command-line)를 적용했다. 드라이버를 다시 시작해 시험 전후 `verifier /query`로 검사 대상을 확인했다.
+
+- [일반 파일 247개](Test-GuestSample.ps1)는 이름, 원본 해시 및 복사본 해시가 모두 일치했다. [13 MiB 동기 읽기 취소](Test-GuestCancel.ps1)는 12회 모두 취소 완료를 확인했고 취소 전후의 파일 해시가 같았다.
+- 대용량 파일 전체를 10.723초에 복사했다. 길이와 SHA-256을 대조한 뒤 두 파일의 512개 구간을 한 스레드와 여덟 스레드로 읽어 각각 536,969,672바이트를 검증했다.
+- 탐색기로 같은 대용량 파일을 복사하는 중에 128개 구간을 두 방식으로 다시 읽었다. 모두 통과했고, 탐색기 복사본도 길이와 SHA-256이 일치했다.
+- 두 시험 VHD의 Hyper-V 쓰기량은 0바이트였고 분리 후 원본과 전체 해시가 일치했다. 대용량 VHD의 `ErrorCount`는 연결 직후와 분리 직전 모두 3이었다. 이 결과는 짧은 VM 시험에 한정된다. 물리 장치와 장시간 부하, 커널의 대형 버퍼 할당 실패 및 하위 장치의 짧은 응답은 별도 검증이 필요하다.
+
 ## 4 GiB 경계 파일 복사와 동시 읽기 · 2026년 12월 14일
 
 Windows 11 x64 게스트(빌드 26100, 가상 프로세서 6개)에서 같은 5 GiB F2FS 파티션으로 두 빌드를 비교했다. 시험 파일은 빈 구간 없이 채운 `bulk.bin`(4,294,979,641바이트)과 `sidecar.bin`(16 MiB)이다. Driver Verifier는 끈 상태였다.
@@ -40,6 +64,7 @@ $dir = '.lab/bulktrial/disk'
 uv run --no-project -- python -I native/tests/New-BulkDisk.py --output-dir $dir
 pwsh -NoProfile -File native/tests/Run-CoreTests.ps1
 uv run --no-project -- python -I native/tests/test_bulk.py .lab/native_tests/f2core-tests.dll $dir
+uv run --no-project -- python -I native/tests/test_bulk.py .lab/native_tests/f2core-tests.dll $dir --single-block
 ```
 
 [생성기](New-BulkDisk.py)는 파일 이름과 구간 번호를 입력으로 SHAKE256 데이터를 생성한다. 이미지에 넣기 전에 파일 전체와 각 1 MiB 구간의 SHA-256을 `bulk.json`에 기록한다. [파서 시험](test_bulk.py)은 원본 VHD의 파티션을 읽기 전용으로 메모리에 매핑해 모든 구간과 파일 끝을 확인한다.
@@ -52,6 +77,8 @@ uv run --no-project -- python -I native/tests/test_bulk.py .lab/native_tests/f2c
 ```
 
 `Copy`는 게스트의 새 폴더에 복사하고 해시 대조를 마치면 시험 복사본을 지운다. `Concurrent`는 기본값으로 스레드 8개에 각각 16개 구간을 배정한다. 같은 구간을 한 스레드로 먼저 읽고, 다시 스레드마다 별도 파일 핸들을 열어 동시에 읽는다. 각 스레드는 4 GiB 직전의 1 MiB와 경계를 넘는 마지막 12,345바이트를 한 번에 요청하고 EOF도 확인한다.
+
+`Copy`에 `-CompareNtfs`를 추가하면 첫 복사본을 같은 NTFS 볼륨의 새 파일에 복사하고 크기와 해시를 확인한 뒤 두 파일을 모두 정리한다. 게스트에 9 GiB 이상의 여유 공간을 권장한다. 512개 구간을 시험하려면 `Concurrent` 명령에 `-ReadsPerWorker 64`를 추가한다.
 
 탐색기와 함께 시험하려면 게스트의 빈 NTFS 폴더에 `T:\bulk.bin`을 복사한다. 복사가 진행되는 동안 위 `Concurrent` 명령을 실행한다. 복사 후 `Get-FileHash`와 `Get-Item`으로 대상 파일의 SHA-256과 길이를 `bulk.json`의 `files` 항목과 대조한다.
 

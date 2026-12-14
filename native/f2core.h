@@ -13,6 +13,7 @@
 #define F2_NOT_F2FS 5
 #define F2_CANCELLED 6
 #define F2_NO_MEMORY 7
+#define F2_MAX_READ_BLOCKS 32u
 #define F2_MAX_CLUSTER_PAGES 256u
 #define F2_WORKSPACE_LIMIT (2u * F2_MAX_CLUSTER_PAGES * F2_BLOCK + 256u * 1024u)
 #define F2_FILE 1u
@@ -20,6 +21,9 @@
 #define F2_SPECIAL 3u
 
 typedef int (*F2_READ_BLOCK)(void *context, uint32_t block, uint8_t *out);
+/* Optional synchronous read of 2..F2_MAX_READ_BLOCKS consecutive blocks.
+ * Fill the entire (possibly unaligned) output or return an error. */
+typedef int (*F2_READ_BLOCKS)(void *context, uint32_t block, uint32_t count, uint8_t *out);
 /* Serialized, owned by the caller. Return an 8-byte-aligned buffer that
  * remains valid until the next reserve call, detach or volume teardown. */
 typedef uint8_t *(*F2_RESERVE)(void *context, uint32_t size);
@@ -60,6 +64,7 @@ typedef struct {
     const uint8_t *decoded;
     uint64_t decoded_first;
     uint32_t decoded_ino, decoded_block, decoded_pages, decoded_mode;
+    F2_READ_BLOCKS read_blocks; /* Install after a successful mount. */
 } F2_VOLUME;
 
 typedef struct {

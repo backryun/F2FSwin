@@ -18,11 +18,21 @@ SIZES = {"bulk.bin": BOUNDARY + 12345, "sidecar.bin": 16 * MIB}
 
 
 class CountingImage(Image):
-    reads = 0
+    def reset_counts(self):
+        self.single_reads = 0
+        self.batch_reads = 0
+        self.batched_blocks = 0
+        self.largest_batch = 0
 
     def read_block(self, context, index, dest):
-        self.reads += 1
+        self.single_reads += 1
         return super().read_block(context, index, dest)
+
+    def read_blocks(self, context, index, count, dest):
+        self.batch_reads += 1
+        self.batched_blocks += count
+        self.largest_batch = max(self.largest_batch, count)
+        return super().read_blocks(context, index, count, dest)
 
 
 def check_file(volume, name, node, reference):
@@ -33,7 +43,8 @@ def check_file(volume, name, node, reference):
     buf = (ctypes.c_uint8 * MIB)()
     done = ctypes.c_uint32()
     tail = bytearray()
-    before = volume.image.reads
+    source = volume.image
+    source.reset_counts()
     for index, expected in enumerate(chunks):
         offset = index * MIB
         status = volume.dll.f2_read(volume.handle, ctypes.byref(node), offset, buf, MIB, ctypes.byref(done))
@@ -44,12 +55,17 @@ def check_file(volume, name, node, reference):
         if offset >= BOUNDARY - MIB:
             tail.extend(data)
     assert digest.hexdigest() == reference["sha256"], name
-    calls = volume.image.reads - before
-    print(f"{name}: {calls:,} block reads for {len(chunks):,} sequential requests")
+    calls = source.single_reads + source.batch_reads
+    blocks = source.single_reads + source.batched_blocks
+    print(f"{name}: {calls:,} backing reads for {len(chunks):,} sequential requests "
+          f"({source.single_reads:,} single, {source.batch_reads:,} batched, "
+          f"{blocks:,} blocks, largest batch {source.largest_batch} blocks)")
+    if source.batch_callback is not None:
+        assert source.batch_reads and source.batched_blocks > source.batch_reads, name
     assert volume.read(node, node.size, 1) == (OK, b"")
     if name == "bulk.bin":
         # The low DWORD of 4 GiB - 2 also appears in FILE_USE_FILE_POINTER_POSITION.
-        for offset in (BOUNDARY - 2, BOUNDARY, BOUNDARY + 7, node.size - 1):
+        for offset in (BOUNDARY - MIB, BOUNDARY - 2, BOUNDARY, BOUNDARY + 7, node.size - 1):
             expected = tail[offset - (BOUNDARY - MIB):]
             assert volume.read(node, offset, len(expected) + 1) == (OK, expected), offset
     print(f"PASS {name} {node.size} bytes, {len(chunks)} chunks, SHA-256 {digest.hexdigest()}", flush=True)
@@ -59,6 +75,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dll", type=Path)
     parser.add_argument("directory", type=Path, help="Output directory from New-BulkDisk.py")
+    parser.add_argument("--single-block", action="store_true", help="Disable the optional batch callback.")
     args = parser.parse_args()
     dll = ctypes.CDLL(str(args.dll.resolve()))
     bind(dll)
@@ -68,7 +85,9 @@ def main():
     with (args.directory / "bulk.vhd").open("rb") as disk, mmap.mmap(
         disk.fileno(), manifest["partition_length"], access=mmap.ACCESS_READ, offset=MIB
     ) as partition:
-        with opened(dll, CountingImage(partition)) as volume:
+        source = CountingImage(partition, batch=not args.single_block)
+        source.reset_counts()
+        with opened(dll, source) as volume:
             info, label = volume.volume_info()
             assert label == "F2FS-BULK", label
             files = dict(volume.directory(volume.inode(info[5])))
