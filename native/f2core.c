@@ -675,9 +675,14 @@ int f2_inode(F2_VOLUME *v, uint32_t ino, F2_NODE *out)
     }
 
     uint32_t mode = le16(p) & 0xf000u;
-    node.kind = mode == 0x8000u ? F2_FILE : (mode == 0x4000u ? F2_DIR : F2_SPECIAL);
+    switch (mode) {
+    case 0x8000u: node.kind = F2_FILE; break;
+    case 0x4000u: node.kind = F2_DIR; break;
+    case 0xa000u: node.kind = F2_SYMLINK; break;
+    default: node.kind = F2_SPECIAL; break;
+    }
     node.links = le32(p + 12);
-    if (node.kind == F2_DIR && node.links == 1)
+    if (node.links == 0 || (node.kind == F2_DIR && node.links == 1))
         return F2_BAD;
     node.unsupported = (p[2] & (INODE_ADVICE_ENCRYPTED | INODE_ADVICE_VERITY)) != 0 ||
         node.kind == F2_SPECIAL;
@@ -702,7 +707,9 @@ int f2_inode(F2_VOLUME *v, uint32_t ino, F2_NODE *out)
     node.size = le64(p + 16);
     /* A directory can carry an inheritance flag without compressed data. */
     uint32_t attributes = le32(p + 80);
-    if (node.kind != F2_SPECIAL && (attributes & INODE_COMPRESS) != 0) {
+    if (node.kind == F2_SYMLINK && (attributes & INODE_COMPRESS) != 0)
+        node.unsupported = 1;
+    if ((node.kind == F2_FILE || node.kind == F2_DIR) && (attributes & INODE_COMPRESS) != 0) {
         if (!(v->features & FEATURE_COMPRESSION) || extra < 36 ||
             (attributes & INODE_NOCOMPRESS) || (node.kind == F2_FILE && node.inline_data))
             return F2_BAD;
@@ -728,6 +735,8 @@ int f2_inode(F2_VOLUME *v, uint32_t ino, F2_NODE *out)
     }
     uint64_t max = (node.addresses + external_slots(direct_slots(&node))) * F2_BLOCK;
     if (node.size > max || (node.inline_data && node.kind != F2_DIR && node.size > node.addresses * 4u))
+        return F2_BAD;
+    if (node.kind == F2_SYMLINK && !node.unsupported && (!node.size || node.size > F2_SYMLINK_MAX))
         return F2_BAD;
 
     node.ino = ino;
@@ -933,6 +942,47 @@ static int load_inode_page(F2_VOLUME *v, const F2_NODE *node, uint8_t *version)
     if (status != F2_OK)
         return status;
     return address == node->block ? F2_OK : F2_BAD;
+}
+
+int f2_readlink(F2_VOLUME *v, const F2_NODE *node, uint8_t *out, uint32_t capacity, uint32_t *done)
+{
+    *done = 0;
+    if (node->kind != F2_SYMLINK || node->unsupported || node->compression || node->cluster_pages)
+        return F2_UNSUPPORTED;
+    if (!node->size || node->size > F2_SYMLINK_MAX || node->size > capacity || !out)
+        return F2_BAD;
+
+    uint8_t version;
+    int status = load_inode_page(v, node, &version);
+    if (status != F2_OK)
+        return status;
+
+    const uint8_t *path;
+    if (node->inline_data) {
+        if (node->size > node->addresses * 4u)
+            return F2_BAD;
+        path = v->scratch[INODE_PAGE] + node->data_start;
+    } else {
+        uint32_t block;
+        F2_PATH_NODE cached[3] = {0};
+        status = address_for_page(v, node, version, cached, 0, &block);
+        if (status != F2_OK)
+            return status;
+        if (block == 0)
+            return F2_BAD;
+        status = load_page(v, block, PAYLOAD_PAGE);
+        if (status != F2_OK)
+            return status;
+        path = v->scratch[PAYLOAD_PAGE];
+    }
+
+    uint32_t size = (uint32_t)node->size;
+    for (uint32_t i = 0; i < size; ++i)
+        if (!path[i])
+            return F2_BAD;
+    memcpy(out, path, size);
+    *done = size;
+    return F2_OK;
 }
 
 int f2_read(F2_VOLUME *v, const F2_NODE *node, uint64_t offset, uint8_t *out, uint32_t length, uint32_t *done)

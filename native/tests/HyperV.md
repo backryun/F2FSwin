@@ -2,6 +2,33 @@
 
 시험 결과의 SHA-256과 수치는 각 절에 명시된 당시 빌드를 기준으로 한다.
 
+## 하드 링크와 심볼릭 링크 · 2026년 12월 14일
+
+Windows 11 x64 게스트에서 `f2fswin.sys`에만 Driver Verifier 표준 검사를 한 번의 부팅 동안 적용했다. SDK·WDK 10.0.28000.3231로 빌드한 서명 전 SYS의 SHA-256은 `f66c08f0a44490131367c4664bd42686a0182b5886d8d5d8a333809736dc9d4f`이다.
+
+[Linux 7.3.8에서 만든 볼륨](../../tests/fixtures/links-7.3.8.txt)을 읽기 전용 GPT 파티션에 넣었다. [링크 시험](Test-GuestLinks.ps1)을 같은 마운트에서 10회 실행했고 매번 세 항목을 모두 통과했다.
+
+- `data.bin`, `alias.bin`, `sub\hard.bin`의 파일 ID와 내용이 같고 링크 수가 3이었다. 독점 핸들을 열면 다른 이름으로도 열 수 없었다. 각각의 읽기 위치는 독립적이었다.
+- 상대·절대 경로, 연쇄 링크, 디렉터리 핸들 기준 열기, 한글 이름, 별도 데이터 블록에 저장된 3,908바이트 경로를 확인했다. 끊어진 링크, 순환, 대소문자 불일치, 루트 이탈, Windows 드라이브 경로는 열리지 않았다. 두 종류의 링크 모두 쓰기용 열기를 거부했다.
+- `FILE_OPEN_REPARSE_POINT`로 `rel`을 열고 `FSCTL_GET_REPARSE_POINT`로 상대 경로 `data.bin`을 받았다. 일반 파일에서는 같은 요청이 거부됐다.
+
+`cmd /c dir`에서도 파일과 디렉터리 링크가 각각 `<SYMLINK>`와 `<SYMLINKD>`로 표시됐다. `fsutil reparsepoint query`는 `sub\up`에 대해 `..\data.bin`을 반환했다. 중간 경로도 링크인 `dirlink\up`에서는 원래 경로에 `..`를 적용하면 다른 부모를 가리킬 수 있어 대상 문자열 조회를 거부했다(오류 1921). 해당 디렉터리 핸들에서 `up`을 일반 파일로 여는 시험은 통과했다.
+
+재현할 때는 호스트의 저장소 루트에서 다음과 같이 원본과 시험용 복사본을 준비한다. 새 디렉터리를 사용하고 가상 머신에는 복사본만 연결한다.
+
+```powershell
+uv run --no-project -- python -I native/tests/New-TestDisk.py --links --output-dir .lab/links
+Copy-Item -LiteralPath .lab/links/links-7.3.8.vhd -Destination .lab/links/trial.vhd
+```
+
+게스트에서 드라이버를 시작한 뒤 `Test-GuestMount.ps1`과 같은 폴더의 `.\Test-GuestLinks.ps1 -VMId $VMId -Letter T`를 실행한다. `$VMId`는 호스트에서 확인한 시험 VM의 GUID다. VHD를 분리한 뒤 호스트에서 다음 명령으로 검증한다.
+
+```powershell
+uv run --no-project -- python -I native/tests/New-TestDisk.py --links --output-dir .lab/links --verify-copy .lab/links/trial.vhd
+```
+
+Hyper-V의 해당 VHD 쓰기 바이트는 0이었다. 오류 카운터는 연결 직후와 분리 직전 모두 3이었다. GPT, 파티션, VHD 푸터와 전체 SHA-256(`0c47371c065b72fc47a72295d4473c4bf996c3066388318015a714175728ab35`)이 원본과 일치했다.
+
 ## 연속 블록 읽기 · 2026년 12월 14일
 
 Windows 11 x64 게스트에서 이전과 동일한 5 GiB F2FS 파티션으로 시험했다. 새로 만든 VHD 전체의 SHA-256이 이전 시험 이미지와 일치했다. SDK·WDK 10.0.28000.3231로 빌드한 서명 전 `f2fswin.sys`의 SHA-256은 `34f5be6365ca0e635ff51ca640465a76ebe4f13a7219923c1f605667264eb62d`이다.

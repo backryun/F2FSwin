@@ -12,7 +12,7 @@ Invoke-F2KitBuild -VisualStudioPath $VisualStudioPath -Action {
     $opts = @(
         '/nologo','/std:c17','/utf-8','/O2','/W4','/WX','/LD',
         "$native\f2core.c","$native\f2lz4.c","$native\f2zstd.c",$bridge,"/Fe:$dll",
-        '/link','/EXPORT:f2_mount','/EXPORT:f2_inode','/EXPORT:f2_read','/EXPORT:f2_read_cancellable',
+        '/link','/EXPORT:f2_mount','/EXPORT:f2_inode','/EXPORT:f2_read','/EXPORT:f2_read_cancellable','/EXPORT:f2_readlink',
         '/EXPORT:f2_next','/EXPORT:f2_lz4_decode','/EXPORT:f2_zstd_workspace_size','/EXPORT:f2_zstd_decode'
     )
     Push-Location -LiteralPath $output
@@ -25,6 +25,8 @@ Invoke-F2KitBuild -VisualStudioPath $VisualStudioPath -Action {
 & uv run --quiet --no-project -- python -I "$PSScriptRoot\test_core.py" $dll
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & uv run --quiet --no-project -- python -I "$PSScriptRoot\test_linux738.py" $dll
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+& uv run --quiet --no-project -- python -I "$PSScriptRoot\test_links.py" $dll
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & uv run --quiet --no-project -- python -I "$PSScriptRoot\test_lz4.py" $dll
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

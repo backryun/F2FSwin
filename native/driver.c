@@ -94,6 +94,7 @@ static NTSTATUS ReadFileData(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION 
 {
     BOOLEAN paging = BooleanFlagOn(irp->Flags, IRP_PAGING_IO);
     if (c->Volume) return STATUS_ACCESS_DENIED; /* never expose raw sectors */
+    if (c->Fcb->Node.kind == F2_SYMLINK) return STATUS_INVALID_DEVICE_REQUEST;
     if (c->Fcb->Node.kind != F2_FILE) return STATUS_FILE_IS_A_DIRECTORY;
     if (out->Length == 0) return STATUS_SUCCESS;
     LONGLONG offset = sp->Parameters.Read.ByteOffset.QuadPart;
@@ -169,6 +170,8 @@ static NTSTATUS FileSystemControl(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCA
         return STATUS_INVALID_DEVICE_REQUEST;
     ULONG code = sp->Parameters.FileSystemControl.FsControlCode;
     ULONG size = sp->Parameters.FileSystemControl.OutputBufferLength;
+    if (code == FSCTL_GET_REPARSE_POINT)
+        return F2GetReparse(c, irp->AssociatedIrp.SystemBuffer, size, written);
     if (code == FSCTL_GET_COMPRESSION) {
         if (size < sizeof(USHORT) || !irp->AssociatedIrp.SystemBuffer) return STATUS_BUFFER_TOO_SMALL;
         *(PUSHORT)irp->AssociatedIrp.SystemBuffer = COMPRESSION_FORMAT_NONE;

@@ -9,6 +9,7 @@ $project = (Resolve-Path -LiteralPath (Join-Path $native '..')).Path
 
 . (Join-Path $native 'WindowsKit.ps1')
 $query = "$project\.lab\native_obj\query.obj"
+$pathObject = "$project\.lab\native_obj\path.obj"
 $work = (New-Item -ItemType Directory -Force -Path "$project\.lab\fsd_query").FullName
 $exe = "$work\query-tests.exe"
 $source = Join-Path $PSScriptRoot 'query_harness.c'
@@ -18,7 +19,7 @@ Invoke-F2KitBuild -DriverKit -Action {
         '/nologo','/std:c17','/utf-8','/W4','/WX','/O2','/GS','/MT',
         '/D_AMD64_','/DAMD64','/D_WIN32_WINNT=0x0A00',$tools.Ntddi,
         "/I$($tools.Include)\km","/I$native",
-        "/Fo$work\query-tests.obj","/Fe$exe",$source,$query,
+        "/Fo$work\query-tests.obj","/Fe$exe",$source,$query,$pathObject,
         '/link','/guard:cf','ntdll.lib'
     )
     Invoke-F2BuildTool $tools.Compiler $opts

@@ -50,7 +50,7 @@
 | 09 | 커널 마운트, 읽기, 쓰기 차단, 정리·제거 | Windows 11 게스트에서 기존 276개와 Zstd 비교 표본 16개 읽기·복사, 희소 구간, 변경 요청 5종 거부, 읽기 취소 12건과 VHD 10개 해시 불변을 확인. [T:와 문자 없는 경로의 잠금·분리](../../native/tests/HyperV.md), 읽기 전용 매핑 유지 중 잠금 거부와 해제 후 재마운트, 열린 파일이 있는 VHD 분리·재연결 통과 |
 | 10 | SSA 역참조, 현재 세그먼트 요약, 타 파일 오연결 | 이미지 통과. 일반 SSA와 현재 세그먼트의 일반·compact 요약을 확인. 다른 파일이나 다른 슬롯의 유효 블록 거부. 2페이지 compact SSR은 합성 검사 |
 | 11 | 7.3.8 기록 표본, 서명과 Windows 검증 VM | Linux·C·테스트 서명한 Windows 드라이버에서 일반 파일 7개와 압축 시험 디스크 3개의 파일 22개 해시 일치. [Hyper-V 시험](../../native/tests/HyperV.md)에서 Driver Verifier 표준 검사와 대조군 병렬 읽기 64회 수행. 손상 볼륨의 커널 마운트 거부, 장기 부하와 배포용 서명은 남아 있다. |
-| 12 | xattr·ACL·소유권, 하드 링크, 심볼릭 링크, casefold | 부분. Windows 권한 및 경로 정책을 정의하고 폐쇄된 표본으로 확인 |
+| 12 | xattr·ACL·소유권, 하드 링크, 심볼릭 링크, casefold | 부분. [하드 링크의 파일 ID·공유 모드와 볼륨 내부 심볼릭 링크 읽기](../../native/tests/HyperV.md)를 검증했다. 하드 링크 전체 이름 열거, Linux 권한 적용과 완전한 Unicode casefold는 미지원 |
 | 13 | 특수 RO, packed SSA, 큰 페이지, 다중 장치·존 | 미지원. 각 형식의 실이미지·잘못된 장치 조합을 별도로 검증 |
 | 14 | LZO, LZ4, Zstd, LZO-RLE | 부분 지원. Linux 7.3.8 이미지와 [Windows 게스트](../../native/tests/HyperV.md)에서 [공식 LZ4 v1.11.1](../../native/vendor/lz4/README.md)을 통한 LZ4·LZ4HC 읽기와 [공식 Zstd v1.6.0](../../native/vendor/zstd/README.md)을 통한 Zstd 읽기, 일반 구간 혼합, 체크섬 유무와 손상된 참조 거리·토큰·CRC·프레임·길이 거부를 확인. 16 KiB~1 MiB의 7가지 크기는 LZ4로 모두 검사. LZO·LZO-RLE 미지원 |
 | 15 | fs-verity, fscrypt | 미지원. 검증 실패 및 키 없음, 이름과 파일 내용 처리, 원본 불변을 각각 확인 |

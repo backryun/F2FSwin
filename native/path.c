@@ -1,0 +1,356 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
+#include "fsd.h"
+
+/* Exact matches take precedence. Do not pick a file arbitrarily if multiple
+ * on-disk names have the same case-insensitive spelling. */
+static NTSTATUS Child(F2_VCB *v, F2_NODE *node, UNICODE_STRING *part, BOOLEAN sensitive)
+{
+    F2_ENTRY entry;
+    WCHAR wide[F2_NAME_MAX + 1];
+    WCHAR spelling[F2_NAME_MAX + 1];
+    UNICODE_STRING candidate = { 0, sizeof(wide), wide };
+    uint64_t cursor = 0;
+    uint32_t found = 0;
+    BOOLEAN ambiguous = FALSE;
+    if (node->kind != F2_DIR) return STATUS_NOT_A_DIRECTORY;
+    if (node->unsupported) return STATUS_NOT_SUPPORTED;
+
+    for (;;) {
+        int rc = f2_next(&v->Fs, node, &cursor, &entry);
+        if (rc == F2_END) break;
+        if (rc != F2_OK) return F2Status(v, rc);
+        NTSTATUS status = F2DecodeName(&entry, &candidate);
+        if (status == STATUS_OBJECT_NAME_INVALID) continue;
+        if (!NT_SUCCESS(status)) return status;
+        if (candidate.Length != part->Length) continue;
+        if (RtlEqualUnicodeString(&candidate, part, FALSE)) {
+            found = entry.ino;
+            ambiguous = FALSE;
+            RtlCopyMemory(spelling, candidate.Buffer, part->Length);
+            break;
+        }
+        if (!sensitive && RtlEqualUnicodeString(&candidate, part, TRUE)) {
+            if (found != 0) ambiguous = TRUE;
+            found = entry.ino;
+            RtlCopyMemory(spelling, candidate.Buffer, part->Length);
+        }
+    }
+    if (ambiguous) return STATUS_OBJECT_NAME_COLLISION;
+    if (!found) return STATUS_OBJECT_NAME_NOT_FOUND;
+    RtlCopyMemory(part->Buffer, spelling, part->Length);
+    return F2Status(v, f2_inode(&v->Fs, found, node));
+}
+
+/* Resolve Linux paths here, never in the Windows object namespace. The
+ * byte queue grows backwards so nested links precede the remaining path.
+ * Only links need this scratch space. Nothing points to it after the walk. */
+#define F2_LINK_HOPS 40u
+typedef struct {
+    uint8_t Pending[F2_PATH_BYTES];
+    WCHAR Path[F2_PATH_BYTES / sizeof(WCHAR) + 1];
+} LINK_WORK;
+
+typedef struct {
+    ULONG Hops, Lookups;
+} LINK_LIMIT;
+
+static NTSTATUS Ascend(F2_VCB *v, LINK_WORK *work, ULONG *length, F2_NODE *node, LINK_LIMIT *limit)
+{
+    if (*length <= 1) return STATUS_ACCESS_DENIED;
+    /* The prefix contains only resolved, exact names. Reopen it from this
+     * volume's root instead of trusting an on-disk ".." or parent hint. */
+    ULONG n = *length;
+    while (n > 1 && work->Path[n - 1] != L'\\') --n;
+    if (n > 1) --n;
+    *length = n;
+    *node = v->Fs.root;
+    for (ULONG i = 1; i < n; ++i) {
+        ULONG start = i;
+        while (i < n && work->Path[i] != L'\\') ++i;
+        USHORT bytes = (USHORT)((i - start) * sizeof(WCHAR));
+        UNICODE_STRING part = {bytes, bytes, work->Path + start};
+        if (++limit->Lookups > F2_PATH_BYTES / sizeof(WCHAR)) return STATUS_NAME_TOO_LONG;
+        NTSTATUS status = Child(v, node, &part, TRUE);
+        if (!NT_SUCCESS(status)) return status;
+        if (node->kind != F2_DIR || node->unsupported) return STATUS_OBJECT_PATH_NOT_FOUND;
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS WalkLink(F2_VCB *v, const F2_NODE *parent, F2_NODE *node, LINK_WORK *work,
+                         ULONG *length, LINK_LIMIT *limit)
+{
+    F2_NODE directory = *parent;
+    ULONG pos = sizeof(work->Pending);
+    for (;;) {
+        if (node->unsupported) return STATUS_NOT_SUPPORTED;
+        if (node->kind == F2_SYMLINK) {
+            if (++limit->Hops > F2_LINK_HOPS) return STATUS_REPARSE_POINT_NOT_RESOLVED;
+            if (node->size > pos) return STATUS_NAME_TOO_LONG;
+            pos -= (ULONG)node->size;
+            uint32_t got;
+            int code = f2_readlink(&v->Fs, node, work->Pending + pos, (ULONG)node->size, &got);
+            if (code != F2_OK) return F2Status(v, code);
+            if (!got || got != node->size) return STATUS_FILE_CORRUPT_ERROR;
+            if (work->Pending[pos] == '/') {
+                if (got > 1 && work->Pending[pos + 1] == '/') return STATUS_OBJECT_NAME_INVALID;
+                directory = v->Fs.root;
+                *length = 1;
+            }
+            *node = directory;
+        }
+        if (pos == sizeof(work->Pending)) return STATUS_SUCCESS;
+        if (node->kind != F2_DIR) return STATUS_NOT_A_DIRECTORY;
+        while (pos < sizeof(work->Pending) && work->Pending[pos] == '/') ++pos;
+        if (pos == sizeof(work->Pending)) return STATUS_SUCCESS;
+
+        ULONG start = pos;
+        while (pos < sizeof(work->Pending) && work->Pending[pos] != '/') ++pos;
+        ULONG count = pos - start;
+        const uint8_t *p = work->Pending + start;
+        if (count == 1 && p[0] == '.') continue;
+        if (count == 2 && p[0] == '.' && p[1] == '.') {
+            NTSTATUS status = Ascend(v, work, length, node, limit);
+            if (!NT_SUCCESS(status)) return status;
+            continue;
+        }
+        if (count > F2_NAME_MAX) return STATUS_OBJECT_NAME_INVALID;
+        F2_ENTRY entry;
+        entry.length = (uint16_t)count;
+        RtlCopyMemory(entry.name, p, count);
+        WCHAR wide[F2_NAME_MAX + 1];
+        UNICODE_STRING part = {0, sizeof(wide), wide};
+        NTSTATUS status = F2DecodeName(&entry, &part);
+        if (!NT_SUCCESS(status)) return status;
+        directory = *node;
+        if (++limit->Lookups > F2_PATH_BYTES / sizeof(WCHAR)) return STATUS_NAME_TOO_LONG;
+        status = Child(v, node, &part, TRUE);
+        if (!NT_SUCCESS(status)) return status;
+        if (node->kind == F2_SYMLINK) continue;
+
+        ULONG chars = part.Length / sizeof(WCHAR);
+        if (*length + (*length > 1 ? 1u : 0u) + chars > F2_PATH_BYTES / sizeof(WCHAR))
+            return STATUS_NAME_TOO_LONG;
+        if (*length > 1) work->Path[(*length)++] = L'\\';
+        RtlCopyMemory(work->Path + *length, part.Buffer, part.Length);
+        *length += chars;
+    }
+}
+
+/* On success the caller owns the resolved name, including any unparsed
+ * Windows suffix. Link targets themselves always use exact spelling. */
+static NTSTATUS Follow(F2_VCB *v, const F2_NODE *parent, PCWCH base, ULONG chars,
+                       F2_NODE *node, LINK_LIMIT *limit, UNICODE_STRING *result,
+                       PCWCH tail, ULONG remaining, ULONG *resume)
+{
+    if (!chars || !base || *base != L'\\' || chars > F2_PATH_BYTES / sizeof(WCHAR))
+        return STATUS_OBJECT_PATH_INVALID;
+    LINK_WORK *work = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*work), F2_TAG);
+    if (!work) return STATUS_INSUFFICIENT_RESOURCES;
+    RtlCopyMemory(work->Path, base, chars * sizeof(WCHAR));
+    NTSTATUS status = WalkLink(v, parent, node, work, &chars, limit);
+    if (NT_SUCCESS(status) && result) {
+        /* Root already ends in a slash. The suffix starts after the original
+         * separator, so no duplicate separator is needed there. */
+        if (remaining && chars > 1) work->Path[chars++] = L'\\';
+        ULONG bytes = (chars + remaining) * sizeof(WCHAR);
+        if (bytes > F2_PATH_BYTES) {
+            status = STATUS_NAME_TOO_LONG;
+        } else {
+            PWCHAR path = ExAllocatePool2(POOL_FLAG_NON_PAGED, bytes + sizeof(WCHAR), F2_TAG);
+            if (!path) {
+                status = STATUS_INSUFFICIENT_RESOURCES;
+            } else {
+                RtlCopyMemory(path, work->Path, chars * sizeof(WCHAR));
+                if (remaining) RtlCopyMemory(path + chars, tail, remaining * sizeof(WCHAR));
+                result->Buffer = path;
+                result->Length = (USHORT)bytes;
+                result->MaximumLength = (USHORT)(bytes + sizeof(WCHAR));
+                *resume = chars;
+            }
+        }
+    }
+    ExFreePoolWithTag(work, F2_TAG);
+    return status;
+}
+
+static BOOLEAN TargetReadError(NTSTATUS status)
+{
+    return status == STATUS_FILE_CORRUPT_ERROR || status == STATUS_IO_DEVICE_ERROR ||
+           status == STATUS_DEVICE_DATA_ERROR || status == STATUS_CRC_ERROR;
+}
+
+static BOOLEAN Unresolved(NTSTATUS status)
+{
+    return status == STATUS_OBJECT_NAME_NOT_FOUND || status == STATUS_OBJECT_PATH_NOT_FOUND ||
+           status == STATUS_NOT_A_DIRECTORY || status == STATUS_ACCESS_DENIED ||
+           status == STATUS_OBJECT_NAME_INVALID || status == STATUS_REPARSE_POINT_NOT_RESOLVED ||
+           status == STATUS_NAME_TOO_LONG || status == STATUS_NOT_SUPPORTED || TargetReadError(status);
+}
+
+NTSTATUS F2LinkDirectory(F2_VCB *v, const F2_CCB *parent, const F2_NODE *link, BOOLEAN *directory)
+{
+    LINK_LIMIT limit = {0};
+    F2_NODE target = *link;
+    NTSTATUS status = Follow(v, &parent->Fcb->Node, parent->Name.Buffer,
+        parent->Name.Length / sizeof(WCHAR), &target, &limit, NULL, NULL, 0, NULL);
+    *directory = NT_SUCCESS(status) && target.kind == F2_DIR;
+    /* A bad target does not invalidate the directory entry itself. */
+    return Unresolved(status) ? STATUS_SUCCESS : status;
+}
+
+NTSTATUS F2Resolve(F2_VCB *v, PIO_STACK_LOCATION sp, F2_CCB *c, F2_NODE *node)
+{
+    PFILE_OBJECT file = sp->FileObject;
+    PFILE_OBJECT relative = file->RelatedFileObject;
+    UNICODE_STRING supplied = file->FileName;
+    BOOLEAN sensitive = BooleanFlagOn(sp->Flags, SL_CASE_SENSITIVE);
+    F2_CCB *parent = NULL;
+    ULONG base = 0, slash = 0;
+    if (supplied.Length % sizeof(WCHAR) || (supplied.Length && !supplied.Buffer))
+        return STATUS_OBJECT_NAME_INVALID;
+    if (relative) {
+        if (relative->Vpb != v->Vpb || !relative->FsContext2)
+            return STATUS_INVALID_PARAMETER;
+        parent = relative->FsContext2;
+        if (parent->Cleaned || parent->Fcb != relative->FsContext)
+            return STATUS_FILE_CLOSED;
+        if (supplied.Length && (supplied.Buffer[0] == L'\\' || parent->Volume ||
+            parent->Fcb->Node.kind != F2_DIR)) return STATUS_OBJECT_PATH_INVALID;
+        base = parent->Name.Length;
+        c->ThroughLink = parent->ThroughLink;
+        if (supplied.Length && base > sizeof(WCHAR)) slash = sizeof(WCHAR);
+    } else if (supplied.Length && supplied.Buffer[0] != L'\\') {
+        return STATUS_OBJECT_PATH_SYNTAX_BAD;
+    }
+
+    if (!supplied.Length && (!parent || parent->Volume)) {
+        RtlZeroMemory(node, sizeof(*node));
+        node->size = v->Fs.bytes;
+        node->kind = F2_FILE;
+        c->Volume = TRUE;
+        return STATUS_SUCCESS;
+    }
+    *node = parent ? parent->Fcb->Node : v->Fs.root;
+    BOOLEAN trailing = (supplied.Length >= sizeof(WCHAR) &&
+        (parent || supplied.Length > sizeof(WCHAR)) &&
+        supplied.Buffer[supplied.Length / sizeof(WCHAR) - 1] == L'\\');
+    if (trailing) supplied.Length -= sizeof(WCHAR);
+    ULONG bytes = base + slash + supplied.Length;
+    if (bytes > F2_PATH_BYTES) return STATUS_NAME_TOO_LONG;
+    PWCHAR full = ExAllocatePool2(POOL_FLAG_NON_PAGED, bytes + sizeof(WCHAR), F2_TAG);
+    if (!full) return STATUS_INSUFFICIENT_RESOURCES;
+    c->Name.Buffer = full;
+    c->Name.MaximumLength = (USHORT)(bytes + sizeof(WCHAR));
+    if ((base && !NT_SUCCESS(RtlAppendUnicodeStringToString(&c->Name, &parent->Name))) ||
+        (slash && !NT_SUCCESS(RtlAppendUnicodeToString(&c->Name, L"\\"))) ||
+        (supplied.Length && !NT_SUCCESS(RtlAppendUnicodeStringToString(&c->Name, &supplied))) ||
+        c->Name.Length != bytes)
+        return STATUS_NAME_TOO_LONG;
+    ULONG n = bytes / sizeof(WCHAR);
+    ULONG pos = relative ? (base + slash) / sizeof(WCHAR) : 1;
+    LINK_LIMIT limit = {0};
+    while (pos < n) {
+        ULONG start = pos;
+        while (pos < n && full[pos] != L'\\') ++pos;
+        if (pos == start || pos - start > F2_NAME_MAX) return STATUS_OBJECT_NAME_INVALID;
+        UNICODE_STRING part;
+        part.Length = part.MaximumLength = (USHORT)((pos - start) * sizeof(WCHAR));
+        part.Buffer = full + start;
+        F2_NODE directory = *node;
+        NTSTATUS status = Child(v, node, &part, sensitive);
+        if (status == STATUS_OBJECT_NAME_NOT_FOUND && pos < n) return STATUS_OBJECT_PATH_NOT_FOUND;
+        if (!NT_SUCCESS(status)) return status;
+        if (node->kind != F2_SYMLINK) {
+            ++pos;
+            continue;
+        }
+
+        F2_NODE target = *node;
+        UNICODE_STRING resolved = {0};
+        BOOLEAN noFollow = pos == n && FlagOn(sp->Parameters.Create.Options, FILE_OPEN_REPARSE_POINT);
+        ULONG next = pos < n ? pos + 1 : n;
+        status = Follow(v, &directory, full, start == 1 ? 1 : start - 1, &target, &limit,
+                        &resolved, full + next, n - next, &pos);
+        if (noFollow) {
+            if (!NT_SUCCESS(status) && !Unresolved(status)) return status;
+            if (TargetReadError(status)) c->LinkError = status;
+            c->LinkDirectory = NT_SUCCESS(status) && target.kind == F2_DIR;
+            c->LinkTarget = resolved;
+            break;
+        }
+        if (!NT_SUCCESS(status)) {
+            if (status == STATUS_OBJECT_NAME_NOT_FOUND && next < n) return STATUS_OBJECT_PATH_NOT_FOUND;
+            return status;
+        }
+        ExFreePoolWithTag(full, F2_TAG);
+        c->Name = resolved;
+        c->ThroughLink = TRUE;
+        full = resolved.Buffer;
+        n = resolved.Length / sizeof(WCHAR);
+        *node = target;
+    }
+    if (trailing && node->kind != F2_DIR && !c->LinkDirectory) return STATUS_NOT_A_DIRECTORY;
+    if (node->unsupported || node->kind == F2_SPECIAL) return STATUS_NOT_SUPPORTED;
+    return STATUS_SUCCESS;
+}
+
+/* Project the verified destination as a relative Windows symlink. Never
+ * return a drive, object-manager name or unvalidated on-disk path. */
+NTSTATUS F2GetReparse(F2_CCB *c, PVOID buffer, ULONG size, PULONG_PTR written)
+{
+    *written = 0;
+    if (!c || c->Volume || !c->Fcb || c->Fcb->Node.kind != F2_SYMLINK)
+        return STATUS_NOT_A_REPARSE_POINT;
+    if (!c->LinkTarget.Buffer)
+        return c->LinkError ? c->LinkError : STATUS_REPARSE_POINT_NOT_RESOLVED;
+
+    PCWCH src = c->Name.Buffer, dst = c->LinkTarget.Buffer;
+    ULONG n = c->Name.Length / sizeof(WCHAR);
+    ULONG m = c->LinkTarget.Length / sizeof(WCHAR);
+    /* Express the destination from the directory containing the link. */
+    ULONG base = n;
+    while (base > 1 && src[base - 1] != L'\\') --base;
+    ULONG start = 1;
+    while (start < base && start < m) {
+        ULONG i = start;
+        while (i < base && src[i] != L'\\' && i < m && src[i] == dst[i]) ++i;
+        if (i == base || src[i] != L'\\' || (i < m && dst[i] != L'\\')) break;
+        start = i + 1;
+    }
+    ULONG up = 0;
+    for (ULONG i = start; i < base; ++i)
+        if (src[i] == L'\\') ++up;
+    /* A caller may combine this name with the original alias path. Its
+     * parent need not be the parent of the resolved directory. */
+    if (up && c->ThroughLink) return STATUS_REPARSE_POINT_NOT_RESOLVED;
+    ULONG suffix = start < m ? m - start : 0;
+    ULONG chars = suffix + 3 * up;
+    if (!suffix) chars = up ? chars - 1 : 1;
+    ULONG bytes = chars * sizeof(WCHAR);
+    ULONG header = FIELD_OFFSET(REPARSE_DATA_BUFFER, SymbolicLinkReparseBuffer.PathBuffer);
+    ULONG total = header + 2 * bytes;
+    if (total > MAXIMUM_REPARSE_DATA_BUFFER_SIZE) return STATUS_NAME_TOO_LONG;
+    if (!buffer || size < total) return STATUS_BUFFER_TOO_SMALL;
+
+    PREPARSE_DATA_BUFFER data = buffer;
+    RtlZeroMemory(data, header);
+    data->ReparseTag = IO_REPARSE_TAG_SYMLINK;
+    data->ReparseDataLength = (USHORT)(total - REPARSE_DATA_BUFFER_HEADER_SIZE);
+    data->SymbolicLinkReparseBuffer.Flags = SYMLINK_FLAG_RELATIVE;
+    data->SymbolicLinkReparseBuffer.SubstituteNameLength = (USHORT)bytes;
+    data->SymbolicLinkReparseBuffer.PrintNameOffset = (USHORT)bytes;
+    data->SymbolicLinkReparseBuffer.PrintNameLength = (USHORT)bytes;
+    PWCHAR p = data->SymbolicLinkReparseBuffer.PathBuffer;
+    ULONG offset = 0;
+    for (ULONG i = 0; i < up; ++i) {
+        p[offset++] = L'.';
+        p[offset++] = L'.';
+        if (i + 1 < up || suffix) p[offset++] = L'\\';
+    }
+    if (suffix) RtlCopyMemory(p + offset, dst + start, suffix * sizeof(WCHAR));
+    else if (!up) p[0] = L'.';
+    RtlCopyMemory(p + chars, p, bytes);
+    *written = total;
+    return STATUS_SUCCESS;
+}

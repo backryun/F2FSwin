@@ -1,0 +1,37 @@
+SPDX-License-Identifier: GPL-3.0-only
+
+links-7.3.8.img.gz
+
+This 128 MiB volume was formatted as F2FS-LINKS by f2fs-tools 1.16.0
+and written by Alpine Linux 7.3.8-0-virt in QEMU. The second boot
+attached the disk read-only and mounted it with ro,norecovery.
+
+The names data.bin, alias.bin and sub/hard.bin share inode 4 and a link
+count of 3. Their SHA-256 is the same as that of every path listed in
+the generator's matches tuple. Linux readlink reported the exact target
+of each symbolic link. The raw inode check confirmed that rel stores
+its 8-byte target inline and long stores its 3,908-byte target in one
+external data block.
+
+SHA-256 of the raw image (before and after verification)
+a54b2eb37d28504821085d3efd5993b51ce8a5b8f7e560cf07f812e896d56307
+
+SHA-256 of the gzip archive
+c701a5d5fb0f485d380f7029d32f8332385be21563be1683e60a6279815a6978
+
+Alpine runtime input hashes
+b01c5edf1c31e7083e477d10347d02f57f9c252ddddfb50c18476caea61f9e30  linux-virt-7.3.8-r0.apk
+cdae11b1caaa204b398d735e159020e8a4d0387a43bf39315454b95d2b3ed0ca  vmlinuz-virt (from the kernel APK)
+e2a8dd5f0d83411b35cb0d6940e160d43060e8687379757ef9f7ad610955f99b  busybox-static.apk
+7415717fd66e6af108291f09d2d4aaefd8c411e2cf87988a3f3458e3e9999c22  f2fs-tools-1.16.0-r4.apk
+
+To regenerate from the repository root, set $runtime to the directory
+containing the two runtime APKs and qemu/qemu-system-x86_64.exe. Set
+$tools to the directory containing the six Alpine tool APKs listed in
+native/tests/make_lz4_fixture.py. Then run the following PowerShell command.
+
+uv run --no-project -- python -I -B native/tests/make_link_fixture.py --runtime $runtime --tools $tools --workdir .lab/links-rebuild
+
+The generator creates the image, the gzip archive, and the two guest
+console logs in the new work directory. A regenerated image has its
+own filesystem UUID and timestamps, so its SHA-256 can differ.

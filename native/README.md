@@ -13,8 +13,8 @@ fixture in a partitioned VHD.
 1. [volume.c](volume.c) checks the device length and provides the block read
    callback. [f2core.c](f2core.c) checks the superblock copies and selects
    the newest complete checkpoint. A volume that needs recovery is rejected.
-2. [open.c](open.c) resolves path components and tracks sharing and handle
-   state. The parser checks the NAT journal before looking up a node in the
+2. [path.c](path.c) resolves path components. [open.c](open.c) tracks sharing
+   and handle state. The parser checks the NAT journal before looking up a node in the
    active copy of the node address table.
 3. For a regular file, the parser follows the inode and its direct and
    indirect nodes. It checks the segment validity bitmap and the data block's
@@ -39,6 +39,30 @@ keeps the initial 4 KiB buffer and reads one block at a time.
 [driver.c](driver.c) dispatches I/O requests and rejects changes to the
 volume. The parser has no block write callback. It does not apply Linux
 UIDs, GIDs, POSIX ACLs or SELinux policies.
+
+## Hard links and symbolic links
+
+Hard links to the same inode share a file ID and share-access checks.
+Each handle has its own file position. Looking up every name for an inode
+with `FileHardLinkInformation` is not implemented.
+
+The driver reads symbolic links stored inline or in one data block. It
+resolves each target from the containing directory or, for an absolute
+target, the mounted F2FS root. The target must use exact UTF-8 names.
+The driver rejects paths that climb above the root, Windows drive and UNC
+paths, and chains that require more than 40 links per open.
+
+Directory listings mark symbolic links as reparse points. Open the link
+itself with `FILE_OPEN_REPARSE_POINT`. For a resolved link,
+`FSCTL_GET_REPARSE_POINT` reports the final destination as a relative
+Windows path. It does not reproduce the original Linux text. Broken and
+cyclic links remain visible without a usable destination. If a path
+traversed a directory link and the result would start with `..`, the
+driver declines this query because the two parent paths may differ.
+Opening the target normally still works.
+
+The [parser tests](tests/test_links.py) and [Windows guest tests](tests/Test-GuestLinks.ps1)
+use the same [Linux 7.3.8 image](../tests/fixtures/links-7.3.8.txt).
 
 ## Cancellation and dismount
 

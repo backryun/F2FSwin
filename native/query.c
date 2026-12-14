@@ -89,12 +89,14 @@ BasicInfo(FILE_BASIC_INFORMATION *info, const F2_NODE *node)
     info->FileAttributes = FILE_ATTRIBUTE_READONLY;
     if (node->kind == F2_DIR)
         info->FileAttributes |= FILE_ATTRIBUTE_DIRECTORY;
+    if (node->kind == F2_SYMLINK)
+        info->FileAttributes |= FILE_ATTRIBUTE_REPARSE_POINT;
 }
 
 static LONGLONG
 FileSize(const F2_NODE *node)
 {
-    return node->kind == F2_DIR ? 0 : (LONGLONG)node->size;
+    return node->kind == F2_DIR || node->kind == F2_SYMLINK ? 0 : (LONGLONG)node->size;
 }
 
 static LONGLONG
@@ -169,7 +171,7 @@ StandardInfo(FILE_STANDARD_INFORMATION *info, const F2_CCB *ccb, const F2_NODE *
     info->AllocationSize.QuadPart = ccb->Volume ? (LONGLONG)volumeBytes : AllocationSize(node);
     info->EndOfFile.QuadPart = ccb->Volume ? (LONGLONG)volumeBytes : FileSize(node);
     info->NumberOfLinks = ccb->Volume ? 1 : node->links;
-    info->Directory = (BOOLEAN)(!ccb->Volume && node->kind == F2_DIR);
+    info->Directory = (BOOLEAN)(!ccb->Volume && (node->kind == F2_DIR || ccb->LinkDirectory));
 }
 
 NTSTATUS
@@ -191,6 +193,7 @@ F2QueryFile(F2_VCB *v, F2_CCB *ccb, PFILE_OBJECT file, FILE_INFORMATION_CLASS ty
     node = ccb->Volume ? &v->Fs.root : &ccb->Fcb->Node;
     fileId = ccb->Volume ? 0 : node->ino;
     BasicInfo(&basic, node);
+    if (ccb->LinkDirectory) basic.FileAttributes |= FILE_ATTRIBUTE_DIRECTORY;
     if (ccb->Volume)
         basic.FileAttributes &= ~FILE_ATTRIBUTE_DIRECTORY;
     StandardInfo(&standard, ccb, node, v->Fs.bytes);
@@ -246,6 +249,7 @@ F2QueryFile(F2_VCB *v, F2_CCB *ccb, PFILE_OBJECT file, FILE_INFORMATION_CLASS ty
     case FileAttributeTagInformation: {
         F2_FIXED(FILE_ATTRIBUTE_TAG_INFORMATION, out);
         out->FileAttributes = basic.FileAttributes;
+        if (node->kind == F2_SYMLINK) out->ReparseTag = IO_REPARSE_TAG_SYMLINK;
         break;
     }
     case FileIsRemoteDeviceInformation: {
@@ -293,6 +297,7 @@ F2QueryFile(F2_VCB *v, F2_CCB *ccb, PFILE_OBJECT file, FILE_INFORMATION_CLASS ty
         out->EndOfFile = standard.EndOfFile;
         out->FileAttributes = basic.FileAttributes;
         out->NumberOfLinks = standard.NumberOfLinks;
+        if (node->kind == F2_SYMLINK) out->ReparseTag = IO_REPARSE_TAG_SYMLINK;
         out->EffectiveAccess = ccb->Access;
         break;
     }
@@ -308,6 +313,7 @@ F2QueryFile(F2_VCB *v, F2_CCB *ccb, PFILE_OBJECT file, FILE_INFORMATION_CLASS ty
         out->EndOfFile = standard.EndOfFile;
         out->FileAttributes = basic.FileAttributes;
         out->NumberOfLinks = standard.NumberOfLinks;
+        if (node->kind == F2_SYMLINK) out->ReparseTag = IO_REPARSE_TAG_SYMLINK;
         out->DeviceType = FILE_DEVICE_DISK_FILE_SYSTEM;
         out->DeviceCharacteristics = FILE_READ_ONLY_DEVICE |
                                      (v->Target->Characteristics & FILE_REMOVABLE_MEDIA);
@@ -396,7 +402,8 @@ F2QueryVolume(F2_VCB *v, FS_INFORMATION_CLASS type, PVOID buffer, ULONG size, PU
     case FileFsAttributeInformation: {
         F2_TAIL(FILE_FS_ATTRIBUTE_INFORMATION, out, FileSystemName);
         out->FileSystemAttributes = FILE_CASE_SENSITIVE_SEARCH | FILE_CASE_PRESERVED_NAMES |
-                                    FILE_UNICODE_ON_DISK | FILE_READ_ONLY_VOLUME | FILE_SUPPORTS_HARD_LINKS;
+                                    FILE_UNICODE_ON_DISK | FILE_READ_ONLY_VOLUME | FILE_SUPPORTS_HARD_LINKS |
+                                    FILE_SUPPORTS_REPARSE_POINTS;
         out->MaximumComponentNameLength = F2_NAME_MAX;
         out->FileSystemNameLength = fileSystemName.Length;
         return CopyName(out, header, size, fileSystemName.Buffer, fileSystemName.Length, written);
@@ -458,7 +465,8 @@ static const F2_DIR_FORMAT DirectoryFormats[] = {
 #undef F2_FORMAT_BOTH
 
 static void
-DirectoryHeader(const F2_DIR_FORMAT *format, PUCHAR target, const F2_NODE *node, ULONG index, ULONG nameBytes)
+DirectoryHeader(const F2_DIR_FORMAT *format, PUCHAR target, const F2_NODE *node, ULONG index,
+                ULONG nameBytes, BOOLEAN linkDirectory)
 {
     RtlZeroMemory(target, format->NameOffset);
     if (format->Type == FileNamesInformation) {
@@ -478,6 +486,16 @@ DirectoryHeader(const F2_DIR_FORMAT *format, PUCHAR target, const F2_NODE *node,
         row->EndOfFile.QuadPart = FileSize(node);
         row->AllocationSize.QuadPart = AllocationSize(node);
         row->FileAttributes = basic.FileAttributes;
+        if (linkDirectory) row->FileAttributes |= FILE_ATTRIBUTE_DIRECTORY;
+        if (node->kind == F2_SYMLINK && format->Type != FileDirectoryInformation) {
+            /* Older FULL and BOTH records use EaSize for the reparse tag.
+             * All six extended layouts have a dedicated field. */
+            if (format->Type == FileFullDirectoryInformation || format->Type == FileBothDirectoryInformation ||
+                format->Type == FileIdFullDirectoryInformation || format->Type == FileIdBothDirectoryInformation)
+                ((PFILE_FULL_DIR_INFORMATION)target)->EaSize = IO_REPARSE_TAG_SYMLINK;
+            else
+                ((PFILE_ID_EXTD_DIR_INFORMATION)target)->ReparsePointTag = IO_REPARSE_TAG_SYMLINK;
+        }
         row->FileNameLength = nameBytes;
         if (format->Id64Offset != 0) {
             LARGE_INTEGER id;
@@ -613,6 +631,7 @@ F2QueryDirectory(F2_VCB *v, F2_CCB *ccb, PIO_STACK_LOCATION stack,
     for (;;) {
         uint64_t candidate = cursor;
         int code = f2_next(&v->Fs, &ccb->Fcb->Node, &candidate, &entry);
+        BOOLEAN linkDirectory = FALSE;
         BOOLEAN matches;
         ULONG_PTR recordBytes;
 
@@ -652,6 +671,13 @@ F2QueryDirectory(F2_VCB *v, F2_CCB *ccb, PIO_STACK_LOCATION stack,
                 status = *written != 0 ? STATUS_SUCCESS : F2Status(v, code);
                 break;
             }
+            if (node.kind == F2_SYMLINK && !node.unsupported) {
+                status = F2LinkDirectory(v, ccb, &node, &linkDirectory);
+                if (!NT_SUCCESS(status)) {
+                    if (*written != 0) status = STATUS_SUCCESS;
+                    break;
+                }
+            }
         } else {
             RtlZeroMemory(&node, sizeof(node));
         }
@@ -661,7 +687,7 @@ F2QueryDirectory(F2_VCB *v, F2_CCB *ccb, PIO_STACK_LOCATION stack,
             *(PULONG)((PUCHAR)buffer + previous) = (ULONG)(current - previous);
         }
         DirectoryHeader(format, (PUCHAR)buffer + current, &node,
-                         candidate <= MAXULONG ? (ULONG)candidate : 0, name.Length);
+                         candidate <= MAXULONG ? (ULONG)candidate : 0, name.Length, linkDirectory);
         status = CopyName((PUCHAR)buffer + current, format->NameOffset, size - (ULONG)current,
                           name.Buffer, name.Length, &recordBytes);
         *written = current + recordBytes;

@@ -165,6 +165,16 @@ SAMPLE_READ_ONLY = DiskLayout(
     UUID("97be445b-25db-487b-87ca-9ef0ff71b25c"),
     GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
 )
+LINKS_READ_ONLY = DiskLayout(
+    "links-7.3.8",
+    Fixture(FIXTURES / "links-7.3.8.img.gz",
+            "a54b2eb37d28504821085d3efd5993b51ce8a5b8f7e560cf07f812e896d56307",
+            "F2FS Links"),
+    UUID("7bf6d25e-4808-4106-8d0c-7d2e61b95137"),
+    UUID("aad0b984-5ab6-48ca-9f82-58d6c3fb518d"),
+    UUID("2701225c-5556-46c1-be11-c9857667d63c"),
+    GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
+)
 
 
 def validate(condition, description):
@@ -357,6 +367,8 @@ def main():
                          help="Create a separate Linux 7.3.8 test image without the GPT read-only attribute.")
     options.add_argument("--sample", dest="layout", action="store_const", const=SAMPLE_READ_ONLY,
                          help="Create a read-only VHD with the 247-file F2FS sample.")
+    options.add_argument("--links", dest="layout", action="store_const", const=LINKS_READ_ONLY,
+                         help="Create a read-only Linux 7.3.8 disk with hard and symbolic links.")
     options.add_argument("--lz4", dest="layout", action="store_const", const=LZ4_READ_ONLY,
                          help="Create a read-only Linux 7.3.8 LZ4 test disk.")
     options.add_argument("--lz4-bad-headers", dest="layout", action="store_const", const=LZ4_BAD_HEADERS,

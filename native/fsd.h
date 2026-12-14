@@ -28,6 +28,10 @@ typedef struct _F2_CCB {
     BOOLEAN FirstQuery;
     ULONG OpenId; /* mount-local trace identifier, never a pointer */
     UNICODE_STRING Name; /* owned full path with leading slash; empty for raw volume */
+    UNICODE_STRING LinkTarget; /* verified volume path on a no-follow handle */
+    NTSTATUS LinkError;
+    BOOLEAN LinkDirectory;
+    BOOLEAN ThroughLink;
     UNICODE_STRING Pattern; /* owned, or empty for match-all */
     uint64_t Cursor;
     ACCESS_MASK Access;
@@ -71,6 +75,9 @@ NTSTATUS F2Verify(F2_VCB *v, PVPB vpb);
 VOID F2Detach(F2_VCB *v);
 VOID F2ScheduleRetirement(F2_VCB *v);
 NTSTATUS F2Open(F2_VCB *v, PIO_STACK_LOCATION stack);
+NTSTATUS F2Resolve(F2_VCB *v, PIO_STACK_LOCATION sp, F2_CCB *c, F2_NODE *node);
+NTSTATUS F2LinkDirectory(F2_VCB *v, const F2_CCB *parent, const F2_NODE *link, BOOLEAN *directory);
+NTSTATUS F2GetReparse(F2_CCB *c, PVOID buffer, ULONG size, PULONG_PTR written);
 PSECTION_OBJECT_POINTERS F2ReleaseFile(F2_VCB *v, PFILE_OBJECT file, BOOLEAN close);
 VOID F2Unlock(F2_VCB *v);
 NTSTATUS F2DecodeName(const F2_ENTRY *entry, UNICODE_STRING *name); /* caller supplies buffer */

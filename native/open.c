@@ -55,6 +55,7 @@ static NTSTATUS GetStream(F2_VCB *v, const F2_NODE *node, F2_FCB **result)
 static VOID FreeOpen(_In_ __drv_freesMem(Mem) F2_CCB *c)
 {
     if (c->Pattern.Buffer) ExFreePoolWithTag(c->Pattern.Buffer, F2_TAG);
+    if (c->LinkTarget.Buffer) ExFreePoolWithTag(c->LinkTarget.Buffer, F2_TAG);
     if (c->Name.Buffer) ExFreePoolWithTag(c->Name.Buffer, F2_TAG);
     ExFreePoolWithTag(c, F2_TAG);
 }
@@ -95,112 +96,6 @@ PSECTION_OBJECT_POINTERS F2ReleaseFile(F2_VCB *v, PFILE_OBJECT file, BOOLEAN clo
     return NULL;
 }
 
-/* Exact matches take precedence. Do not pick a file arbitrarily if multiple
- * on-disk names have the same case-insensitive spelling. */
-static NTSTATUS Child(F2_VCB *v, F2_NODE *node, UNICODE_STRING *part, BOOLEAN sensitive)
-{
-    F2_ENTRY entry;
-    WCHAR wide[F2_NAME_MAX + 1];
-    WCHAR spelling[F2_NAME_MAX + 1];
-    UNICODE_STRING candidate = { 0, sizeof(wide), wide };
-    uint64_t cursor = 0;
-    uint32_t found = 0;
-    BOOLEAN ambiguous = FALSE;
-    if (node->kind != F2_DIR) return STATUS_NOT_A_DIRECTORY;
-    if (node->unsupported) return STATUS_NOT_SUPPORTED;
-
-    for (;;) {
-        int rc = f2_next(&v->Fs, node, &cursor, &entry);
-        if (rc == F2_END) break;
-        if (rc != F2_OK) return F2Status(v, rc);
-        NTSTATUS status = F2DecodeName(&entry, &candidate);
-        if (status == STATUS_OBJECT_NAME_INVALID) continue;
-        if (!NT_SUCCESS(status)) return status;
-        if (candidate.Length != part->Length) continue;
-        if (RtlEqualUnicodeString(&candidate, part, FALSE)) {
-            found = entry.ino;
-            ambiguous = FALSE;
-            RtlCopyMemory(spelling, candidate.Buffer, part->Length);
-            break;
-        }
-        if (!sensitive && RtlEqualUnicodeString(&candidate, part, TRUE)) {
-            if (found != 0) ambiguous = TRUE;
-            found = entry.ino;
-            RtlCopyMemory(spelling, candidate.Buffer, part->Length);
-        }
-    }
-    if (ambiguous) return STATUS_OBJECT_NAME_COLLISION;
-    if (!found) return STATUS_OBJECT_NAME_NOT_FOUND;
-    RtlCopyMemory(part->Buffer, spelling, part->Length);
-    return F2Status(v, f2_inode(&v->Fs, found, node));
-}
-
-static NTSTATUS Resolve(F2_VCB *v, PIO_STACK_LOCATION sp, F2_CCB *c, F2_NODE *node)
-{
-    PFILE_OBJECT file = sp->FileObject;
-    PFILE_OBJECT relative = file->RelatedFileObject;
-    UNICODE_STRING supplied = file->FileName;
-    BOOLEAN sensitive = BooleanFlagOn(sp->Flags, SL_CASE_SENSITIVE);
-    F2_CCB *parent = NULL;
-    ULONG base = 0, slash = 0;
-    if (supplied.Length % sizeof(WCHAR) || (supplied.Length && !supplied.Buffer))
-        return STATUS_OBJECT_NAME_INVALID;
-    if (relative) {
-        if (relative->Vpb != v->Vpb || !relative->FsContext2)
-            return STATUS_INVALID_PARAMETER;
-        parent = relative->FsContext2;
-        if (parent->Cleaned || parent->Fcb != relative->FsContext)
-            return STATUS_FILE_CLOSED;
-        if (supplied.Length && (supplied.Buffer[0] == L'\\' || parent->Volume ||
-            parent->Fcb->Node.kind != F2_DIR)) return STATUS_OBJECT_PATH_INVALID;
-        base = parent->Name.Length;
-        if (supplied.Length && base > sizeof(WCHAR)) slash = sizeof(WCHAR);
-    } else if (supplied.Length && supplied.Buffer[0] != L'\\') {
-        return STATUS_OBJECT_PATH_SYNTAX_BAD;
-    }
-
-    if (!supplied.Length && (!parent || parent->Volume)) {
-        RtlZeroMemory(node, sizeof(*node));
-        node->size = v->Fs.bytes;
-        node->kind = F2_FILE;
-        c->Volume = TRUE;
-        return STATUS_SUCCESS;
-    }
-    *node = parent ? parent->Fcb->Node : v->Fs.root;
-    BOOLEAN trailing = (supplied.Length >= sizeof(WCHAR) &&
-        (parent || supplied.Length > sizeof(WCHAR)) &&
-        supplied.Buffer[supplied.Length / sizeof(WCHAR) - 1] == L'\\');
-    if (trailing) supplied.Length -= sizeof(WCHAR);
-    ULONG bytes = base + slash + supplied.Length;
-    if (bytes > F2_PATH_BYTES) return STATUS_NAME_TOO_LONG;
-    PWCHAR full = ExAllocatePool2(POOL_FLAG_NON_PAGED, bytes + sizeof(WCHAR), F2_TAG);
-    if (!full) return STATUS_INSUFFICIENT_RESOURCES;
-    c->Name.Buffer = full;
-    c->Name.MaximumLength = (USHORT)(bytes + sizeof(WCHAR));
-    if ((base && !NT_SUCCESS(RtlAppendUnicodeStringToString(&c->Name, &parent->Name))) ||
-        (slash && !NT_SUCCESS(RtlAppendUnicodeToString(&c->Name, L"\\"))) ||
-        (supplied.Length && !NT_SUCCESS(RtlAppendUnicodeStringToString(&c->Name, &supplied))) ||
-        c->Name.Length != bytes)
-        return STATUS_NAME_TOO_LONG;
-    ULONG n = bytes / sizeof(WCHAR);
-    ULONG pos = relative ? (base + slash) / sizeof(WCHAR) : 1;
-    while (pos < n) {
-        ULONG start = pos;
-        while (pos < n && full[pos] != L'\\') ++pos;
-        if (pos == start || pos - start > F2_NAME_MAX) return STATUS_OBJECT_NAME_INVALID;
-        UNICODE_STRING part;
-        part.Length = part.MaximumLength = (USHORT)((pos - start) * sizeof(WCHAR));
-        part.Buffer = full + start;
-        NTSTATUS status = Child(v, node, &part, sensitive);
-        if (status == STATUS_OBJECT_NAME_NOT_FOUND && pos < n) return STATUS_OBJECT_PATH_NOT_FOUND;
-        if (!NT_SUCCESS(status)) return status;
-        ++pos;
-    }
-    if (trailing && node->kind != F2_DIR) return STATUS_NOT_A_DIRECTORY;
-    if (node->unsupported || node->kind == F2_SPECIAL) return STATUS_NOT_SUPPORTED;
-    return STATUS_SUCCESS;
-}
-
 NTSTATUS F2Open(F2_VCB *v, PIO_STACK_LOCATION sp)
 {
     PFILE_OBJECT file = sp->FileObject;
@@ -223,12 +118,12 @@ NTSTATUS F2Open(F2_VCB *v, PIO_STACK_LOCATION sp)
     F2_CCB *c = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*c), F2_TAG);
     if (!c) return STATUS_INSUFFICIENT_RESOURCES;
     F2_NODE node;
-    NTSTATUS status = Resolve(v, sp, c, &node);
+    NTSTATUS status = F2Resolve(v, sp, c, &node);
     if (status == STATUS_OBJECT_NAME_NOT_FOUND && disposition == FILE_OPEN_IF)
         status = STATUS_MEDIA_WRITE_PROTECTED;
-    if (NT_SUCCESS(status) && node.kind == F2_DIR && FlagOn(opt, FILE_NON_DIRECTORY_FILE))
+    if (NT_SUCCESS(status) && (node.kind == F2_DIR || c->LinkDirectory) && FlagOn(opt, FILE_NON_DIRECTORY_FILE))
         status = STATUS_FILE_IS_A_DIRECTORY;
-    if (NT_SUCCESS(status) && node.kind != F2_DIR && FlagOn(opt, FILE_DIRECTORY_FILE))
+    if (NT_SUCCESS(status) && node.kind != F2_DIR && !c->LinkDirectory && FlagOn(opt, FILE_DIRECTORY_FILE))
         status = STATUS_NOT_A_DIRECTORY;
     F2_FCB *f = NULL;
     if (NT_SUCCESS(status)) status = GetStream(v, &node, &f);

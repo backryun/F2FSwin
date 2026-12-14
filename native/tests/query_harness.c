@@ -36,10 +36,61 @@ BOOLEAN (NTAPI *__imp_FsRtlIsNameInUnUpcasedExpression)(PUNICODE_STRING, PUNICOD
 static const char *rows[] = {"a.txt", "bad:ads", "\xED\x95\x9C\xEA\xB8\x80.txt",
                              "e\xF0\x9F\x99\x82.txt", "last.bin"};
 
+enum { LINK_ROOT = 3, LINK_SUB, LINK_NESTED, LINK_DATA, LINK_CHILD };
+static BOOLEAN TestLinks;
+static const struct {
+    ULONG parent;
+    ULONG ino;
+    ULONG kind;
+    const char *name;
+    const char *target;
+} links[] = {
+    {LINK_ROOT, LINK_DATA, F2_FILE, "Data.bin", NULL},
+    {LINK_ROOT, LINK_DATA, F2_FILE, "Alias.bin", NULL},
+    {LINK_ROOT, LINK_SUB, F2_DIR, "Sub", NULL},
+    {LINK_SUB, LINK_DATA, F2_FILE, "Hard.bin", NULL},
+    {LINK_SUB, LINK_NESTED, F2_DIR, "Nested", NULL},
+    {LINK_NESTED, LINK_CHILD, F2_FILE, "Child", NULL},
+    {LINK_ROOT, 20, F2_SYMLINK, "rel", "Data.bin"},
+    {LINK_ROOT, 21, F2_SYMLINK, "absolute", "/Data.bin"},
+    {LINK_ROOT, 22, F2_SYMLINK, "chain", "Sub/up"},
+    {LINK_ROOT, 23, F2_SYMLINK, "directory", "Sub/Nested"},
+    {LINK_SUB, 24, F2_SYMLINK, "up", "../Data.bin"},
+    {LINK_ROOT, 25, F2_SYMLINK, "loop1", "loop2"},
+    {LINK_ROOT, 26, F2_SYMLINK, "loop2", "loop1"},
+    {LINK_ROOT, 27, F2_SYMLINK, "escape", "../Data.bin"},
+    {LINK_ROOT, 28, F2_SYMLINK, "winpath", "C:\\outside"},
+    {LINK_ROOT, 29, F2_SYMLINK, "wrongcase", "DATA.BIN"},
+    {LINK_ROOT, 30, F2_SYMLINK, "badutf8", "\xff"},
+    {LINK_ROOT, 31, F2_SYMLINK, "non-directory", "Data.bin/../Data.bin"},
+    {LINK_ROOT, 32, F2_SYMLINK, "dangling", "Missing"},
+    {LINK_ROOT, 33, F2_SYMLINK, "root", "/"},
+    {LINK_ROOT, 34, F2_SYMLINK, "badraw", NULL},
+    {LINK_ROOT, 35, F2_SYMLINK, "repeat", "./Sub//Nested/../."},
+    {LINK_ROOT, 36, F2_SYMLINK, "forbidden-char", "bad:name"},
+    {LINK_SUB, 37, F2_SYMLINK, "directory-up", "../"},
+    {LINK_ROOT, 38, F2_SYMLINK, "self", "."},
+    {LINK_ROOT, 39, F2_SYMLINK, "double-root", "//Sub"},
+    {LINK_NESTED, 40, F2_SYMLINK, "outside-dir", "../../Data.bin"},
+};
+
 int f2_next(F2_VOLUME *v, const F2_NODE *dir, uint64_t *cursor, F2_ENTRY *out)
 {
     UNREFERENCED_PARAMETER(v);
     Check(dir->kind == F2_DIR);
+    if (TestLinks) {
+        while (*cursor < RTL_NUMBER_OF(links)) {
+            size_t index = (size_t)*cursor;
+            ++*cursor;
+            if (links[index].parent != dir->ino)
+                continue;
+            out->ino = links[index].ino;
+            out->length = (USHORT)strlen(links[index].name);
+            memcpy(out->name, links[index].name, out->length + 1u);
+            return F2_OK;
+        }
+        return F2_END;
+    }
     if (*cursor >= RTL_NUMBER_OF(rows))
         return F2_END;
     out->ino = 10 + (ULONG)*cursor;
@@ -55,16 +106,57 @@ int f2_inode(F2_VOLUME *v, uint32_t ino, F2_NODE *out)
     UNREFERENCED_PARAMETER(v);
     memset(out, 0, sizeof(*out));
     out->ino = ino;
+    if (TestLinks) {
+        if (ino == LINK_ROOT) {
+            out->kind = F2_DIR;
+            out->links = 3;
+            return F2_OK;
+        }
+        for (size_t i = 0; i < RTL_NUMBER_OF(links); ++i) {
+            if (links[i].ino != ino)
+                continue;
+            out->kind = links[i].kind;
+            out->links = ino == LINK_DATA ? 3 : (out->kind == F2_DIR ? 2 : 1);
+            out->size = links[i].target ? (uint64_t)strlen(links[i].target) :
+                (out->kind == F2_DIR ? 0 : 14);
+            return F2_OK;
+        }
+        return F2_BAD;
+    }
     out->kind = F2_FILE;
     out->size = (uint64_t)ino * 111;
     out->links = 1;
     return F2_OK;
 }
 
+int f2_readlink(F2_VOLUME *v, const F2_NODE *node, uint8_t *out, uint32_t capacity, uint32_t *done)
+{
+    UNREFERENCED_PARAMETER(v);
+    Check(TestLinks);
+    *done = 0;
+    if (node->kind != F2_SYMLINK)
+        return F2_UNSUPPORTED;
+    for (size_t i = 0; i < RTL_NUMBER_OF(links); ++i) {
+        if (links[i].ino != node->ino)
+            continue;
+        if (!links[i].target || node->size > capacity)
+            return F2_BAD;
+        *done = (uint32_t)strlen(links[i].target);
+        memcpy(out, links[i].target, *done);
+        return F2_OK;
+    }
+    return F2_BAD;
+}
+
 NTSTATUS F2Status(F2_VCB *v, int code)
 {
     UNREFERENCED_PARAMETER(v);
-    Check(code != F2_OK);
+    if (code == F2_OK)
+        return STATUS_SUCCESS;
+    if (code == F2_IO)
+        return STATUS_IO_DEVICE_ERROR;
+    if (code == F2_UNSUPPORTED)
+        return STATUS_NOT_SUPPORTED;
     return STATUS_FILE_CORRUPT_ERROR;
 }
 
@@ -152,7 +244,47 @@ static void DirectoryFormats(void)
         CheckName(L"a.txt", (const WCHAR *)(output + formats[i].name),
                   *(const ULONG *)(output + formats[i].length));
     }
-    puts("PASS 12 WDK directory information layouts with exact-sized buffers.");
+    TestLinks = TRUE;
+    Check(f2_inode(&volume.Fs, LINK_ROOT, &volume.Fs.root) == F2_OK);
+    fcb.Node = volume.Fs.root;
+    UNICODE_STRING link = RTL_CONSTANT_STRING(L"directory");
+    for (size_t i = 0; i < RTL_NUMBER_OF(formats); ++i) {
+        Handle();
+        RtlInitUnicodeString(&ccb.Name, L"\\");
+        ULONG bytes = formats[i].name + link.Length;
+        FILE_INFORMATION_CLASS type = formats[i].type;
+        Check(RunQ(type, SL_RETURN_SINGLE_ENTRY, bytes, &link) == STATUS_SUCCESS && written == bytes);
+        CheckName(link.Buffer, (const WCHAR *)(output + formats[i].name),
+                  *(const ULONG *)(output + formats[i].length));
+        if (type == FileNamesInformation) continue;
+        ULONG attrs = FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY;
+        Check((((PFILE_DIRECTORY_INFORMATION)output)->FileAttributes & attrs) == attrs);
+        if (type == FileDirectoryInformation) continue;
+        if (type == FileFullDirectoryInformation || type == FileBothDirectoryInformation ||
+            type == FileIdFullDirectoryInformation || type == FileIdBothDirectoryInformation)
+            Check(((PFILE_FULL_DIR_INFORMATION)output)->EaSize == IO_REPARSE_TAG_SYMLINK);
+        else
+            Check(((PFILE_ID_EXTD_DIR_INFORMATION)output)->ReparsePointTag == IO_REPARSE_TAG_SYMLINK);
+    }
+    Handle();
+    RtlInitUnicodeString(&ccb.Name, L"\\");
+    BOOLEAN badSeen = FALSE, afterBad = FALSE;
+    for (;;) {
+        NTSTATUS status = RunQ(FileFullDirectoryInformation, SL_RETURN_SINGLE_ENTRY, sizeof(output), NULL);
+        if (status == STATUS_NO_MORE_FILES) break;
+        Check(status == STATUS_SUCCESS && written);
+        PFILE_FULL_DIR_INFORMATION row = (PFILE_FULL_DIR_INFORMATION)output;
+        UNICODE_STRING name = { (USHORT)row->FileNameLength, (USHORT)row->FileNameLength, row->FileName };
+        UNICODE_STRING bad = RTL_CONSTANT_STRING(L"badraw");
+        if (badSeen) afterBad = TRUE;
+        if (RtlEqualUnicodeString(&name, &bad, FALSE)) {
+            Check(row->EaSize == IO_REPARSE_TAG_SYMLINK && !(row->FileAttributes & FILE_ATTRIBUTE_DIRECTORY));
+            badSeen = TRUE;
+        }
+    }
+    Check(afterBad && !allocations);
+    TestLinks = FALSE;
+    puts("PASS 12 exact-sized WDK layouts for files and directory links, including enumeration past a bad target.");
 }
 
 static void Directory(void)
@@ -264,8 +396,9 @@ static void Attributes(void)
 
     Check(F2QueryVolume(&volume, FileFsAttributeInformation, output, sizeof(output), &written) == STATUS_SUCCESS);
     CheckName(L"F2FS", fs->FileSystemName, fs->FileSystemNameLength);
-    Check((fs->FileSystemAttributes & (FILE_READ_ONLY_VOLUME | FILE_CASE_SENSITIVE_SEARCH)) ==
-          (FILE_READ_ONLY_VOLUME | FILE_CASE_SENSITIVE_SEARCH));
+    ULONG required = FILE_READ_ONLY_VOLUME | FILE_CASE_SENSITIVE_SEARCH |
+                     FILE_SUPPORTS_HARD_LINKS | FILE_SUPPORTS_REPARSE_POINTS;
+    Check((fs->FileSystemAttributes & required) == required);
     Check((fs->FileSystemAttributes & FILE_PERSISTENT_ACLS) == 0);
 
     disk.SectorSize = 4096;
@@ -273,6 +406,189 @@ static void Attributes(void)
     PFILE_FS_SIZE_INFORMATION size = (PFILE_FS_SIZE_INFORMATION)output;
     Check(size->BytesPerSector == 4096 && size->SectorsPerAllocationUnit == 1 &&
           size->AvailableAllocationUnits.QuadPart == 0 && size->TotalAllocationUnits.QuadPart == 32768);
+}
+
+static NTSTATUS ResolvePath(PCWSTR path, PFILE_OBJECT relative, UCHAR flags, ULONG options,
+    F2_CCB *link, F2_NODE *node)
+{
+    FILE_OBJECT object = {0};
+    IO_STACK_LOCATION stack = {0};
+    RtlInitUnicodeString(&object.FileName, path);
+    object.RelatedFileObject = relative;
+    stack.FileObject = &object;
+    stack.Flags = flags;
+    stack.Parameters.Create.Options = options;
+    RtlZeroMemory(link, sizeof(*link));
+    return F2Resolve(&volume, &stack, link, node);
+}
+
+static void ReleasePath(F2_CCB *link)
+{
+    if (link->Name.Buffer)
+        Free(link->Name.Buffer, F2_TAG);
+    if (link->LinkTarget.Buffer)
+        Free(link->LinkTarget.Buffer, F2_TAG);
+}
+
+static void CheckPath(PCWSTR path, PCWSTR name, ULONG ino, ULONG kind, ULONG count)
+{
+    F2_CCB resolved;
+    F2_NODE node;
+    Check(ResolvePath(path, NULL, 0, 0, &resolved, &node) == STATUS_SUCCESS);
+    Check(!resolved.Volume && !resolved.LinkTarget.Buffer);
+    CheckName(name, resolved.Name.Buffer, resolved.Name.Length);
+    Check(node.ino == ino && node.kind == kind && node.links == count);
+    ReleasePath(&resolved);
+    Check(allocations == 0);
+}
+
+static void CheckPathError(PCWSTR path, UCHAR flags, NTSTATUS expected)
+{
+    F2_CCB resolved;
+    F2_NODE node;
+    NTSTATUS status = ResolvePath(path, NULL, flags, 0, &resolved, &node);
+    if (status != expected)
+        fprintf(stderr, "Resolve %ls returned %08lx, expected %08lx\n",
+            path, (unsigned long)status, (unsigned long)expected);
+    Check(status == expected);
+    ReleasePath(&resolved);
+    Check(allocations == 0);
+}
+
+static void Reparse(PCWSTR name, PCWSTR target, PCWSTR substitute, BOOLEAN directory)
+{
+    F2_CCB resolved;
+    F2_NODE node;
+    Check(ResolvePath(name, NULL, 0, FILE_OPEN_REPARSE_POINT, &resolved, &node) == STATUS_SUCCESS);
+    Check(node.kind == F2_SYMLINK && resolved.LinkDirectory == directory);
+    CheckName(name, resolved.Name.Buffer, resolved.Name.Length);
+    CheckName(target, resolved.LinkTarget.Buffer, resolved.LinkTarget.Length);
+
+    F2_FCB link = {0};
+    link.Node = node;
+    resolved.Fcb = &link;
+    Check(F2QueryFile(&volume, &resolved, &file, FileAttributeTagInformation, output, sizeof(output),
+        &written) == STATUS_SUCCESS);
+    const FILE_ATTRIBUTE_TAG_INFORMATION *attr = (const FILE_ATTRIBUTE_TAG_INFORMATION *)output;
+    ULONG expectedAttrs = FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_REPARSE_POINT;
+    if (directory)
+        expectedAttrs |= FILE_ATTRIBUTE_DIRECTORY;
+    Check(attr->FileAttributes == expectedAttrs && attr->ReparseTag == IO_REPARSE_TAG_SYMLINK);
+
+    memset(output, 0xaa, sizeof(output));
+    Check(F2GetReparse(&resolved, output, sizeof(output), &written) == STATUS_SUCCESS);
+    const REPARSE_DATA_BUFFER *data = (const REPARSE_DATA_BUFFER *)output;
+    ULONG total = (ULONG)written;
+    ULONG pathStart = FIELD_OFFSET(REPARSE_DATA_BUFFER, SymbolicLinkReparseBuffer.PathBuffer);
+    Check(total > pathStart && total <= sizeof(output));
+    Check(data->ReparseTag == IO_REPARSE_TAG_SYMLINK &&
+        data->ReparseDataLength + REPARSE_DATA_BUFFER_HEADER_SIZE == total && !data->Reserved);
+    Check(data->SymbolicLinkReparseBuffer.Flags == SYMLINK_FLAG_RELATIVE);
+    USHORT offset = data->SymbolicLinkReparseBuffer.SubstituteNameOffset;
+    USHORT bytes = data->SymbolicLinkReparseBuffer.SubstituteNameLength;
+    Check((offset | bytes) % sizeof(WCHAR) == 0 && pathStart + offset + bytes <= total);
+    CheckName(substitute, data->SymbolicLinkReparseBuffer.PathBuffer + offset / sizeof(WCHAR), bytes);
+    offset = data->SymbolicLinkReparseBuffer.PrintNameOffset;
+    bytes = data->SymbolicLinkReparseBuffer.PrintNameLength;
+    Check((offset | bytes) % sizeof(WCHAR) == 0 && pathStart + offset + bytes <= total);
+    CheckName(substitute, data->SymbolicLinkReparseBuffer.PathBuffer + offset / sizeof(WCHAR), bytes);
+    for (ULONG i = total; i < sizeof(output); ++i)
+        Check(output[i] == 0xaa);
+
+    memset(output, 0xaa, sizeof(output));
+    Check(F2GetReparse(&resolved, output, total - 1, &written) == STATUS_BUFFER_TOO_SMALL && !written);
+    for (ULONG i = total - 1; i < sizeof(output); ++i)
+        Check(output[i] == 0xaa);
+    ReleasePath(&resolved);
+    Check(allocations == 0);
+}
+
+static void UnresolvedReparse(PCWSTR name)
+{
+    F2_CCB resolved;
+    F2_FCB link = {0};
+    Check(ResolvePath(name, NULL, 0, FILE_OPEN_REPARSE_POINT, &resolved, &link.Node) == STATUS_SUCCESS);
+    Check(link.Node.kind == F2_SYMLINK && !resolved.LinkDirectory && !resolved.LinkTarget.Buffer);
+    resolved.Fcb = &link;
+    Check(F2GetReparse(&resolved, output, sizeof(output), &written) ==
+        STATUS_REPARSE_POINT_NOT_RESOLVED && !written);
+    ReleasePath(&resolved);
+    Check(allocations == 0);
+}
+
+static void Paths(void)
+{
+    static VPB testVpb;
+    TestLinks = TRUE;
+    Check(f2_inode(&volume.Fs, LINK_ROOT, &volume.Fs.root) == F2_OK);
+    volume.Vpb = &testVpb;
+    CheckPath(L"\\", L"\\", LINK_ROOT, F2_DIR, 3);
+    CheckPath(L"\\alias.bin", L"\\Alias.bin", LINK_DATA, F2_FILE, 3);
+    CheckPath(L"\\Sub\\Hard.bin", L"\\Sub\\Hard.bin", LINK_DATA, F2_FILE, 3);
+    CheckPath(L"\\REL", L"\\Data.bin", LINK_DATA, F2_FILE, 3);
+    CheckPath(L"\\absolute", L"\\Data.bin", LINK_DATA, F2_FILE, 3);
+    CheckPath(L"\\chain", L"\\Data.bin", LINK_DATA, F2_FILE, 3);
+    CheckPath(L"\\directory\\child", L"\\Sub\\Nested\\Child", LINK_CHILD, F2_FILE, 1);
+    CheckPath(L"\\directory\\outside-dir", L"\\Data.bin", LINK_DATA, F2_FILE, 3);
+    CheckPath(L"\\root\\Sub", L"\\Sub", LINK_SUB, F2_DIR, 2);
+    CheckPath(L"\\repeat", L"\\Sub", LINK_SUB, F2_DIR, 2);
+
+    CheckPathError(L"\\loop1", 0, STATUS_REPARSE_POINT_NOT_RESOLVED);
+    CheckPathError(L"\\escape", 0, STATUS_ACCESS_DENIED);
+    CheckPathError(L"\\badutf8", 0, STATUS_OBJECT_NAME_INVALID);
+    CheckPathError(L"\\winpath", 0, STATUS_OBJECT_NAME_INVALID);
+    CheckPathError(L"\\double-root", 0, STATUS_OBJECT_NAME_INVALID);
+    CheckPathError(L"\\forbidden-char", 0, STATUS_OBJECT_NAME_INVALID);
+    CheckPathError(L"\\non-directory", 0, STATUS_NOT_A_DIRECTORY);
+    CheckPathError(L"\\wrongcase", 0, STATUS_OBJECT_NAME_NOT_FOUND);
+    CheckPathError(L"\\dangling", 0, STATUS_OBJECT_NAME_NOT_FOUND);
+    CheckPathError(L"\\REL", SL_CASE_SENSITIVE, STATUS_OBJECT_NAME_NOT_FOUND);
+    CheckPathError(L"\\badraw", 0, STATUS_FILE_CORRUPT_ERROR);
+
+    F2_CCB parent, resolved;
+    F2_FCB parentFcb = {0};
+    F2_NODE node;
+    Check(ResolvePath(L"\\directory", NULL, 0, 0, &parent, &parentFcb.Node) == STATUS_SUCCESS);
+    parent.Fcb = &parentFcb;
+    FILE_OBJECT relative = {0};
+    relative.Vpb = volume.Vpb;
+    relative.FsContext = &parentFcb;
+    relative.FsContext2 = &parent;
+    Check(ResolvePath(L"child", &relative, 0, 0, &resolved, &node) == STATUS_SUCCESS);
+    CheckName(L"\\Sub\\Nested\\Child", resolved.Name.Buffer, resolved.Name.Length);
+    Check(node.ino == LINK_CHILD);
+    ReleasePath(&resolved);
+    F2_FCB link = {0};
+    Check(ResolvePath(L"outside-dir", &relative, 0, FILE_OPEN_REPARSE_POINT, &resolved, &link.Node)
+          == STATUS_SUCCESS);
+    resolved.Fcb = &link;
+    Check(resolved.ThroughLink && resolved.LinkTarget.Buffer);
+    Check(F2GetReparse(&resolved, output, sizeof(output), &written) ==
+        STATUS_REPARSE_POINT_NOT_RESOLVED && !written);
+    ReleasePath(&resolved);
+    ReleasePath(&parent);
+    Check(ResolvePath(L"\\", NULL, 0, 0, &parent, &parentFcb.Node) == STATUS_SUCCESS);
+    parent.Fcb = &parentFcb;
+    Check(ResolvePath(L"\\badraw", NULL, 0, FILE_OPEN_REPARSE_POINT, &resolved, &link.Node)
+          == STATUS_SUCCESS);
+    resolved.Fcb = &link;
+    BOOLEAN directory = TRUE;
+    Check(F2LinkDirectory(&volume, &parent, &link.Node, &directory) == STATUS_SUCCESS && !directory);
+    Check(F2GetReparse(&resolved, output, sizeof(output), &written) == STATUS_FILE_CORRUPT_ERROR && !written);
+    ReleasePath(&resolved);
+    ReleasePath(&parent);
+    Check(allocations == 0);
+
+    Reparse(L"\\absolute", L"\\Data.bin", L"Data.bin", FALSE);
+    Reparse(L"\\Sub\\up", L"\\Data.bin", L"..\\Data.bin", FALSE);
+    Reparse(L"\\directory", L"\\Sub\\Nested", L"Sub\\Nested", TRUE);
+    Reparse(L"\\Sub\\directory-up", L"\\", L"..", TRUE);
+    Reparse(L"\\self", L"\\", L".", TRUE);
+    UnresolvedReparse(L"\\dangling");
+    UnresolvedReparse(L"\\loop1");
+    UnresolvedReparse(L"\\escape");
+    TestLinks = FALSE;
+    puts("PASS WDK path resolution, hard link identities, scoped symbolic links, and reparse data.");
 }
 
 int main(void)
@@ -283,6 +599,7 @@ int main(void)
     DirectoryFormats();
     Directory();
     Attributes();
+    Paths();
     puts("PASS  WDK query object and NTDLL string routines. UTF-8, name filtering, directory flags, case, pagination, boundary lengths, SEH and file/volume attributes.");
     return 0;
 }

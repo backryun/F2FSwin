@@ -19,6 +19,8 @@
 #define F2_FILE 1u
 #define F2_DIR 2u
 #define F2_SPECIAL 3u
+#define F2_SYMLINK 4u
+#define F2_SYMLINK_MAX (F2_BLOCK - 1u)
 
 typedef int (*F2_READ_BLOCK)(void *context, uint32_t block, uint8_t *out);
 /* Optional synchronous read of 2..F2_MAX_READ_BLOCKS consecutive blocks.
@@ -75,6 +77,8 @@ typedef struct {
 
 int f2_mount(F2_VOLUME *v, F2_READ_BLOCK read_block, void *context, uint64_t capacity);
 int f2_inode(F2_VOLUME *v, uint32_t ino, F2_NODE *out);
+/* Return the raw path bytes without a terminator. On error *done is zero. */
+int f2_readlink(F2_VOLUME *v, const F2_NODE *node, uint8_t *out, uint32_t capacity, uint32_t *done);
 int f2_read(F2_VOLUME *v, const F2_NODE *node, uint64_t offset, uint8_t *out, uint32_t length, uint32_t *done);
 /* The optional byte belongs to the caller for this synchronous call only.
  * Discard the entire output on failure, including cancellation. */

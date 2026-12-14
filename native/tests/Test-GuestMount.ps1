@@ -5,6 +5,7 @@ param(
     [Parameter(Mandatory)][guid]$VMId,
     [string]$Letter = 'R',
     [Parameter(ParameterSetName='Bulk')][switch]$Bulk,
+    [Parameter(ParameterSetName='Links')][switch]$Links,
     [Parameter(ParameterSetName='Control')][switch]$WritableBacking,
     [Parameter(ParameterSetName='Clusters')][switch]$Clusters,
     [Parameter(ParameterSetName='Zstd160')][switch]$Zstd160,
@@ -32,6 +33,10 @@ if ($Bulk) {
     $diskBytes = 5371011072L
     $partitionBytes = 5GB
     $writeProbe = 'sidecar.bin'
+} elseif ($Links) {
+    $diskId = [guid]'7bf6d25e-4808-4106-8d0c-7d2e61b95137'
+    $partId = [guid]'aad0b984-5ab6-48ca-9f82-58d6c3fb518d'
+    $writeProbe = 'data.bin'
 } elseif ($Sample) {
     $diskId = [guid]'3efb2aea-86ba-4dfa-8d96-79820e817e64'
     $partId = [guid]'f71410c5-68c4-4ef2-b301-d3334604176c'

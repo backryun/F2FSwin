@@ -18,8 +18,12 @@ The driver reads regular files, including inline data and sparse files.
 Compressed files can use LZ4, LZ4HC or Zstandard with clusters from 16 KiB
 to 1 MiB. LZO and LZO-RLE are unsupported.
 
-F2FSwin cannot open encrypted files or files protected by fs-verity, and
-it does not follow symbolic links. Directory listings may omit names that
+Hard links share a file ID. F2FSwin follows symbolic links within the
+mounted volume. An absolute target such as `/data.bin` starts at the root
+of that volume. Names in the link target must match the spelling on disk.
+
+F2FSwin cannot open encrypted files or files protected by fs-verity.
+Directory listings may omit names that
 Windows cannot represent. The [F2FS feature table](docs/linux-7.3.8/features.md)
 documents how the driver handles individual flags (in Korean).
 
@@ -50,8 +54,8 @@ pwsh -NoProfile -File .\native\tests\Run-QueryTests.ps1 -Analyze
 ```
 
 The first suite reads the [test images](tests/fixtures) through the same C
-parser as the driver. The second checks how the driver reports file, directory
-and volume information to Windows. Both run in user mode.
+parser as the driver. The second checks path resolution and the file,
+directory and volume information returned to Windows. Both run in user mode.
 
 See [Driver notes](native/README.md) for the read path and test coverage.
 The [Hyper-V guide](native/tests/HyperV.md) (Korean) covers test signing and
