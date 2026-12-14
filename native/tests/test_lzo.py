@@ -74,9 +74,11 @@ def vectors():
         yield f"{count}-byte zero run, {len(after)} literals", data, b"Z" + bytes(count) + after
 
     repeat = zero_run(2051)
-    whole, last = divmod(1024 * 1024 - 1, 2051)
-    payload = VERSION1 + b"\x12Z" + repeat * whole + zero_run(last) + END
-    yield "versioned 1 MiB output", payload, b"Z" + bytes(1024 * 1024 - 1)
+    for mib in (1, 2, 4):
+        zeros = mib * 1024 * 1024 - 1
+        whole, last = divmod(zeros, 2051)
+        payload = VERSION1 + b"\x12Z" + repeat * whole + zero_run(last) + END
+        yield f"versioned {mib} MiB output", payload, b"Z" + bytes(zeros)
 
 
 def decoder_tests(dll):

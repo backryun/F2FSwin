@@ -20,8 +20,9 @@ that omit the segment summary area. It checks their allocation maps at
 mount time and supports up to 72 GiB of main area in this layout.
 
 The driver reads regular files, including inline data and sparse files.
-On 4 KiB volumes, compressed files can use LZO, LZO-RLE, LZ4, LZ4HC or Zstandard with
-clusters from 16 KiB to 1 MiB.
+It decompresses LZO, LZO-RLE, LZ4, LZ4HC and Zstandard clusters. Cluster
+sizes range from 16 KiB to 1 MiB on 4 KiB volumes and from 64 KiB to 4 MiB
+on [16 KiB volumes](tests/fixtures/wide-7.3.8.txt).
 
 In directories marked for casefolding (`+F`), F2FSwin uses the volume's
 Unicode 12.1 rules. For example, opening `STRASSE.TXT` can find `Straße.txt`.
@@ -34,7 +35,7 @@ of that volume. Link targets use exact spelling outside `+F` directories.
 Windows applications can read Linux `user.*` [extended attributes](native/README.md#extended-attributes)
 on files and directories. For example, `user.note` appears as `USER.NOTE`.
 
-For uncompressed files protected by [fs-verity](native/README.md#fs-verity) on 4 KiB volumes,
+For uncompressed files protected by [fs-verity](native/README.md#fs-verity),
 F2FSwin checks each requested block against the root hash recorded on
 the volume. Use a trusted image. The driver cannot authenticate the
 source of that hash. Files with built-in signatures, encrypted files

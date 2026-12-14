@@ -39,6 +39,7 @@
 #define NAT_PER_BLOCK(v) ((v)->block_size / NAT_RECORD_SIZE)
 #define JOURNAL_RECORD_SIZE 13u
 #define SIT_MAP_BYTES (BLOCKS_PER_SEGMENT / 8u)
+#define RO_MAP_LIMIT (2304u * 1024u) /* 72 GiB at one bit per 4 KiB block */
 #define SIT_RECORD_SIZE (2u + SIT_MAP_BYTES + 8u)
 #define SIT_PER_BLOCK(v) ((v)->block_size / SIT_RECORD_SIZE)
 #define SIT_JOURNAL_RECORD_SIZE (4u + SIT_RECORD_SIZE)
@@ -151,26 +152,33 @@ static uint32_t crc32(uint32_t crc, const uint8_t *p, uint32_t size)
     return crc;
 }
 
+/* Translate a filesystem block once for all metadata and payload paths.
+ * The caller may use a cache page, a cluster input or a private verity page. */
+static int read_fs_block(F2_VOLUME *v, uint32_t address, uint8_t *out)
+{
+    if ((uint64_t)address >= v->bytes / v->block_size)
+        return F2_BAD;
+    uint32_t units = v->block_size / F2_BLOCK;
+    uint64_t first = (uint64_t)address * units;
+    if (units > 1 && v->read_blocks)
+        return v->read_blocks(v->context, first, units, out) == F2_OK ? F2_OK : F2_IO;
+    for (uint32_t i = 0; i < units; ++i) {
+        if (v->read_block(v->context, first + i, out + i * F2_BLOCK) != F2_OK)
+            return F2_IO;
+    }
+    return F2_OK;
+}
+
 static int load_page(F2_VOLUME *v, uint32_t address, unsigned slot)
 {
     uint32_t valid = 1u << slot;
-    if ((uint64_t)address >= v->bytes / v->block_size)
-        return F2_BAD;
     if ((v->scratch_valid & valid) != 0 && v->scratch_address[slot] == address)
         return F2_OK;
 
     v->scratch_valid &= ~valid;
-    uint32_t units = v->block_size / F2_BLOCK;
-    uint64_t first = (uint64_t)address * units;
-    if (units > 1 && v->read_blocks) {
-        if (v->read_blocks(v->context, first, units, v->scratch[slot]) != F2_OK)
-            return F2_IO;
-    } else {
-        for (uint32_t i = 0; i < units; ++i) {
-            if (v->read_block(v->context, first + i, v->scratch[slot] + i * F2_BLOCK) != F2_OK)
-                return F2_IO;
-        }
-    }
+    int status = read_fs_block(v, address, v->scratch[slot]);
+    if (status != F2_OK)
+        return status;
     v->scratch_address[slot] = address;
     v->scratch_valid |= valid;
     return F2_OK;
@@ -839,9 +847,6 @@ int f2_inode(F2_VOLUME *v, uint32_t ino, F2_NODE *out)
         }
     }
     node.verity = (p[2] & INODE_ADVICE_VERITY) != 0;
-    /* Codec and Merkle-tree workspaces currently operate on 4 KiB pages. */
-    if (v->block_size != F2_BLOCK && (node.cluster_pages || node.verity))
-        node.unsupported = 1;
     if (node.verity && (!(v->features & FEATURE_VERITY) || node.kind != F2_FILE ||
                         node.inline_data || node.cluster_pages))
         node.unsupported = 1;
@@ -895,7 +900,10 @@ static int ro_claim_tree(F2_VOLUME *v, RO_MAP *map, const F2_NODE *inode,
                          uint32_t nid, uint32_t offset, unsigned depth)
 {
     static const unsigned slots[] = { NODE_PAGE, CP_FIRST_PAGE, CP_SECOND_PAGE };
-    struct { uint32_t offset, next; } path[3];
+    enum { levels = sizeof(slots) / sizeof(slots[0]) };
+    struct { uint32_t offset, next; } path[levels];
+    if (depth >= levels)
+        return F2_BAD;
     unsigned level = depth;
     for (;;) {
         uint32_t address;
@@ -993,7 +1001,7 @@ static int check_ro_allocation(F2_VOLUME *v, const uint8_t *head)
     if (!map.inodes_left || map.inodes_left > map.nodes_left || map.nodes_left > valid ||
         valid > users || users > v->main_end - v->main_blk)
         return F2_BAD;
-    if (segments > F2_WORKSPACE_LIMIT / SIT_MAP_BYTES)
+    if (segments > RO_MAP_LIMIT / SIT_MAP_BYTES)
         return F2_UNSUPPORTED;
     map.data = v->reserve ? v->reserve(v->context, segments * SIT_MAP_BYTES) : NULL;
     if (!map.data)
@@ -1254,30 +1262,32 @@ static int read_cluster(F2_VOLUME *v, const F2_NODE *node, uint8_t version, F2_P
 
     /* No on-disk compressed length participates in the allocation. Charge
      * only the occupied input blocks, output cluster and optional decoder. */
-    uint32_t output_size = pages * F2_BLOCK;
-    uint32_t buffers = (count + pages) * F2_BLOCK;
+    uint32_t output_size = pages * v->block_size;
+    uint32_t input_size = count * v->block_size;
+    uint32_t buffers = input_size + output_size;
     uint32_t context_size = (node->compression & MODE_ZSTD) ? f2_zstd_workspace_size() : 0;
     if (!v->reserve || ((node->compression & MODE_ZSTD) && !v->decode_zstd))
         return F2_UNSUPPORTED;
-    if (context_size > F2_WORKSPACE_LIMIT - buffers)
+    if (buffers > F2_WORKSPACE_LIMIT || context_size > F2_WORKSPACE_LIMIT - buffers)
         return F2_NO_MEMORY;
     v->decoded = NULL; /* reserve may release or overwrite the prior result */
     uint8_t *packed = v->reserve(v->context, buffers + context_size);
     if (!packed)
         return F2_NO_MEMORY;
-    uint8_t *plain = packed + count * F2_BLOCK;
+    uint8_t *plain = packed + input_size;
     for (uint32_t i = 0; i < count; ++i) {
         if (cancel && *cancel)
             return F2_CANCELLED;
-        if (v->read_block(v->context, v->cluster_blocks[i], packed + i * F2_BLOCK) != F2_OK)
-            return F2_IO;
+        int status = read_fs_block(v, v->cluster_blocks[i], packed + i * v->block_size);
+        if (status != F2_OK)
+            return status;
     }
     if (cancel && *cancel)
         return F2_CANCELLED;
 
     uint32_t length = le32(packed);
-    if (!length || length > count * F2_BLOCK - CLUSTER_HEADER ||
-        length + CLUSTER_HEADER <= (count - 1u) * F2_BLOCK)
+    if (!length || length > input_size - CLUSTER_HEADER ||
+        length + CLUSTER_HEADER <= input_size - v->block_size)
         return F2_BAD;
     for (uint32_t i = 8; i < CLUSTER_HEADER; i += 4) {
         if (le32(packed + i) != 0)
@@ -1315,8 +1325,6 @@ static int load_inode_page(F2_VOLUME *v, const F2_NODE *node, uint8_t *version)
 {
     uint32_t pages = node->cluster_pages;
     if (pages) {
-        if (v->block_size != F2_BLOCK)
-            return F2_UNSUPPORTED;
         uint32_t codec = node->compression & ~MODE_CHECKSUM;
         if (pages < 4 || pages > F2_MAX_CLUSTER_PAGES || (pages & (pages - 1u)) ||
             node->kind != F2_FILE || node->inline_data || node->addresses % pages != 0 ||
@@ -1339,8 +1347,6 @@ static int load_inode_page(F2_VOLUME *v, const F2_NODE *node, uint8_t *version)
  * Bypass the payload cache so verification always covers this read's bytes. */
 int f2_verity_page(F2_VOLUME *v, const F2_NODE *node, uint64_t page, uint8_t *out, int metadata)
 {
-    if (v->block_size != F2_BLOCK)
-        return F2_UNSUPPORTED;
     if (!node->verity || node->unsupported || node->kind != F2_FILE || node->inline_data ||
         node->cluster_pages || page >= node->addresses + external_slots(v, POINTERS(v)))
         return F2_BAD;
@@ -1353,10 +1359,10 @@ int f2_verity_page(F2_VOLUME *v, const F2_NODE *node, uint64_t page, uint8_t *ou
     if (status != F2_OK) return status;
     if (!block) {
         if (metadata) return F2_BAD;
-        memset(out, 0, F2_BLOCK);
+        memset(out, 0, v->block_size);
         return F2_OK;
     }
-    return v->read_block(v->context, block, out) == F2_OK ? F2_OK : F2_IO;
+    return read_fs_block(v, block, out);
 }
 
 int f2_readlink(F2_VOLUME *v, const F2_NODE *node, uint8_t *out, uint32_t capacity, uint32_t *done)

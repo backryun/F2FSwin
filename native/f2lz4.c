@@ -24,8 +24,7 @@
 #endif
 
 _Static_assert(LZ4_VERSION_NUMBER == 11101, "Review LZ4 changes before updating");
-#define F2_LZ4_LIMIT (F2_MAX_CLUSTER_PAGES * F2_BLOCK)
-_Static_assert(LZ4_COMPRESSBOUND(F2_LZ4_LIMIT) <= INT_MAX, "LZ4 int size limit");
+_Static_assert(LZ4_COMPRESSBOUND(F2_MAX_CLUSTER_BYTES) <= INT_MAX, "LZ4 int size limit");
 
 /* The safe decoder can accept offset zero and ignores the final match
  * nibble. Reject both for Linux F2FS. Walk only the input fields needed
@@ -67,8 +66,8 @@ static int valid_tokens(const uint8_t *src, uint32_t size)
 
 int f2_lz4_decode(const uint8_t *src, uint32_t src_size, uint8_t *dst, uint32_t dst_size)
 {
-    if (!src || !dst || !src_size || src_size > LZ4_COMPRESSBOUND(F2_LZ4_LIMIT) ||
-        dst_size > F2_LZ4_LIMIT || !valid_tokens(src, src_size))
+    if (!src || !dst || !src_size || src_size > LZ4_COMPRESSBOUND(F2_MAX_CLUSTER_BYTES) ||
+        dst_size > F2_MAX_CLUSTER_BYTES || !valid_tokens(src, src_size))
         return 0;
     return LZ4_decompress_safe((const char *)src, (char *)dst,
                                (int)src_size, (int)dst_size) == (int)dst_size;

@@ -1,0 +1,70 @@
+SPDX-License-Identifier: GPL-3.0-only
+
+wide-7.3.8.img.gz
+
+F2FS-WIDE is a 256 MiB, single-device F2FS image with 16 KiB blocks,
+512 blocks per segment and feature mask 0x12d68. Debian arm64 Linux
+7.3.8+deb14-arm64-16k populated the volume and unmounted it cleanly.
+A second QEMU boot attached the disk read-only, mounted it with
+ro,norecovery and verified the eleven file hashes below. The kernel
+reported the same five fs-verity measurements on both boots. The raw
+disk hash did not change during verification.
+
+Each compressed file starts with one checksummed cluster and ends
+with a 137-byte uncompressed tail. Linux reported these savings.
+
+File          Algorithm    Cluster      Stored blocks    Saved blocks
+lz4.cmp       LZ4           64 KiB           3                1
+lz4hc.cmp     LZ4HC 9        4 MiB           2              254
+lzo.cmp       LZO          256 KiB           1               15
+lzorle.cmp    LZO-RLE        1 MiB           1               63
+zstd.cmp      Zstd 3         4 MiB           3              253
+
+The v*.bin names give the verification block size in bytes.
+v1024.bin through v8192.bin share an 82,037-byte payload and use
+SHA-256. v16384.bin uses SHA-512 and has 258 full pages plus 117 bytes,
+so its Merkle tree has two leaf blocks and one root block. All five
+descriptors use salt 00112233445566778899aabbccddeeff and no signature.
+plain.txt is an unprotected control file.
+
+File SHA-256
+846346c90ad3f42d76e03718aed0c2fd322b3b0d301f3d8054d1754e9e68da5d  plain.txt
+9bb6247ae6f9ba6dc925baa4c525819113ca972485358f37bd276ed988b41e7d  lz4.cmp
+cd853c59b6451b39f79c9a3d569153d37100cab223f083be15067e2b910dfc75  lz4hc.cmp
+04529813ec19ba27e4309978502727acafe8c3dfb701a3b7626add6f159b4bd5  lzo.cmp
+2b83366532563707a9afdd6a87ffef69cd894f6ca78a0eb580ca7af2bce610a7  lzorle.cmp
+43cce90a23f57a4162b1fa861396b6f2ec0fb78616ba1f396208185f319f7d32  zstd.cmp
+8a21c1294788f4c022c3fa79f4d1644b8925efefec64876eb290265fef5ec45c  v1024.bin
+8a21c1294788f4c022c3fa79f4d1644b8925efefec64876eb290265fef5ec45c  v2048.bin
+8a21c1294788f4c022c3fa79f4d1644b8925efefec64876eb290265fef5ec45c  v4096.bin
+8a21c1294788f4c022c3fa79f4d1644b8925efefec64876eb290265fef5ec45c  v8192.bin
+fcdff3dbf0c76d8be2ffa52c66390d098bf0c76f709c82160aad561f889d0dfe  v16384.bin
+
+Linux FS_IOC_MEASURE_VERITY
+v1024.bin e05a8281f805f6ead735a94a236b15da73c5918f791704969fc6b9f863aca43e
+v2048.bin fbc061ea5339998b18135bf73b5bd52b2da4c49988c570eb2c7cc0369ed585d1
+v4096.bin 8d86f420899e9c37a208f194c32c152ab33b90e943bf65dbea3667bf51458ad9
+v8192.bin 4054ee1121164dec07c53a6202a87add31b49ac16cd60316da2e8c6525df96e4
+v16384.bin f79bad383fcf0613d955a621c2b0379d7d75214998557d72314cc9e883f0c84be336c02fff2639c249adf4f0973980a6047c36987ab8652e0e563410a86f54b2
+
+Image SHA-256
+dcdbee3f80e87dbe08f0d541ecb2644fb13072452c118f06230c99cfafad7d33  wide-7.3.8.img
+1436ab02f26a9276ac3560c6dfd0f239a2b9a22a16124c89ee34bb13a4fabeaf  wide-7.3.8.img.gz
+
+Reproduction
+
+The upstream f2fs-tools revision was d458300e8ec354403b3746dd36f673c731ad6b06.
+Start with a new, empty 256 MiB regular file called base.img.
+
+mkfs.f2fs -b 16384 -f -t 0 -w 512 -R 0:0 -T 1700000000 -l F2FS-WIDE -O extra_attr,inode_checksum,sb_checksum,inode_crtime,flexible_inline_xattr,compression,verity,packed_ssa base.img
+
+In a runtime directory, place the uncompressed arm64 kernel Image and
+matching virtio_mmio.ko, virtio_blk.ko, lz4hc_compress.ko and f2fs.ko,
+a static aarch64 BusyBox named busybox, and a static aarch64 build of
+native/tests/enable_verity.c named verity. Use a linker page alignment
+of at least 16 KiB. Run from the repository root with a fresh work path.
+
+uv run --no-sync -- python -I native/tests/make_wide_fixture.py --runtime runtime --base base.img --work output --qemu /path/to/qemu-system-aarch64
+
+The generator writes only a copy of the input image. New UUIDs, checkpoint
+versions and file timestamps can change the disk hash across runs.

@@ -17,12 +17,12 @@
 _Static_assert(MINILZO_VERSION == 0x20a0, "Review miniLZO updates and the LZO-RLE extension");
 _Static_assert(LZO1X_MEM_DECOMPRESS == 0, "Decoder needs workspace");
 
-#define F2_LZO_LIMIT (F2_MAX_CLUSTER_PAGES * F2_BLOCK)
+#define F2_LZO_INPUT_LIMIT (F2_MAX_CLUSTER_BYTES + F2_MAX_CLUSTER_BYTES / 16u + 128u)
 
 int f2_lzo_decode(const uint8_t *src, uint32_t src_size, uint8_t *dst, uint32_t dst_size)
 {
-    if (!src || !dst || src_size < 3 || src_size > F2_LZO_LIMIT + F2_LZO_LIMIT / 16u + 128u ||
-        dst_size > F2_LZO_LIMIT)
+    if (!src || !dst || src_size < 3 || src_size > F2_LZO_INPUT_LIMIT ||
+        dst_size > F2_MAX_CLUSTER_BYTES)
         return 0;
     lzo_uint produced = dst_size;
     int status = lzo1x_decompress_safe(src, src_size, dst, &produced, NULL);

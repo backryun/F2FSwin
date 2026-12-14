@@ -78,7 +78,7 @@ def run_tests(dll_path):
     group = b"\x4cABCD\x04\x00" + b"\x4cWXYZ\x08\x00" + b"\xf0\x11" + literals + b"\x20\x00"
     group_output = b"ABCD" * 5 + b"WXYZ" + b"ABCDWXYZ" * 2 + literals + literals[:4]
     offset_positions = (5, 12)
-    for log in range(2, 9):
+    for log in range(2, 11):
         size = 4096 << log
         label = f"{size // 1024} KiB"
         count, rest = divmod(size - 12, len(group_output))
@@ -102,7 +102,7 @@ def run_tests(dll_path):
     assert decode(None, 1, block, 0) == 0
     assert decode(block, 1, None, 0) == 0
     print("PASS LZ4 blocks: exact sizes, length extensions, overlap and malformed bounds.")
-    print("PASS LZ4 16 KiB to 1 MiB: exact output, malformed offsets and final sequence.")
+    print("PASS LZ4 16 KiB to 4 MiB: exact output, malformed offsets and final sequence.")
 
 
 if __name__ == "__main__":

@@ -54,7 +54,8 @@ The parser uses eleven caller-owned cache pages outside the device
 extension and invalidates them before media verification.
 
 16 KiB support requires packed SSA and excludes the SSA-less `ro` layout.
-Compressed and fs-verity files on these volumes are unavailable.
+The [16 KiB Linux fixture](../tests/fixtures/wide-7.3.8.txt) includes both
+compressed files and separate files protected by fs-verity.
 [Parser tests](tests/test_packed.py) cover all four slots, an artificial
 compact checkpoint, backup superblock recovery and failed reads.
 
@@ -163,8 +164,9 @@ share a [Linux 7.3.8 volume](../tests/fixtures/xattr-7.3.8.txt).
 
 F2FSwin reads unsigned, unencrypted and uncompressed regular files with
 a version 1 [fs-verity descriptor](https://docs.kernel.org/filesystems/fsverity.html#file-digest).
-It supports SHA-256 and SHA-512, optional salts up to 32 bytes and 1, 2 or
-4 KiB verification blocks on a 4 KiB F2FS volume. Unknown formats, nonzero
+It supports SHA-256 and SHA-512 and optional salts up to 32 bytes.
+Verification blocks can be any power of two from 1 KiB through the
+filesystem block size (4 KiB or 16 KiB). Unknown formats, nonzero
 reserved or unused hash and salt bytes, and built-in signatures prevent
 opening the file.
 
@@ -183,7 +185,7 @@ in the caller's buffer. Discard that buffer on error.
 
 The driver uses [Windows CNG](https://learn.microsoft.com/en-us/windows/win32/api/bcrypt/nf-bcrypt-bcryptcreatehash)
 and reuses verified tree blocks only within the current read. The
-protected path reads one 4 KiB page at a time. Ordinary files keep their
+protected path reads one filesystem page at a time. Ordinary files keep their
 batched reads. The stored root hash detects inconsistent blocks. A party
 that replaces the whole image can also replace that hash. F2FSwin does
 not authenticate the publisher or transfer fs-verity protection to an
@@ -211,9 +213,13 @@ lock. It exercises both drive letters and volume GUID paths.
 ## Compressed files
 
 An F2FS file can mix compressed clusters, ordinary data blocks and holes.
-The parser handles clusters of 4, 8, 16, 32, 64, 128 or 256 pages. A page
-is 4 KiB. The volume caches the last decoded cluster so that short reads
-within it do not repeat the decompression work.
+The parser handles clusters of 4, 8, 16, 32, 64, 128 or 256 filesystem
+blocks. The largest cluster is 1 MiB on a 4 KiB volume and 4 MiB on
+a 16 KiB volume. The driver allocates nonpaged memory on demand for the
+occupied input blocks, the decoded cluster and any Zstd context. The
+per-volume workspace is capped at 8.25 MiB. Only the most recent decoded
+cluster stays cached. A verified read invalidates it before reusing the
+workspace.
 
 [f2lzo.c](f2lzo.c) uses the safe LZO1X decoder from
 [miniLZO 2.10](vendor/minilzo/README.md) with a local extension for
@@ -238,6 +244,11 @@ without changing the original fixtures. The [query harness](tests/query_harness.
 links the driver's `query.obj` against user-mode stubs. It checks twelve
 directory information classes, short buffers, name filters and enumeration
 across multiple requests.
+
+The [16 KiB tests](tests/test_wide.py) check each compressed cluster and
+reconstruct the five Merkle trees independently. The [guest test](tests/Test-GuestWide.ps1)
+alternates between compressed and verified streams and checks boundary
+reads against files with known SHA-256 hashes.
 
 The [Linux 7.3.8 test](tests/test_linux738.py) compares seven complete files
 against their [expected sizes and hashes](../tests/fixtures/linux-7.3.8-expected.json).

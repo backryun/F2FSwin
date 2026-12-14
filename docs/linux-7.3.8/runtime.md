@@ -45,7 +45,7 @@ Linux `v7.3.8`의 `fs/f2fs/` 하위 31개 파일을 기준으로 정리했습니
 | `acl.c` | POSIX ACL을 디스크 형식과 VFS 표현으로 변환해 xattr에서 읽고 씁니다. 기본 ACL 상속, chmod와 접근 ACL의 mode 동기화, inode 초기화를 처리합니다. [ACL 읽기·쓰기][acl] | Linux ACL을 Windows 보안 설명자로 번역하지 않습니다. |
 | `acl.h` | 짧은 ACL 엔트리, 식별자를 가진 엔트리와 헤더, ACL 구성에 따른 연결 지점을 정의합니다. [ACL 자료형][acl-header] | ACL을 보존하거나 재현하는 기능에 필요합니다. |
 | `checkpoint.c` | 메타 데이터 블록 읽기·writeback, 블록 주소 검사, dirty·orphan 추적, CP 복사본 검증, 변경 차단, 팩 커밋 및 배치 스레드입니다. [CP 선택][checkpoint] · [쓰기·동기화][cp-write] | CRC·버전·범위 검사와 읽기용 메타데이터만 구현했습니다. |
-| `compress.c` | 코덱별 워크스페이스·컨텍스트, 클러스터 압축·해제, 압축 BIO 완료, 부분 변경 처리, 압축 페이지 캐시, 메모리풀입니다. [코덱][compress] · [압축 해제][decompress] | LZO·LZO-RLE·LZ4·LZ4HC·Zstd의 16 KiB~1 MiB 클러스터를 읽습니다. 길이와 선택적 CRC32를 확인한 뒤 동기적으로 해제합니다. |
+| `compress.c` | 코덱별 워크스페이스·컨텍스트, 클러스터 압축·해제, 압축 BIO 완료, 부분 변경 처리, 압축 페이지 캐시, 메모리풀입니다. [코덱][compress] · [압축 해제][decompress] | LZO·LZO-RLE·LZ4·LZ4HC·Zstd 클러스터를 읽습니다. 4 KiB 볼륨에서는 16 KiB~1 MiB, 16 KiB 볼륨에서는 64 KiB~4 MiB입니다. 길이와 선택적 CRC32를 확인한 뒤 동기적으로 해제합니다. |
 | `data.c` | 논리 블록 매핑·할당, folio/BIO 읽기·readahead·쓰기, BIO 암호화 문맥과 압축/verity 완료, in-place/out-of-place 정책, iomap 및 swap mapping입니다. [매핑][map-blocks] · [읽기][read-data] · [쓰기 정책][ipu] | 파일 범위를 데이터 블록으로 변환해 동기 읽기하고 hole을 0으로 채웁니다. |
 | `debug.c` | SIT, 장치별·볼륨별 상태, 미사용 공간과 메모리 비용을 수집하고 debugfs 상태 화면으로 출력합니다. [통계 스냅샷][debug] | Linux debugfs 화면과 메모리 통계는 이식하지 않습니다. |
 | `dir.c` | 파일명 준비·비교, 해시 버킷 검색, inline fallback, 항목 삽입/삭제, 빈 디렉터리 검사, readdir를 처리합니다. [이름 준비][filename] · [검색·열거][find-directory] | 비트맵과 슬롯을 검사해 선형 조회·열거합니다. |

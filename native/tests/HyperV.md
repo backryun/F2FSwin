@@ -2,6 +2,18 @@
 
 시험 결과의 SHA-256과 수치는 각 절에 명시된 당시 빌드를 기준으로 한다.
 
+## 16 KiB 볼륨의 압축 파일과 fs-verity · 2026년 12월 15일
+
+SDK·WDK 10.0.28000.3231로 빌드한 서명 전 SYS의 SHA-256은 `f38d5636f55cc7c5472878d424b49b89b619d4c1fa18bfc9731fd765b1c2e54e`이다. Windows 11 x64 게스트에서 `f2fswin.sys`에만 한 번의 부팅 동안 Driver Verifier 표준 검사를 적용했다.
+
+[Linux 7.3.8 ARM64 표본](../../tests/fixtures/wide-7.3.8.txt)에는 압축 파일 5개, fs-verity 파일 5개와 일반 파일 1개가 있다. [게스트 시험](Test-GuestWide.ps1)에서 11개 파일의 크기와 SHA-256이 모두 일치했다. 압축·검증 파일을 번갈아 읽으며 구간과 파일 끝을 71회 확인했고 쓰기 열기는 거부됐다. 4 MiB LZ4HC·Zstd 클러스터에서 일반 데이터로 전환하는 지점과 SHA-512 트리의 두 번째 리프 진입 지점도 검사했다.
+
+연결 직후와 분리 직전 Hyper-V의 가상 디스크 누적 오류 수는 3으로 같았고 기록량은 0바이트였다. 분리한 VHD의 GPT, 파티션, 푸터를 확인했다. 전체 SHA-256은 원본과 같은 `31be2609fe856629ff61953e404d8617f5cc993a12ef39e714072aae4ae62e59`이었다.
+
+호스트에서 `uv run --no-sync -- python -I native/tests/New-TestDisk.py --wide --output-dir .lab/wide`로 만든 `wide-7.3.8.vhd`의 복사본만 시험 VM에 연결한다. 게스트에서 `.\Test-GuestWide.ps1 -VMId $VMId -Letter T`를 실행한다. 분리 후 생성 명령에 `--verify-copy`와 복사본 경로를 추가해 검증한다.
+
+손상된 데이터·트리 및 압축 체크섬, 할당 실패, 취소와 재시도는 [사용자 모드 파서 시험](test_wide.py)에서 확인했다.
+
 ## 16 KiB Packed SSA · 2026년 12월 15일
 
 Windows 11 x64 게스트에서 `f2fswin.sys`에만 Driver Verifier 표준 검사를 적용했다. SDK·WDK 10.0.28000.3231로 빌드한 서명 전 SYS의 SHA-256은 `a87ae331b96a6b4faba8919978a0dd2cf7443444e70c2189c8fc4fcb9267fa9a`이다.

@@ -32,18 +32,18 @@ def run_tests(dll_path):
         assert output[0] == 0xF2 and output[-1] == 0xF5
         assert storage[start + workspace_size] == 0xF2
         if success:
-            assert bytes(output[1:-1]) == expected
+            assert c.string_at(c.addressof(output) + 1, out_size) == expected
 
     # Incremental compression without the content size produces the format
     # Linux F2FS uses. Exercise explicit content size and frame checksum too.
     param = zstd.CompressionParameter
-    samples = []
-    for size in (16384, 32768, 65536, 131072, 262144, 524288, 1048576):
+    sample = None
+    for log in range(14, 23):
+        size = 1 << log
         for level in (1, 3, 7, 15):
             pattern = hashlib.shake_256(f"{size}:{level}".encode()).digest(2007)
-            expected = (pattern + bytes(range(256))) * 500
-            expected = expected[:size]
-            assert len(expected) == size
+            motif = pattern + bytes(range(256))
+            expected = (motif * (1 + size // len(motif)))[:size]
             frame = zstd.compress(expected, level=level)
             assert zstd.decompress(frame) == expected
             check(frame, expected)
@@ -57,9 +57,10 @@ def run_tests(dll_path):
                 expected[size // 3:]) + compressor.flush()
             assert frame[4] & 0x20 == 0 and zstd.decompress(frame) == expected
             check(frame, expected)
-            samples.append((frame, expected))
+            if sample is None:
+                sample = frame, expected
 
-    frame, expected = samples[0]
+    frame, expected = sample
     for length in range(len(frame)):
         check(frame[:length], expected, success=False)
     checksum_flip = frame[:-1] + bytes([frame[-1] ^ 1])
@@ -71,7 +72,7 @@ def run_tests(dll_path):
         check(invalid, expected, success=False)
     check(frame, expected, out_size=len(expected) - 1, success=False)
     check(frame, expected, out_size=len(expected) + 1, success=False)
-    check(frame, expected, out_size=1048577, success=False)
+    check(frame, expected, out_size=4 * 1024 * 1024 + 1, success=False)
     check(zstd.compress(expected), expected, out_size=len(expected) + 1, success=False)
     # Test re-use of a workspace after a decoding error.
     check(frame, expected)
@@ -83,7 +84,7 @@ def run_tests(dll_path):
     assert decode(None, len(frame), plain, len(expected), workspace, workspace_size) == 0
     assert decode(packed, len(frame), None, len(expected), workspace, workspace_size) == 0
     check(frame, expected)
-    print(f"PASS Zstd: 56 frames across 16 KiB–1 MiB, full truncation sweep, "
+    print(f"PASS Zstd: 72 frames across 16 KiB–4 MiB, full truncation sweep, "
           f"CRC, window, dictionary, frame count, output and {workspace_size}-byte workspace.")
 
 

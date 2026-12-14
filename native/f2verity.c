@@ -91,13 +91,14 @@ int f2_open_verity(F2_VOLUME *v, const F2_NODE *node, F2_VERITY *proof)
     uint32_t size;
     int status = location(v, node, raw, &pos, &size);
     if (status != F2_OK) return status;
-    status = f2_verity_page(v, node, pos / F2_BLOCK, raw, 1);
+    status = f2_verity_page(v, node, pos / v->block_size, raw, 1);
     if (status != F2_OK) return status;
 
-    /* All supported tree blocks divide 4096, so an aligned descriptor
-     * header always fits in one page. Signed files need a trust policy. */
-    const uint8_t *d = raw + pos % F2_BLOCK;
-    if (d[0] != 1 || (d[1] != 1 && d[1] != 2) || d[2] < 10 || d[2] > 12)
+    /* location() requires 1 KiB alignment, so the 256-byte descriptor
+     * fits in one filesystem page even for a subpage tree. */
+    const uint8_t *d = raw + pos % v->block_size;
+    if (d[0] != 1 || (d[1] != 1 && d[1] != 2) || d[2] < 10 || d[2] > 14 ||
+        (1u << d[2]) > v->block_size)
         return F2_UNSUPPORTED;
     if (read32(d + 4)) return F2_UNSUPPORTED;
     if (size != DESCRIPTOR_SIZE || read64(d + 8) != node->size ||
@@ -159,12 +160,12 @@ static int verify_path(F2_VOLUME *v, const F2_NODE *node, const F2_VERITY *proof
     for (uint32_t i = proof->levels; i; --i) {
         uint32_t level = i - 1;
         uint64_t index = path[level] / fanout;
-        uint8_t *block = work->tree + level * F2_BLOCK;
+        uint8_t *block = work->tree + level * v->block_size;
         uint64_t pos = proof->start[level] + index * proof->bytes;
-        const uint8_t *entry = block + pos % F2_BLOCK;
+        const uint8_t *entry = block + pos % v->block_size;
         if (work->index[level] != index) {
             if (cancel && *cancel) return F2_CANCELLED;
-            int status = f2_verity_page(v, node, pos / F2_BLOCK, block, 1);
+            int status = f2_verity_page(v, node, pos / v->block_size, block, 1);
             if (status != F2_OK) return status;
             status = verify_block(v, proof, work, entry, expected);
             if (status != F2_OK) return status;
@@ -187,15 +188,17 @@ int f2_read_verified(F2_VOLUME *v, const F2_NODE *node, const F2_VERITY *proof,
     if (!proof || proof->ino != node->ino || proof->block != node->block || proof->size != node->size ||
         proof->levels > F2_VERITY_LEVELS || proof->salt_bytes > 32 ||
         (proof->hash_bytes != 32 && proof->hash_bytes != 64) ||
-        (proof->bytes != 1024 && proof->bytes != 2048 && proof->bytes != F2_BLOCK)) return F2_BAD;
+        proof->bytes < 1024 || proof->bytes > v->block_size ||
+        (proof->bytes & (proof->bytes - 1u))) return F2_BAD;
     if (offset >= node->size || !length) return F2_OK;
     if (length > node->size - offset) length = (uint32_t)(node->size - offset);
 
     VERIFY_READ work;
-    work.data = workspace(v, (2 + proof->levels) * F2_BLOCK + MAX_PREFIX);
+    uint32_t page_size = v->block_size;
+    work.data = workspace(v, (1 + proof->levels) * page_size + proof->bytes + MAX_PREFIX);
     if (!work.data) return F2_NO_MEMORY;
-    work.input = work.data + F2_BLOCK;
-    work.tree = work.input + F2_BLOCK + MAX_PREFIX;
+    work.input = work.data + page_size;
+    work.tree = work.input + proof->bytes + MAX_PREFIX;
     memset(work.index, 0xff, sizeof(work.index));
     memset(work.input, 0, MAX_PREFIX);
     memcpy(work.input, proof->salt, proof->salt_bytes);
@@ -207,19 +210,19 @@ int f2_read_verified(F2_VOLUME *v, const F2_NODE *node, const F2_VERITY *proof,
         const uint8_t *expected;
         int status = verify_path(v, node, proof, &work, offset / proof->bytes, cancel, &expected);
         if (status != F2_OK) return status;
-        uint64_t page = offset / F2_BLOCK;
+        uint64_t page = offset / page_size;
         if (page != loaded) {
             if (cancel && *cancel) return F2_CANCELLED;
             status = f2_verity_page(v, node, page, work.data, 0);
             if (status != F2_OK) return status;
-            uint64_t valid = node->size - page * F2_BLOCK;
-            if (valid < F2_BLOCK) memset(work.data + valid, 0, F2_BLOCK - (uint32_t)valid);
+            uint64_t valid = node->size - page * page_size;
+            if (valid < page_size) memset(work.data + valid, 0, page_size - (uint32_t)valid);
             loaded = page;
         }
         uint32_t skip = (uint32_t)(offset % proof->bytes);
         uint32_t take = proof->bytes - skip;
         if (take > length - copied) take = length - copied;
-        const uint8_t *data = work.data + offset % F2_BLOCK - skip;
+        const uint8_t *data = work.data + offset % page_size - skip;
         status = verify_block(v, proof, &work, data, expected);
         if (status != F2_OK) return status;
         if (cancel && *cancel) return F2_CANCELLED;

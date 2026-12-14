@@ -28,6 +28,7 @@ $tests = @(
     'test_linux738.py'
     'test_readonly.py'
     'test_packed.py'
+    'test_wide.py'
     'test_links.py'
     'test_casefold.py'
     'test_xattr.py'
