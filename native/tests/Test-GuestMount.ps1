@@ -7,6 +7,7 @@ param(
     [Parameter(ParameterSetName='Clusters')][switch]$Clusters,
     [Parameter(ParameterSetName='ZeroSlots')][switch]$ZeroSlots,
     [Parameter(ParameterSetName='BadClusters')][switch]$BadClusters,
+    [Parameter(ParameterSetName='BadLz4Tokens')][switch]$BadLz4Tokens,
     [Parameter(ParameterSetName='Lz4BadHeaders')][switch]$Lz4BadHeaders,
     [Parameter(ParameterSetName='Lz4')][switch]$Lz4,
     [Parameter(ParameterSetName='Sample')][switch]$Sample
@@ -33,6 +34,9 @@ if ($Sample) {
 } elseif ($BadClusters) {
     $diskId = [guid]'f10144aa-0674-49f0-83c9-c7dcc09995e5'
     $partId = [guid]'ca90fa1f-0fe7-4a31-bc6c-c2f13ad9c099'
+} elseif ($BadLz4Tokens) {
+    $diskId = [guid]'33295919-f104-4739-a8ab-ba1be59c5ea6'
+    $partId = [guid]'55136dda-2f21-4f27-b786-fa0edb0a6cf8'
 } elseif ($Lz4BadHeaders) {
     $diskId = [guid]'7922b212-8a72-4fba-8562-025d9a705997'
     $partId = [guid]'3ef882da-55da-4dc5-9ccc-c05565ea30f5'

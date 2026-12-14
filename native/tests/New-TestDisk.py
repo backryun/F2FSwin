@@ -136,6 +136,16 @@ BAD_CLUSTERS = DiskLayout(
     UUID("0d368cb5-6d86-4d2d-b5cf-fbb2f572d201"),
     GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
 )
+BAD_LZ4_TOKENS = DiskLayout(
+    "lz4-bad-tokens",
+    Fixture(CLUSTERS.fixture.path,
+            "c5509a134197662fa9e4ebdcd6f6681bc0c3f6cd8533cbea5780c9fdf83c9c75",
+            "F2FS LZ4 Token Errors"),
+    UUID("33295919-f104-4739-a8ab-ba1be59c5ea6"),
+    UUID("55136dda-2f21-4f27-b786-fa0edb0a6cf8"),
+    UUID("ab1044d6-c49a-4d01-95ed-84a8f7ac3b06"),
+    GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
+)
 SAMPLE_READ_ONLY = DiskLayout(
     "sample",
     SAMPLE,
@@ -187,7 +197,7 @@ def vhd_footer(layout):
 def write_disk(path, layout=READ_ONLY):
     table = partition_table(layout)
     crc = zlib.crc32(table)
-    with path.open("xb") as disk:
+    with path.open("x+b") as disk:
         disk.write(protective_mbr())
         disk.write(gpt_header(1, LAST_LBA, 2, crc, layout))
         disk.write(table)
@@ -220,6 +230,18 @@ def write_disk(path, layout=READ_ONLY):
             disk.write(bytes([0x28 ^ 1]))  # Zstd frame magic, no cluster checksum
             disk.seek(PARTITION_OFFSET + 7001 * 4096)
             disk.write(struct.pack("<I", 0xffffffff))  # Zstd stored length
+        if layout == BAD_LZ4_TOKENS:
+            # Only edit the raw LZ4 payloads in two clusters without CRCs
+            # on the verified, unpublished copy. Offsets are partition-relative.
+            validate(original.hexdigest() == CLUSTERS.fixture.sha256, "cluster source SHA-256")
+            for offset, expected, replacement in (
+                (26537778, b"\x7e\x00", b"\x00\x00"),  # lz4hc-9.cmp second match offset
+                (28436233, b"\x50", b"\x51"),  # lz4hc-16.cmp final literal token
+            ):
+                position = PARTITION_OFFSET + offset
+                validate(read_at(disk, position, len(expected)) == expected, "original LZ4 token bytes")
+                disk.seek(position)
+                disk.write(replacement)
         disk.seek((LAST_LBA - TABLE_SECTORS) * SECTOR)
         disk.write(table)
         disk.write(gpt_header(LAST_LBA, 1, LAST_LBA - TABLE_SECTORS, crc, layout))
@@ -323,6 +345,8 @@ def main():
                          help="The first cluster is mapped from a direct node instead of the inode.")
     options.add_argument("--bad-clusters", dest="layout", action="store_const", const=BAD_CLUSTERS,
                          help="A separate test disk with a bad LZ4HC CRC, Zstd frame and Zstd length.")
+    options.add_argument("--bad-lz4-tokens", dest="layout", action="store_const", const=BAD_LZ4_TOKENS,
+                         help="A separate test disk with zero LZ4 match offset and nonzero final nibble.")
     parser.set_defaults(layout=READ_ONLY)
     args = parser.parse_args()
     layout = args.layout

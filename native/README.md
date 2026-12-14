@@ -41,7 +41,9 @@ The parser handles clusters of 4, 8, 16, 32, 64, 128 or 256 pages. A page
 is 4 KiB. The volume caches the last decoded cluster so that short reads
 within it do not repeat the decompression work.
 
-[f2lz4.c](f2lz4.c) decodes LZ4 and LZ4HC blocks.
+[f2lz4.c](f2lz4.c) calls the [upstream LZ4 decoder](vendor/lz4/README.md)
+for LZ4 and LZ4HC. It also rejects zero match offsets and a nonzero low
+nibble in the last token.
 
 [f2zstd.c](f2zstd.c) accepts a single [Zstandard](vendor/zstd/README.md)
 frame without a dictionary. The window must fit the cluster. Both decoders

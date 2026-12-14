@@ -71,10 +71,37 @@ def run_tests(dll_path):
     for label, payload, size in malformed:
         check(label, payload, size)
 
+    # Short tokens and much longer buffers exercise the decoder's fast loop.
+    # Match distances cover both sides of the decoder's offset < 8 test.
+    literals = bytes(range(32))
+    group = b"\x4cABCD\x04\x00" + b"\x4cWXYZ\x08\x00" + b"\xf0\x11" + literals + b"\x20\x00"
+    group_output = b"ABCD" * 5 + b"WXYZ" + b"ABCDWXYZ" * 2 + literals + literals[:4]
+    offset_positions = (5, 12)
+    for log in range(2, 9):
+        size = 4096 << log
+        label = f"{size // 1024} KiB"
+        count, rest = divmod(size - 12, len(group_output))
+        tail = bytes(range(rest + 12))
+        final_token = bytes([min(len(tail), 15) << 4])
+        final_extension = bytes([len(tail) - 15]) if len(tail) >= 15 else b""
+        prefix = group * count
+        suffix = final_extension + tail
+        payload = prefix + final_token + suffix
+        check(label, payload, size, group_output * count + tail)
+        for index, position in enumerate(offset_positions, 1):
+            offset = len(group) * (count // 2) + position
+            invalid = payload[:offset] + b"\x00\x00" + payload[offset + 2:]
+            check(f"{label}: zero offset in middle match {index}", invalid, size)
+        invalid = prefix + bytes([final_token[0] | 1]) + suffix
+        check(f"{label}: nonzero final match nibble", invalid, size)
+        check(f"{label}: missing final literal", payload[:-1], size)
+        check(f"{label}: extra input", payload + b"\0", size)
+
     block = ctypes.create_string_buffer(b"\0")
     assert decode(None, 1, block, 0) == 0
     assert decode(block, 1, None, 0) == 0
     print("PASS LZ4 blocks: exact sizes, length extensions, overlap and malformed bounds.")
+    print("PASS LZ4 16 KiB to 1 MiB: exact output, malformed offsets and final sequence.")
 
 
 if __name__ == "__main__":

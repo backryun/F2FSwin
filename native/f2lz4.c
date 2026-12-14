@@ -1,77 +1,74 @@
 #include "f2lz4.h"
+#include "f2core.h"
+#include <string.h>
 
-#define LZ4_LENGTH_EXTENSION 15u
-#define LZ4_MIN_MATCH 4u
-#define LZ4_LAST_LITERALS 5u
-#define LZ4_LAST_MATCH_DISTANCE 12u
+/* Build the unmodified upstream library without heap or CRT startup.
+ * /Gy and /OPT:REF discard the unused entry points in the driver. */
+#define LZ4_FREESTANDING 1
+/* Keep even the unreferenced compressor within the WDK stack budget
+ * while compiling the combined upstream source. Decoder is unaffected. */
+#define LZ4_MEMORY_USAGE 10
+#define LZ4_memcpy memcpy
+#define LZ4_memmove memmove
+#define LZ4_memset memset
+#if defined(_MSC_VER)
+#pragma warning(push)
+/* Upstream lz4.c:580 copies bytes 0..3 of v[8] to 4..7 after two
+ * 2-byte writes. WDK /analyze still emits the older MSVC false positive. */
+#pragma warning(disable: 6385)
+#endif
+#include "vendor/lz4/lz4.c"
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
 
-/* Bound the count as each extension byte is added, before copying anything. */
-static int read_length(const uint8_t *src, uint32_t size, uint32_t *pos,
-                       uint32_t nibble, uint32_t base, uint32_t limit, uint32_t *length)
+_Static_assert(LZ4_VERSION_NUMBER == 11101, "Review LZ4 changes before updating");
+#define F2_LZ4_LIMIT (F2_MAX_CLUSTER_PAGES * F2_BLOCK)
+_Static_assert(LZ4_COMPRESSBOUND(F2_LZ4_LIMIT) <= INT_MAX, "LZ4 int size limit");
+
+/* The safe decoder can accept offset zero and ignores the final match
+ * nibble. Reject both for Linux F2FS. Walk only the input fields needed
+ * to find them. Upstream checks match ranges and produces all output. */
+static int valid_tokens(const uint8_t *src, uint32_t size)
 {
-    uint32_t count = nibble + base;
-    if (count > limit)
-        return 0;
-    if (nibble == LZ4_LENGTH_EXTENSION) {
-        uint32_t extra;
-        do {
-            if (*pos == size)
-                return 0;
-            extra = src[(*pos)++];
-            if (extra > limit - count)
-                return 0;
-            count += extra;
-        } while (extra == 255);
+    uint32_t pos = 0;
+    while (pos < size) {
+        uint32_t token = src[pos++];
+        uint32_t literals = token >> 4;
+        if (literals == 15) {
+            uint32_t extra;
+            do {
+                if (pos == size)
+                    return 0;
+                extra = src[pos++];
+                if (literals > size || extra > size - literals)
+                    return 0;
+                literals += extra;
+            } while (extra == 255);
+        }
+        if (literals > size - pos)
+            return 0;
+        pos += literals;
+        if (pos == size)
+            return (token & 15u) == 0;
+        if (size - pos < 2 || !(src[pos] | src[pos + 1]))
+            return 0;
+        pos += 2;
+        if ((token & 15u) == 15u) {
+            do {
+                if (pos == size)
+                    return 0;
+            } while (src[pos++] == 255);
+        }
     }
-    *length = count;
-    return 1;
+    return 0;
 }
 
 int f2_lz4_decode(const uint8_t *src, uint32_t src_size, uint8_t *dst, uint32_t dst_size)
 {
-    /* Independent LZ4 blocks as produced by the Linux compressor. */
-    if (!src || !dst)
+    if (!src || !dst || !src_size || src_size > LZ4_COMPRESSBOUND(F2_LZ4_LIMIT) ||
+        dst_size > F2_LZ4_LIMIT || !valid_tokens(src, src_size))
         return 0;
-
-    uint32_t input = 0;
-    uint32_t output = 0;
-    while (input < src_size) {
-        const uint32_t token = src[input++];
-        const uint32_t match_nibble = token & 15u;
-        uint32_t literals;
-        if (!read_length(src, src_size, &input, token >> 4, 0, dst_size - output, &literals) ||
-            literals > src_size - input)
-            return 0;
-
-        for (uint32_t i = 0; i < literals; ++i)
-            dst[output + i] = src[input + i];
-        input += literals;
-        output += literals;
-
-        if (input == src_size) {
-            /* Linux encodes the last sequence with an unused low nibble of 0.
-             * A block with a match must finish with at least five literals. */
-            return match_nibble == 0 && output == dst_size &&
-                (literals == output || literals >= LZ4_LAST_LITERALS);
-        }
-
-        if (src_size - input < 2 || dst_size - output < LZ4_LAST_MATCH_DISTANCE)
-            return 0;
-        const uint32_t distance = src[input] | ((uint32_t)src[input + 1] << 8);
-        input += 2;
-        if (distance == 0 || distance > output)
-            return 0;
-
-        uint32_t match;
-        if (!read_length(src, src_size, &input, match_nibble, LZ4_MIN_MATCH,
-                         dst_size - output - LZ4_LAST_LITERALS, &match))
-            return 0;
-
-        /* Later bytes in an overlapping match can use bytes generated here. */
-        const uint32_t source = output - distance;
-        for (uint32_t i = 0; i < match; ++i)
-            dst[output + i] = dst[source + i];
-        output += match;
-    }
-    return 0;
+    return LZ4_decompress_safe((const char *)src, (char *)dst,
+                               (int)src_size, (int)dst_size) == (int)dst_size;
 }

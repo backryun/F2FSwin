@@ -1,8 +1,44 @@
 # F2FSwin의 Hyper-V 시험 기록
 
+## 공식 LZ4 v1.11.1 해제기 · 2026년 12월 14일
+
+WDK 빌드의 미서명 `F2fsRo.sys` SHA-256은 `f88f10ae6883ec832b67982b3de25c4bd7d91ccda870828098ef268fb65bc45c`이다. [공식 릴리스의 소스·라이선스](../vendor/lz4/README.md)를 사용했다. 링크 결과에서 해제 함수와 드라이버 검사 함수만 포함되고 압축 함수는 제외됐음을 확인했다. Hyper-V 게스트에서 복사본에만 서명한 후 Driver Verifier 표준 검사를 한 번의 부팅에 한정했다. 시작된 드라이버의 파일 해시는 서명한 복사본과 일치했다.
+
+| 시험 | 결과 |
+|---|---|
+| 공식 라이브러리와 이전 구현 대조 | 별도 사용자 모드 DLL에서 기본·고속·HC 압축으로 만든 140개 블록은 모두 원문과 일치했다. 길이 오류 280건을 거부했다. 무작위·절단·변형 입력 12,000건에서 이전 코어와 성공 여부가 같았다. 해제에 성공한 2,908건은 출력도 일치했다. 체크섬이 없으면 형식이 유효한 변조는 검출하지 못할 수 있다. |
+| 코어와 조회 | 16 KiB~1 MiB의 7가지 크기에서 블록 중간의 잘못된 거리와 마지막 토큰을 검사했다. 기존 Linux 이미지, Zstd, 메모리·취소 오류 및 WDK 디렉터리 조회 형식 12종도 통과했다. |
+| N 드라이브와 O·L 드라이브 | 압축 시험 디스크 3개에서 파일 22개의 원본·복사본 해시와 비순차 읽기 114건 일치. Linux의 LZ4HC 수준 16 표본을 포함한다. |
+| 일반·희소 파일 및 복사·변경 요청 차단 | 일반 파일 254개를 포함해 전체 276개 복사 대조. 별도 5 GiB 희소 파일은 길이와 세 구간만 확인했다. 쓰기 가능한 대조 디스크에서 변경 요청 5종 모두 오류 19로 거부했고 병렬 읽기 64회가 성공했다. 비압축 파일의 읽기 12건 취소 후 해시 일치. |
+| 손상된 클러스터 7개 | Q 드라이브의 체크섬 없는 `lz4hc-9.cmp`에서 두 번째 참조 거리를 126에서 0으로, `lz4hc-16.cmp`에서 마지막 토큰을 0x50에서 0x51로 변경했다. 두 파일 각각 오프셋 0과 8,192에서 거부하고 매번 정상 LZ4HC 파일 해시를 확인했다. 기존 P·M 드라이브의 검사 8건을 합쳐 12회 모두 오류 1392가 반환됐다. |
+| 디스크 분리 후 대조 | 정상 6개와 손상 3개의 전체 VHD 해시가 각각 연결 전과 일치했다. GPT 양쪽 사본, VHD 푸터 및 F2FS 파티션 해시를 검사했다. |
+
+마지막 디스크를 분리하고 약 3초와 85초 뒤에 풀 할당 15건, 14,512바이트가 남아 있었다. 112초 시점에는 누적 95,428회, 현재 0건·0바이트였다. 재부팅 전의 관측값이며 지연의 원인은 미확인이다. 시험 서명 설정 제거 후 보안 부팅을 복원하고 게스트의 서비스·시험 파일·검증기 정리를 확인했다.
+
+### 추가 손상 시험 재현
+
+아래 1~2절의 격리된 VM과 [검사 스크립트](Test-GuestLz4Tokens.ps1), [볼륨 확인 도구](Test-GuestMount.ps1), [해시 목록](../../tests/fixtures/cluster-7.3.8-expected.json)을 사용한다. 호스트에서 아래 명령으로 새 VHD를 만들고 사본만 VM에 연결한다.
+
+```powershell
+uv run --no-project -- python -I native/tests/New-TestDisk.py --bad-lz4-tokens --output-dir .lab/hyperv/lz4tokens
+Copy-Item -LiteralPath .lab/hyperv/lz4tokens/lz4-bad-tokens.vhd -Destination .lab/hyperv/lz4tokens/lib111-trial.vhd
+```
+
+게스트에서 다음 명령으로 시험한다.
+
+```powershell
+.\Test-GuestLz4Tokens.ps1 -VMId $vmId -Manifest .\cluster-7.3.8-expected.json -Letter Q
+```
+
+사본을 게스트에서 분리한 후 호스트에서 비교한다.
+
+```powershell
+uv run --no-project -- python -I native/tests/New-TestDisk.py --bad-lz4-tokens --output-dir .lab/hyperv/lz4tokens --verify-copy .lab/hyperv/lz4tokens/lib111-trial.vhd
+```
+
 ## LZ4HC·Zstd와 가변 클러스터 읽기 · 2026년 12월 14일
 
-패키지의 WDK 빌드에서 생성한 미서명 `F2fsRo.sys`의 SHA-256은 `d4f18abf1f2c7f305f398b019f01f85940cf21e392d7564b83c9916ab233564a`이다. 게스트의 복사본에만 서명하고 일회용 키를 삭제했다. 한 번의 부팅에만 Driver Verifier 표준 검사를 적용했다. 실행 중인 드라이버의 파일 해시는 시험 서명한 복사본과 일치했다.
+공식 LZ4 도입 전 WDK 빌드에서 생성한 미서명 `F2fsRo.sys`의 SHA-256은 `d4f18abf1f2c7f305f398b019f01f85940cf21e392d7564b83c9916ab233564a`이다. 게스트의 복사본에만 서명하고 일회용 키를 삭제했다. 한 번의 부팅에만 Driver Verifier 표준 검사를 적용했다. 실행 중인 드라이버의 파일 해시는 시험 서명한 복사본과 일치했다.
 
 | 시험 | 결과 |
 |---|---|
