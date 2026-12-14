@@ -25,9 +25,9 @@ documents how the driver handles individual flags (in Korean).
 
 ## Build
 
-Install Visual Studio 2026 with the x64 C++ tools and Windows SDK 26100.
-The [build script](native/Build.ps1) downloads the matching WDK package
-from NuGet on the first build.
+Install Visual Studio 2026 with the x64 C++ tools, the Windows SDK and the
+WDK. Both kits must provide `10.0.28000.0`. The [build scripts](native/WindowsKit.ps1)
+select the installed kits and print their servicing versions.
 
 Run this command from the repository root in PowerShell 7.
 

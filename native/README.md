@@ -77,6 +77,19 @@ exercise cache replacement and retry after a failed read. Separate
 [LZ4](tests/test_lz4_reference.py) and [Zstandard](tests/test_zstd_reference.py)
 tests compare the output with independent user-mode libraries.
 
+### Windows 11 guest results
+
+With Driver Verifier enabled, the guest copied 254 ordinary files and 22
+compression samples. All 276 copies matched their SHA-256 manifests. The
+Zstandard 1.6.0 comparison disk reused 16 of those files with one cluster
+re-encoded.
+
+The driver rejected write access, creation, overwrite, rename and deletion
+on a test disk whose partition allowed writes. All ten VHD copies had the
+same SHA-256 hashes before attachment and after detachment. The
+[guest test notes](tests/HyperV.md) describe the test builds,
+including their original SDK and WDK versions.
+
 The kernel tests used disposable virtual disks. Physical device removal,
 long-running concurrent workloads and installation through the INF still
 need testing. The driver does not support unloading while Windows is running.
