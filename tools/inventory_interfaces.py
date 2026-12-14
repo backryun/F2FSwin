@@ -44,10 +44,10 @@ F2FS_FS_XATTR 확장 속성 읽기·쓰기. Windows는 인라인 xattr 공간 �
 F2FS_FS_POSIX_ACL 사용자·그룹 POSIX ACL. Windows 보안 설명자에 변환하지 않음.
 F2FS_FS_SECURITY SELinux 등 Linux 보안 모듈용 security 확장 속성. Windows에서 해석·집행하지 않음.
 @압축
-F2FS_FS_COMPRESSION 일반 파일의 클러스터 단위 압축·해제. Windows에서 압축 파일 읽기 미구현.
+F2FS_FS_COMPRESSION 일반 파일의 클러스터 단위 압축·해제. Windows는 기본 LZ4 파일 읽기만 지원.
 F2FS_FS_LZO LZO 압축 백엔드. Windows 미구현.
 F2FS_FS_LZORLE LZO의 RLE 변형 백엔드. Windows 미구현.
-F2FS_FS_LZ4 LZ4 압축 백엔드. Windows 미구현.
+F2FS_FS_LZ4 LZ4 압축 백엔드. Windows에서 16 KiB 클러스터, 수준 0, 선택적 CRC32 검증 및 해제.
 F2FS_FS_LZ4HC LZ4 고압축 인코더. 디스크 형식은 LZ4와 호환. Windows 미구현.
 F2FS_FS_ZSTD Zstandard 압축 백엔드. Windows 미구현.
 @동시성

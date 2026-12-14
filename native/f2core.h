@@ -22,6 +22,7 @@ typedef struct {
     int64_t atime, mtime, ctime, birth; /* Unix seconds */
     uint32_t ino, block, kind, unsupported;
     uint32_t inline_data, data_start, addresses, links;
+    uint32_t compression; /* Parser-private mode. Zero for ordinary files. */
 } F2_NODE;
 
 typedef struct {

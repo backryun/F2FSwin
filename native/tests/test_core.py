@@ -39,6 +39,7 @@ class Node(c.Structure):
         ("data_start", c.c_uint32),
         ("addresses", c.c_uint32),
         ("links", c.c_uint32),
+        ("compression", c.c_uint32),
     ]
 
 

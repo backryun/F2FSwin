@@ -86,6 +86,26 @@ WRITABLE_BACKING = DiskLayout(
     UUID("beb966ce-f805-4634-b1b6-c7827913a072"),
     GPT_NO_DRIVE_LETTER,
 )
+LZ4_READ_ONLY = DiskLayout(
+    "lz4-7.3.8",
+    Fixture(FIXTURES / "lz4-7.3.8.img.gz",
+            "09621cbc5bd375a237e033d4cde850f52fa6bca1eb8f67561eb01cb0125072d2",
+            "F2FS LZ4"),
+    UUID("f44a63bd-26ab-4918-be54-0d84fe36d7dc"),
+    UUID("4d00cbf4-529f-4a8c-a3ca-63190b48d317"),
+    UUID("0d6dd4fc-4caa-4ff5-ae3e-a380c5dc190d"),
+    GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
+)
+LZ4_BAD_HEADERS = DiskLayout(
+    "lz4-bad-headers",
+    Fixture(LZ4_READ_ONLY.fixture.path,
+            "b69f5b9619391f88d64769b11b98eefe7b3f937a74ee3dab5b32dbe0433db260",
+            "F2FS LZ4 Bad Headers"),
+    UUID("7922b212-8a72-4fba-8562-025d9a705997"),
+    UUID("3ef882da-55da-4dc5-9ccc-c05565ea30f5"),
+    UUID("c5024176-928f-4f57-aba3-675f5f707166"),
+    GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
+)
 SAMPLE_READ_ONLY = DiskLayout(
     "sample",
     SAMPLE,
@@ -144,12 +164,22 @@ def write_disk(path, layout=READ_ONLY):
         disk.seek(PARTITION_OFFSET)
         with gzip.open(layout.fixture.path, "rb") as source:
             remaining = PARTITION_LENGTH
+            original = hashlib.sha256()
             while remaining:
                 block = source.read(min(remaining, MIB))
                 validate(block, "fixture length")
+                original.update(block)
                 disk.write(block)
                 remaining -= len(block)
             validate(not source.read(1), "fixture length")
+        if layout == LZ4_BAD_HEADERS:
+            # Only the new, unpublished disk receives these changes. The
+            # physical offsets are specific to the exact pinned fixture.
+            validate(original.hexdigest() == LZ4_READ_ONLY.fixture.sha256, "LZ4 source SHA-256")
+            disk.seek(PARTITION_OFFSET + 10752 * 4096 + 4)
+            disk.write(struct.pack("<I", 0xfaf8d9cc ^ 1))  # mixed.lz4 cluster 0 CRC
+            disk.seek(PARTITION_OFFSET + 10757 * 4096)
+            disk.write(struct.pack("<I", 8192))  # cluster 2 has only 8192 - 24 payload bytes
         disk.seek((LAST_LBA - TABLE_SECTORS) * SECTOR)
         disk.write(table)
         disk.write(gpt_header(LAST_LBA, 1, LAST_LBA - TABLE_SECTORS, crc, layout))
@@ -225,6 +255,10 @@ def main():
                          help="Create a separate Linux 7.3.8 test image without the GPT read-only attribute.")
     options.add_argument("--sample", dest="layout", action="store_const", const=SAMPLE_READ_ONLY,
                          help="Create a read-only VHD with the 247-file F2FS sample.")
+    options.add_argument("--lz4", dest="layout", action="store_const", const=LZ4_READ_ONLY,
+                         help="Create a read-only Linux 7.3.8 LZ4 test disk.")
+    options.add_argument("--lz4-bad-headers", dest="layout", action="store_const", const=LZ4_BAD_HEADERS,
+                         help="Dedicated negative test with bad cluster CRC and length on a new disk.")
     parser.set_defaults(layout=READ_ONLY)
     args = parser.parse_args()
     layout = args.layout

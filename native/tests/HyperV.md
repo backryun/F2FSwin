@@ -1,8 +1,46 @@
 # F2FSwin의 Hyper-V 시험 기록
 
+## LZ4 압축 파일 읽기 · 2026년 12월 14일
+
+패키지의 미서명 `F2fsRo.sys`는 SHA-256 `facecba88109dea750fd76530544c1fa138c60a0cba19a6a0d18510b5bb1648d`이다. 게스트에서 복사본에 서명하고 표준 Driver Verifier를 한 번의 부팅에만 적용했다. 시작한 드라이버의 해시는 게스트에서 서명한 복사본과 일치했다.
+
+| 범위 | 결과 |
+|---|---|
+| Linux 7.3.8에서 기록·재부팅·읽기 전용 재검사 | 128 MiB 이미지의 4개 파일 검증. `mixed.lz4`에 물리 블록 1개, 2개, 3개를 사용하는 압축 클러스터와 일반 클러스터, 803바이트 꼬리가 들어 있다. `deep.lz4`는 13 MiB로 직접 노드 2개와 간접 노드를 지난다. `unchecked.lz4`는 압축 체크섬이 없고 `tiny.txt`는 일반 파일이다. |
+| Windows 원본·복사본과 17개 구간 | 4개 파일의 길이 및 SHA-256 대조와 비순차 읽기 성공. 첫 실행에서 읽기 전용 속성을 상속한 게스트 복사본 삭제가 거부됐다. 검증한 로컬 복사본만 지우도록 시험 절차를 수정한 후 전부 재실행했다. |
+| 손상 헤더 두 개 | 별도 디스크의 `mixed.lz4` 클러스터 0은 체크섬 1비트, 클러스터 2는 압축 길이를 바꿨다. 두 구간에서 각각 Win32 1392가 반환됐다. 같은 핸들로 바로 다음 클러스터 1과 3을 4 KiB씩 읽고 SHA-256을 대조했다. 이 시험은 파일 데이터의 오류 경로만 다룬다. |
+| 기존 표본 회귀 | Linux 표본 7개와 5 GiB 희소 파일 세 구간, 254개 복사·쓰기 요청 5종 차단·병렬 읽기 64회, 비압축 파일 읽기 취소 12건 통과. |
+| 디스크 분리 후 대조 | 정상 VHD 4개와 오류 시험용 VHD 1개의 전체 SHA-256이 각각 연결 전과 일치했다. 오류 표본의 기준값은 시험용으로 헤더를 변경한 뒤 게스트에 연결하기 전에 계산했다. |
+
+마지막 디스크를 분리하고 약 78초 뒤 풀 할당 90,335회 중 현재 남은 할당은 0건이었다. 시험에서 관찰한 시점의 수치이며 장기 부하 시험은 남아 있다. 보안 부팅 복원과 시험 파일·서비스·Verifier 정리를 확인하고 시험용 DVD도 제거했다.
+
+### LZ4 시험 재현
+
+[표본 파일 목록](../../tests/fixtures/lz4-7.3.8-expected.json)과 [읽기 전용 원본 이미지](../../tests/fixtures/lz4-7.3.8.img.gz)를 사용한다. 호스트에서 아래 명령으로 GPT 식별자가 서로 다른 고정 VHD 두 개를 생성한다. 출력 경로가 이미 있으면 중단한다.
+
+```powershell
+uv run --no-project -- python -I native/tests/New-TestDisk.py --lz4 --output-dir .lab/hyperv/lz4
+uv run --no-project -- python -I native/tests/New-TestDisk.py --lz4-bad-headers --output-dir .lab/hyperv/lz4fault
+```
+
+아래 1~2절의 준비를 마치고 드라이버가 실행되는 시험 VM 안에서만 수행한다. 정상 디스크 복사본을 연결하고 [일반 읽기 검사](Test-GuestLz4.ps1)를 실행한다. 이를 분리한 뒤 오류 디스크 복사본을 연결하고 [헤더 오류 검사](Test-GuestLz4Errors.ps1)를 실행한다. 두 스크립트는 [볼륨 확인 도구](Test-GuestMount.ps1)와 같은 폴더에 둔다.
+
+```powershell
+.\Test-GuestLz4.ps1 -VMId $vmId -Manifest .\lz4-7.3.8-expected.json -Letter L
+.\Test-GuestLz4Errors.ps1 -VMId $vmId -Letter M
+```
+
+표본 생성 과정을 다시 검증하려면 [QEMU용 생성기](make_lz4_fixture.py)를 사용한다. 런타임 디렉터리에는 Alpine의 `linux-virt-7.3.8-r0.apk`, `busybox-static.apk`와 `qemu/qemu-system-x86_64.exe`, `qemu/share`가 필요하다. 도구 디렉터리에는 생성기의 `TOOL_APKS`에 명시된 6개 패키지가 필요하다. 이 외부 도구는 저장소에 포함하지 않는다. 이미 배포된 표본을 이용한 드라이버 시험에는 재생성이 필요 없다.
+
+```powershell
+uv run --no-project -- python -I native/tests/make_lz4_fixture.py --runtime .lab/linux738vm --tools .lab/lz4_fixture --workdir .lab/lz4_fixture/fresh
+```
+
+최초 Linux 부팅 로그에는 압축된 커널 모듈을 읽는 단계의 ELF 경고가 있었다. 생성기에서 모듈을 미리 해제하도록 수정했고 재생성 시험에서 경고 없이 4개 파일과 재부팅 전후 이미지 해시를 확인했다. 새로 포맷하면 UUID와 블록 배치가 달라질 수 있다. Windows 시험에는 위의 고정된 원본을 사용했다.
+
 ## Driver Verifier와 볼륨 분리 시험 · 2026년 12월 14일
 
-이번 패키지의 미서명 SYS는 SHA-256 `a08938cd06282927f5fe5be10fffbad6f71fea710148c14551d1688c8cfa13e2`이다. Windows 11 x64 시험 VM에서 표준 검사 대상을 F2fsRo.sys 하나로 제한하고 부팅 한 번만 적용했다. 게스트에서 서명과 시작을 확인한 뒤 표본 디스크를 연결했다. 검사 설정은 [Microsoft의 Verifier 명령 설명](https://learn.microsoft.com/en-us/windows-hardware/drivers/devtest/verifier-command-line)을 참고했다.
+LZ4 추가 전 빌드의 미서명 SYS는 SHA-256 `a08938cd06282927f5fe5be10fffbad6f71fea710148c14551d1688c8cfa13e2`이다. Windows 11 x64 시험 VM에서 표준 검사 대상을 F2fsRo.sys 하나로 제한하고 부팅 한 번만 적용했다. 게스트에서 서명과 시작을 확인한 뒤 표본 디스크를 연결했다. 검사 설정은 [Microsoft의 Verifier 명령 설명](https://learn.microsoft.com/en-us/windows-hardware/drivers/devtest/verifier-command-line)을 참고했다.
 
 | 시험 | 관측 결과 |
 |---|---|

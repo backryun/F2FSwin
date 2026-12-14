@@ -1,4 +1,5 @@
 #include "f2core.h"
+#include "f2lz4.h"
 #include <string.h>
 
 /* On-disk offsets follow include/linux/f2fs_fs.h. All reads are byte based
@@ -58,9 +59,18 @@
 #define FEATURE_EXTRA_ATTR 0x0008u
 #define FEATURE_EXTRA_DEPENDENTS (0x0010u | 0x0020u | 0x0040u | 0x0100u | 0x2000u)
 #define FEATURE_FLEX_XATTR 0x0040u
+#define FEATURE_COMPRESSION 0x2000u
+#define INODE_COMPRESS 0x0004u
+#define INODE_NOCOMPRESS 0x0400u
+#define COMPRESS_ADDR (UINT32_MAX - 1u)
+#define CODEC_LZ4 1u
+#define MODE_LZ4 1u
+#define MODE_CHECKSUM 2u
+#define MODE_ALIGNED_DIR 4u
+#define CLUSTER_PAGES 4u
+#define CLUSTER_SIZE (F2_BLOCK * CLUSTER_PAGES)
+#define CLUSTER_HEADER 24u
 #define POINTERS (NODE_FOOTER / 4u)
-#define INDIRECT ((uint64_t)POINTERS * POINTERS)
-#define INDIRECT_MAX (INDIRECT * POINTERS)
 #define DIRENT_SIZE 11u
 #define NAME_SLOT 8u
 #define DIR_SLOT_COUNT(n) ((n) * 8u / ((DIRENT_SIZE + NAME_SLOT) * 8u + 1u))
@@ -618,6 +628,18 @@ static int map_node(F2_VOLUME *v, uint32_t nid, uint32_t owner, uint32_t node_of
     return F2_OK;
 }
 
+/* Compression rounds down only data address arrays. NID arrays and footer
+ * offsets still use all 1018 slots, including in the double-indirect tree. */
+static uint32_t direct_slots(const F2_NODE *node)
+{
+    return node->compression ? POINTERS - POINTERS % CLUSTER_PAGES : POINTERS;
+}
+
+static uint64_t external_slots(uint32_t direct)
+{
+    return (uint64_t)direct * (2u + 2u * POINTERS + POINTERS * POINTERS);
+}
+
 int f2_inode(F2_VOLUME *v, uint32_t ino, F2_NODE *out)
 {
     F2_NODE node = {0};
@@ -657,8 +679,7 @@ int f2_inode(F2_VOLUME *v, uint32_t ino, F2_NODE *out)
     if (node.kind == F2_DIR && node.links == 1)
         return F2_BAD;
     node.unsupported = (p[2] & (INODE_ADVICE_ENCRYPTED | INODE_ADVICE_VERITY)) != 0 ||
-        node.kind == F2_SPECIAL ||
-        (node.kind == F2_FILE && (le32(p + 80) & 4) != 0);
+        node.kind == F2_SPECIAL;
     if (((flags & 4) != 0 && node.kind != F2_DIR) || ((flags & 2) != 0 && node.kind == F2_DIR))
         return F2_BAD;
 
@@ -678,7 +699,33 @@ int f2_inode(F2_VOLUME *v, uint32_t ino, F2_NODE *out)
         return F2_BAD;
     node.addresses = words - xattr_words;
     node.size = le64(p + 16);
-    uint64_t max = (node.addresses + 2 * POINTERS + 2 * INDIRECT + INDIRECT_MAX) * F2_BLOCK;
+    /* A directory can carry an inheritance flag without compressed data. */
+    uint32_t attributes = le32(p + 80);
+    if (node.kind != F2_SPECIAL && (attributes & INODE_COMPRESS) != 0) {
+        if (!(v->features & FEATURE_COMPRESSION) || extra < 36 ||
+            (attributes & INODE_NOCOMPRESS) || (node.kind == F2_FILE && node.inline_data))
+            return F2_BAD;
+        if (le64(p + 384) >= le64(p + 24) || p[393] < 2 || p[393] > 8)
+            return F2_BAD;
+        if (node.kind == F2_DIR) {
+            if (!node.inline_data) {
+                if (p[393] == 2)
+                    node.compression = MODE_ALIGNED_DIR;
+                else
+                    node.unsupported = 1;
+            }
+        } else if (p[392] != CODEC_LZ4 || p[393] != 2 || (p[394] & ~1u) != 0 || p[395] != 0) {
+            node.unsupported = 1; /* Other codecs, cluster sizes or levels. */
+        } else {
+            node.compression = MODE_LZ4 | (p[394] ? MODE_CHECKSUM : 0u);
+        }
+        if (node.compression) {
+            node.addresses -= node.addresses % CLUSTER_PAGES;
+            if (!node.addresses)
+                return F2_BAD;
+        }
+    }
+    uint64_t max = (node.addresses + external_slots(direct_slots(&node))) * F2_BLOCK;
     if (node.size > max || (node.inline_data && node.kind != F2_DIR && node.size > node.addresses * 4u))
         return F2_BAD;
 
@@ -705,31 +752,33 @@ static int address_for_page(F2_VOLUME *v, const F2_NODE *node, uint8_t inode_ver
         block = le32(inode + node->data_start + 4 * parent_offset);
     } else {
         uint64_t index = page_index - node->addresses;
-        if (index >= 2 * POINTERS + 2 * INDIRECT + INDIRECT_MAX)
+        uint32_t direct = direct_slots(node);
+        uint64_t indirect = (uint64_t)direct * POINTERS;
+        if (index >= external_slots(direct))
             return F2_BAD;
         uint32_t slot, depth;
         uint32_t path[3], offsets[3];
-        if (index < 2 * POINTERS) {
-            slot = (uint32_t)index / POINTERS;
+        if (index < 2 * direct) {
+            slot = (uint32_t)index / direct;
             depth = 1;
             offsets[0] = slot + 1;
-        } else if ((index -= 2 * POINTERS) < 2 * INDIRECT) {
-            slot = 2 + (uint32_t)(index / INDIRECT);
+        } else if ((index -= 2 * direct) < 2 * indirect) {
+            slot = 2 + (uint32_t)(index / indirect);
             depth = 2;
-            path[0] = (uint32_t)(index / POINTERS) % POINTERS;
+            path[0] = (uint32_t)(index / direct) % POINTERS;
             offsets[0] = 3 + (slot - 2) * (POINTERS + 1);
             offsets[1] = offsets[0] + 1 + path[0];
         } else {
-            index -= 2 * INDIRECT;
+            index -= 2 * indirect;
             slot = 4;
             depth = 3;
-            path[0] = (uint32_t)(index / INDIRECT);
-            path[1] = (uint32_t)(index / POINTERS) % POINTERS;
+            path[0] = (uint32_t)(index / indirect);
+            path[1] = (uint32_t)(index / direct) % POINTERS;
             offsets[0] = 5 + 2 * POINTERS;
             offsets[1] = offsets[0] + 1 + path[0] * (POINTERS + 1);
             offsets[2] = offsets[1] + 1 + path[1];
         }
-        path[depth - 1] = (uint32_t)(index % POINTERS);
+        path[depth - 1] = (uint32_t)(index % direct);
         parent_offset = path[depth - 1];
         block = le32(inode + INODE_NIDS + 4 * slot);
         for (uint32_t i = 0; i < depth && block != 0; ++i) {
@@ -743,8 +792,12 @@ static int address_for_page(F2_VOLUME *v, const F2_NODE *node, uint8_t inode_ver
     }
     if (block == UINT32_MAX)
         block = 0; /* Allocated but unwritten, equivalent to a hole. */
-    if (block == UINT32_MAX - 1)
-        return F2_UNSUPPORTED;
+    if (block == COMPRESS_ADDR) {
+        if (!(node->compression & MODE_LZ4) || node->kind != F2_FILE || page_index % CLUSTER_PAGES != 0)
+            return F2_BAD;
+        *address = block;
+        return F2_OK;
+    }
     if (block != 0) {
         int status = check_live_block(v, block, 0);
         if (status != F2_OK)
@@ -754,6 +807,61 @@ static int address_for_page(F2_VOLUME *v, const F2_NODE *node, uint8_t inode_ver
             return status;
     }
     *address = block;
+    return F2_OK;
+}
+
+/* Resolve all physical addresses (including SIT and SSA ownership) before
+ * reusing any cache pages. The inode stays in slot 0 for the next cluster.
+ * Input and output are disjoint ranges of the enclosing scratch array.
+ * No extra nonpaged pool, kernel stack buffers or stale cache hits. */
+static int read_cluster(F2_VOLUME *v, const F2_NODE *node, uint8_t version,
+    uint64_t first, const volatile uint8_t *cancel, const uint8_t **decoded)
+{
+    uint32_t blocks[CLUSTER_PAGES - 1u], count = 0;
+    for (uint32_t i = 1; i < CLUSTER_PAGES; ++i) {
+        if (cancel && *cancel)
+            return F2_CANCELLED;
+        uint32_t address;
+        int status = address_for_page(v, node, version, first + i, &address);
+        if (status != F2_OK)
+            return status;
+        if (!address)
+            continue; /* Trailing reserved slots or released reservations. */
+        if (count != i - 1u)
+            return F2_BAD;
+        blocks[count++] = address;
+    }
+    if (!count)
+        return F2_BAD;
+
+    _Static_assert(INODE_PAGE == 0 && 2u * CLUSTER_SIZE <= sizeof(v->scratch),
+        "insufficient scratch space after inode");
+    uint8_t *packed = (uint8_t *)&v->scratch + F2_BLOCK;
+    uint8_t *plain = packed + (CLUSTER_PAGES - 1u) * F2_BLOCK;
+    v->scratch_valid &= ~((1u << (2u * CLUSTER_PAGES)) - 2u);
+    for (uint32_t i = 0; i < count; ++i) {
+        if (cancel && *cancel)
+            return F2_CANCELLED;
+        if (v->read_block(v->context, blocks[i], packed + i * F2_BLOCK) != F2_OK)
+            return F2_IO;
+    }
+    if (cancel && *cancel)
+        return F2_CANCELLED;
+
+    uint32_t length = le32(packed);
+    if (!length || length > count * F2_BLOCK - CLUSTER_HEADER ||
+        length + CLUSTER_HEADER <= (count - 1u) * F2_BLOCK)
+        return F2_BAD;
+    for (uint32_t i = 8; i < CLUSTER_HEADER; i += 4) {
+        if (le32(packed + i) != 0)
+            return F2_UNSUPPORTED;
+    }
+    uint32_t checksum = (node->compression & MODE_CHECKSUM) ?
+        crc32(SUPER_MAGIC, packed + CLUSTER_HEADER, length) : 0;
+    if (le32(packed + 4) != checksum ||
+        !f2_lz4_decode(packed + CLUSTER_HEADER, length, plain, CLUSTER_SIZE))
+        return F2_BAD;
+    *decoded = plain;
     return F2_OK;
 }
 
@@ -813,8 +921,31 @@ int f2_read_cancellable(F2_VOLUME *v, const F2_NODE *node, uint64_t offset, uint
         if (take > length - copied)
             take = length - copied;
 
+        uint64_t page = offset / F2_BLOCK;
+        uint64_t first = node->compression ? page - page % CLUSTER_PAGES : page;
         uint32_t block;
-        status = address_for_page(v, node, inode_version, offset / F2_BLOCK, &block);
+        status = address_for_page(v, node, inode_version, first, &block);
+        if (status != F2_OK)
+            return status;
+        if (block == COMPRESS_ADDR) {
+            const uint8_t *plain;
+            status = read_cluster(v, node, inode_version, first, cancel, &plain);
+            if (status != F2_OK)
+                return status;
+            if (cancel && *cancel)
+                return F2_CANCELLED;
+            skip = (uint32_t)(offset % CLUSTER_SIZE);
+            take = CLUSTER_SIZE - skip;
+            if (take > length - copied)
+                take = length - copied;
+            memcpy(out + copied, plain + skip, take);
+            copied += take;
+            offset += take;
+            continue;
+        }
+        /* Compression-enabled files can contain ordinary and sparse clusters. */
+        if (first != page)
+            status = address_for_page(v, node, inode_version, page, &block);
         if (status != F2_OK)
             return status;
         if (cancel && *cancel)

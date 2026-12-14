@@ -4,6 +4,8 @@ param(
     [Parameter(Mandatory)][guid]$VMId,
     [string]$Letter = 'R',
     [Parameter(ParameterSetName='Control')][switch]$WritableBacking,
+    [Parameter(ParameterSetName='Lz4BadHeaders')][switch]$Lz4BadHeaders,
+    [Parameter(ParameterSetName='Lz4')][switch]$Lz4,
     [Parameter(ParameterSetName='Sample')][switch]$Sample
 )
 $ErrorActionPreference = 'Stop'
@@ -19,6 +21,12 @@ if ($Sample) {
     $diskId = [guid]'3efb2aea-86ba-4dfa-8d96-79820e817e64'
     $partId = [guid]'f71410c5-68c4-4ef2-b301-d3334604176c'
     $writeProbe = 'hello.txt'
+} elseif ($Lz4BadHeaders) {
+    $diskId = [guid]'7922b212-8a72-4fba-8562-025d9a705997'
+    $partId = [guid]'3ef882da-55da-4dc5-9ccc-c05565ea30f5'
+} elseif ($Lz4) {
+    $diskId = [guid]'f44a63bd-26ab-4918-be54-0d84fe36d7dc'
+    $partId = [guid]'4d00cbf4-529f-4a8c-a3ca-63190b48d317'
 } elseif ($WritableBacking) {
     $diskId = [guid]'09f9339e-0e98-49c0-af3d-ff80e7fce1bb'
     $partId = [guid]'96c310cc-2cfb-401c-85b4-e953d30ffe08'

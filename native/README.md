@@ -34,6 +34,12 @@ Requests on one volume are serialized. A read checks for cancellation
 between block reads. If the storage device is still servicing a request,
 the driver waits for that request to finish before it can return.
 
+## Compressed files
+
+The [LZ4 decoder](f2lz4.c) handles four-page clusters. The parser checks
+the header and optional checksum before decoding a cluster. The
+[compression tests](tests/test_compression.py) also cover malformed data.
+
 ## Testing
 
 The [core tests](tests/test_core.py) use a DLL built from the same parser

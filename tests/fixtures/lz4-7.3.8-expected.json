@@ -1,0 +1,18 @@
+{
+  "mixed.lz4": {
+    "size": 66339,
+    "sha256": "aa851361fb31f6b91518af2ec6db0c6574265818269065a1f32b9b8dfab18d4f"
+  },
+  "deep.lz4": {
+    "size": 13631488,
+    "sha256": "189cac58bd6d698ee56e9c81e36e6d09c6ba1e0930ed326ea012c5753c427c55"
+  },
+  "unchecked.lz4": {
+    "size": 16384,
+    "sha256": "1e1177d1775e7afbcd359a141d1263d40dae13d7daf1fcb473d9bf7f1649d426"
+  },
+  "tiny.txt": {
+    "size": 30,
+    "sha256": "0a9cd0f779b7ab37ea4ec0d533e106ee1efd67e3e2e1a82503e0bb7049afde09"
+  }
+}

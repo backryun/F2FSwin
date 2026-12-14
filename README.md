@@ -15,7 +15,7 @@ segment. Unmount the volume cleanly on Linux first. The driver refuses to
 mount a volume that needs roll-forward recovery or orphan cleanup.
 
 The driver reads regular files, including inline data and sparse files.
-Compressed files are not supported.
+The driver can read LZ4 data in 16 KiB clusters.
 
 F2FSwin cannot open encrypted files or files protected by fs-verity, and
 it does not follow symbolic links. Directory listings may omit names that
