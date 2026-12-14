@@ -3,7 +3,9 @@
 
 The runtime directory contains Debian 7.3.8+deb14-arm64-16k Image and the
 uncompressed modules listed below, a static aarch64 BusyBox and the static
-enable_verity.c helper named verity. See tests/fixtures/wide-7.3.8.txt.
+enable_verity.c helper named verity. With --combined, start from the
+published wide fixture and enable fs-verity on its compressed files.
+See tests/fixtures/wide-7.3.8.txt and tests/fixtures/combined-7.3.8.txt.
 """
 
 import argparse
@@ -21,6 +23,7 @@ from make_lz4_fixture import initramfs
 
 
 STEM = "wide-7.3.8"
+COMBINED_STEM = "combined-7.3.8"
 BLOCK = 16384
 MODULES = ("virtio_mmio", "virtio_blk", "lz4hc_compress", "f2fs")
 FORMATS = {
@@ -32,6 +35,13 @@ FORMATS = {
 }
 VERITY = {f"v{size}.bin": (2 if size == BLOCK else 1, size)
           for size in (1024, 2048, 4096, 8192, BLOCK)}
+COMBINED = {
+    "lz4.cmp": (1, 1024),
+    "lz4hc.cmp": (1, 8192),
+    "lzo.cmp": (1, 2048),
+    "lzorle.cmp": (2, 4096),
+    "zstd.cmp": (2, 16384),
+}
 
 
 def contents():
@@ -50,7 +60,7 @@ def contents():
     return files
 
 
-def commands(readonly):
+def commands(readonly, combined=False):
     script = [
         "#!/bin/busybox sh",
         "set -eu",
@@ -65,7 +75,12 @@ def commands(readonly):
         *(f"$bb insmod /mods/{name}.ko" for name in MODULES),
         f'test "$($bb cat /sys/class/block/vda/ro)" = {int(readonly)}',
     ]
-    if not readonly:
+    if combined and not readonly:
+        script.extend(("$bb mount -t f2fs -o rw /dev/vda /mnt", "cd /mnt"))
+        for name, (algorithm, size) in COMBINED.items():
+            script.append(f"/verity enable {name} {algorithm} {size}")
+        script.extend(("cd /", "$bb sync", "$bb umount /mnt"))
+    elif not readonly:
         for name, (algorithm, log) in FORMATS.items():
             options = (f"rw,compress_algorithm={algorithm},compress_log_size={log},"
                        "compress_extension=cmp,compress_chksum")
@@ -92,16 +107,17 @@ def commands(readonly):
         for name, (algorithm, log) in FORMATS.items():
             codec = codecs[algorithm.split(":")[0]]
             script.append(f"/verity compressed {name} {codec} {log}")
-        for name, (algorithm, size) in VERITY.items():
+        protected = COMBINED if combined else VERITY
+        for name, (algorithm, size) in protected.items():
             script.append(f"/verity measure {name} {algorithm} {size}")
         script.extend(("cd /", "$bb umount /mnt"))
     return "\n".join(script + ["$bb echo 'WIDE F2FS PASS'", "trap - EXIT", "$bb poweroff -f", ""])
 
 
-def boot(qemu, runtime, work, image, files, readonly):
+def boot(qemu, runtime, work, image, files, readonly, combined=False):
     mode = "verify" if readonly else "write"
     initrd = work / f"{mode}.gz"
-    initramfs(initrd, files, commands(readonly))
+    initramfs(initrd, files, commands(readonly, combined))
     disk = f"if=none,id=d,file={image.name},format=raw" + (",readonly=on" if readonly else "")
     options = [
         str(qemu), "-machine", "virt", "-accel", "tcg", "-cpu", "max", "-smp", "1", "-m", "1024",
@@ -117,7 +133,7 @@ def boot(qemu, runtime, work, image, files, readonly):
     if "WIDE F2FS PASS" not in log:
         raise RuntimeError(f"Failed {mode} boot. See {log_path}.")
     measurements = {line.split()[1]: line.split()[2] for line in log if line.startswith("MEASURE ")}
-    if measurements.keys() != VERITY.keys():
+    if measurements.keys() != (COMBINED if combined else VERITY).keys():
         raise ValueError("Missing fs-verity measurements")
     return measurements
 
@@ -130,17 +146,26 @@ def digest(path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runtime", type=Path, required=True)
-    parser.add_argument("--base", type=Path, required=True)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--base", type=Path, help="Freshly formatted regular file for the wide fixture")
+    source.add_argument("--combined", action="store_true", help="Enable fs-verity on the wide fixture's compressed files")
     parser.add_argument("--work", type=Path, required=True)
     parser.add_argument("--qemu", type=Path, required=True)
     args = parser.parse_args()
     runtime = args.runtime.resolve()
     work = args.work.resolve()
     work.mkdir(parents=True)
-    image = work / f"{STEM}.img"
-    if not args.base.is_file() or args.base.stat().st_size != 256 * 1024**2:
-        raise ValueError("Expected a 256 MiB formatted regular file")
-    shutil.copyfile(args.base, image)
+    image = work / f"{COMBINED_STEM if args.combined else STEM}.img"
+    if args.combined:
+        archive = Path(__file__).resolve().parents[2] / "tests" / "fixtures" / f"{STEM}.img.gz"
+        with gzip.open(archive, "rb") as packed, image.open("xb") as output:
+            shutil.copyfileobj(packed, output)
+        if digest(image) != "dcdbee3f80e87dbe08f0d541ecb2644fb13072452c118f06230c99cfafad7d33":
+            raise ValueError("Unexpected source image. Check the published wide fixture.")
+    else:
+        if not args.base.is_file() or args.base.stat().st_size != 256 * 1024**2:
+            raise ValueError("Expected a 256 MiB formatted regular file")
+        shutil.copyfile(args.base, image)
     with image.open("rb") as source:
         source.seek(1024)
         sb = source.read(3072)
@@ -159,11 +184,13 @@ def main():
     }
     for name in MODULES:
         files[f"mods/{name}.ko"] = (stat.S_IFREG | 0o644, (runtime / f"{name}.ko").read_bytes())
-    write_files = files | {f"payload/{name}": (stat.S_IFREG | 0o644, data) for name, data in payloads.items()}
-    measurements = boot(args.qemu.resolve(), runtime, work, image, write_files, False)
+    write_files = files.copy()
+    if not args.combined:
+        write_files.update({f"payload/{name}": (stat.S_IFREG | 0o644, data) for name, data in payloads.items()})
+    measurements = boot(args.qemu.resolve(), runtime, work, image, write_files, False, args.combined)
     before = digest(image)
     print(f"Linux write complete {before}", flush=True)
-    verified = boot(args.qemu.resolve(), runtime, work, image, files, True)
+    verified = boot(args.qemu.resolve(), runtime, work, image, files, True, args.combined)
     if verified != measurements or digest(image) != before:
         raise ValueError("Read-only verification changed measurements or raw image")
     archive = work / f"{image.name}.gz"

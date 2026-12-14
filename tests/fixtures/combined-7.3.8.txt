@@ -1,0 +1,56 @@
+SPDX-License-Identifier: GPL-3.0-only
+
+combined-7.3.8.img.gz
+
+This is a copy of wide-7.3.8.img with fs-verity enabled on all five
+compressed files. The label F2FS-WIDE, filesystem UUID, 256 MiB capacity,
+16 KiB blocks, packed SSA, file names, sizes and file SHA-256 hashes
+are unchanged. See wide-7.3.8.txt for the original file manifest.
+Use separate mounts when testing the two copies.
+
+Debian arm64 Linux 7.3.8+deb14-arm64-16k enabled fs-verity on each
+existing compressed file. The salt is 00112233445566778899aabbccddeeff
+and the descriptors are unsigned. A second boot with a read-only disk
+and ro,norecovery verified all eleven file hashes, the five additional
+fs-verity measurements and the compression options and block savings
+reported by F2FS. The disk SHA-256 was unchanged by this second boot.
+
+File          Compression    Cluster   Saved pages   Verity hash   Hash block
+lz4.cmp       LZ4             64 KiB        1        SHA-256         1 KiB
+lz4hc.cmp     LZ4HC 9          4 MiB      254        SHA-256         8 KiB
+lzo.cmp       LZO            256 KiB       15        SHA-256         2 KiB
+lzorle.cmp    LZO-RLE          1 MiB       63        SHA-512         4 KiB
+zstd.cmp      Zstd 3           4 MiB      253        SHA-512        16 KiB
+
+The first cluster of each file is compressed. A 137-byte tail is stored
+in an ordinary data block. Linux placed each Merkle tree at the next
+64 KiB boundary, followed by the descriptor. These metadata blocks
+are uncompressed. Logical page indices start at zero.
+
+File          First metadata page    Physical blocks in this image
+lz4.cmp                  8           6671
+lz4hc.cmp              260           6672-6674
+lzo.cmp                 20           6675
+lzorle.cmp              68           6676-6677
+zstd.cmp               260           6678-6681
+
+Linux FS_IOC_MEASURE_VERITY
+lz4.cmp 916ad2f3d857f6b84da0605484da867ffa1def75afff98c68e0a6a9594788f82
+lz4hc.cmp 2163a62483b372d88e76607b01337776d2a0a56ccf8582b64af3404d030e45ba
+lzo.cmp 8e42b93afff3ba84a8aba5de43d9e0bd721ad1e969706bce7ad16abd2a54ce50
+lzorle.cmp 3d95766446a3e9b9c2f08e5f450f6344eae553a9ef5ec49e3c9cfd45e737261805656d06a6b3b32638121cb24b8833608c714a1eb76e5419b797a07bf31053eb
+zstd.cmp f5991b3a06e94aba46c150cbad90d7a77a6635cb50480fc6f6758f45e17e230fa32ef8ab25db76936b9b1693e73fdd069213c17ab26e026b4a03a17a4dcaea17
+
+Image SHA-256
+9429b6f3157915a21cc6834d0ec72bc090e263ad2c42ffc1dabc5c11168e15d3  combined-7.3.8.img
+995587d53b7dd836ac9929460fa7166c7a81896dae7a1edbbbae7248772894cd  combined-7.3.8.img.gz
+
+Reproduction
+
+Use the runtime described in wide-7.3.8.txt and a fresh output directory.
+The generator unpacks the published wide-7.3.8.img.gz into that directory
+and checks the source hash before starting QEMU.
+
+uv run --no-sync -- python -I native/tests/make_wide_fixture.py --runtime runtime --combined --work output --qemu /path/to/qemu-system-aarch64
+
+Checkpoint versions and timestamps can change the disk hash across runs.

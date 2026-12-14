@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-only
 [CmdletBinding()]
-param([Parameter(Mandatory)][guid]$VMId, [string]$Letter = 'T')
+param([Parameter(Mandatory)][guid]$VMId, [string]$Letter = 'T', [switch]$Combined)
 
 Set-StrictMode -Version 2
 $ErrorActionPreference = 'Stop'
-$mount = & "$PSScriptRoot\Test-GuestMount.ps1" -VMId $VMId -Letter $Letter -Wide
+$layout = if ($Combined) { @{ Combined = $true } } else { @{ Wide = $true } }
+$mount = & "$PSScriptRoot\Test-GuestMount.ps1" -VMId $VMId -Letter $Letter @layout
 if ($mount.FileSystem -cne 'F2FS' -or $mount.Label -cne 'F2FS-WIDE' -or
     !$mount.PartitionReadOnly -or $mount.WriteOpenDeniedWin32 -notin 5,19) {
     throw 'Expected the dedicated read-only F2FS-WIDE fixture with write access denied.'
@@ -25,6 +26,14 @@ $files = @(
     @{ Name = 'zstd.cmp'; Bytes = 4194441; Unit = 4194304; Hash = '43CCE90A23F57A4162B1FA861396B6F2EC0FB78616BA1F396208185F319F7D32' }
     @{ Name = 'v16384.bin'; Bytes = 4227189; Unit = 16384; Hash = 'FCDFF3DBF0C76D8BE2FFA52C66390D098BF0C76F709C82160AAD561F889D0DFE' }
 )
+# The combined fixture keeps the same bytes and adds fs-verity to the compressed files.
+$merkle = @{
+    'lz4.cmp' = 1024
+    'lz4hc.cmp' = 8192
+    'lzo.cmp' = 2048
+    'lzorle.cmp' = 4096
+    'zstd.cmp' = 16384
+}
 $buffer = [byte[]]::new(257)
 $reads = 0
 $rounds = 0
@@ -43,6 +52,17 @@ try {
             ($file.Bytes - 17), $file.Bytes, ($file.Bytes + 1))
         # SHA-512 with 16 KiB hash blocks has 256 data digests per leaf.
         if ($file.Name -eq 'v16384.bin') { $file.Offsets += (256 * 16384 - 37) }
+        if ($Combined -and $merkle.ContainsKey($file.Name)) {
+            # Cross the first verification boundary and the next leaf, if present.
+            $block = $merkle[$file.Name]
+            $digestBytes = if ($file.Name -in 'lzorle.cmp','zstd.cmp') { 64 } else { 32 }
+            $leafSpan = [int]($block * $block / $digestBytes)
+            foreach ($boundary in $block, $leafSpan) {
+                if ($boundary -lt $file.Bytes -and ($boundary - 37) -notin $file.Offsets) {
+                    $file.Offsets += ($boundary - 37)
+                }
+            }
+        }
         $rounds = [Math]::Max($rounds, $file.Offsets.Count)
     }
 
@@ -69,4 +89,5 @@ try {
     }
     $sha.Dispose()
 }
-"PASS 16 KiB F2FS compression and fs-verity. $($files.Count) hashes and sizes, $reads interleaved range and EOF reads, write denial."
+$mode = if ($Combined) { 'fs-verity on compressed files' } else { 'compression and fs-verity' }
+"PASS 16 KiB F2FS $mode. $($files.Count) hashes and sizes, $reads interleaved range and EOF reads, write denial."

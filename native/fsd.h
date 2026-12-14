@@ -50,8 +50,7 @@ typedef struct _F2_VCB {
     PVPB Vpb;
     PVOID Bounce;
     ULONG BounceBlocks;
-    PUCHAR Workspace;
-    ULONG WorkspaceBytes;
+    struct { PUCHAR Data; ULONG Bytes; } Workspace[F2_WORK_COUNT];
     ERESOURCE Gate;
     LIST_ENTRY Files;
     ULONG ActiveOpens; /* CREATE through the first CLEANUP, or CLOSE if omitted */

@@ -1,0 +1,28 @@
+SPDX-License-Identifier: GPL-3.0-only
+
+combined4k-7.3.8.img.gz
+
+Alpine Linux 7.3.8-0-virt x86_64 created a 128 MiB F2FS volume with
+4 KiB blocks, LZ4 compression and cluster checksums. After unmounting
+and remounting the volume, fsverity-utils enabled SHA-256 verification
+on deep.cmp with 4096-byte hash blocks and salt 00112233445566778899aabbccddeeff.
+
+The first 1024 pages contain a repeating sequence of 26 letters, one
+letter per page. The last 137 bytes are Z. The file extends past the
+inode's 864 addresses into a direct node. The tree and unsigned v1
+descriptor occupy plain blocks beyond EOF. A second Linux boot with
+a read-only disk and ro,norecovery reproduced the contents, fs-verity
+measurement, 768 saved blocks and whole-image SHA-256.
+
+deep.cmp (4194441 bytes)
+SHA-256    3de93aa679a73a1f2a87bf441cea78d723c67ad16edc6a3638e922a09d50f0f3
+fs-verity  71e8ca0e73667b4781f4622a0b9443d8206d6089a11dd11608cd18f6c38108df
+
+Image SHA-256
+f49eb811e8837b112901ef2db12548e242e33900caf268ebe10f61d1ffceaf2f  combined4k-7.3.8.img
+1e6e4dcc76786e5ec3b7c4756236f3927ecf8281fbe4b377931800c546db1bf1  combined4k-7.3.8.img.gz
+
+To regenerate, use the Alpine inputs described in verity-7.3.8.txt
+and a new work directory. UUIDs and timestamps can change the image hash.
+
+uv run --no-sync -- python -I native/tests/make_combined4k_fixture.py --runtime $runtime --tools $tools --verity-tools $verity --workdir .lab/combined4k-rebuild

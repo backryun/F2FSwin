@@ -12,6 +12,7 @@ param(
     [Parameter(ParameterSetName='ReadonlyLayout')][switch]$ReadonlyLayout,
     [Parameter(ParameterSetName='PackedSsa')][switch]$PackedSsa,
     [Parameter(ParameterSetName='Wide')][switch]$Wide,
+    [Parameter(ParameterSetName='Combined')][switch]$Combined,
     [Parameter(ParameterSetName='Links')][switch]$Links,
     [Parameter(ParameterSetName='Control')][switch]$WritableBacking,
     [Parameter(ParameterSetName='Clusters')][switch]$Clusters,
@@ -68,9 +69,14 @@ if ($Bulk) {
     $diskBytes = 270950400L
     $partitionBytes = 256MB
     $writeProbe = 'short.txt'
-} elseif ($Wide) {
-    $diskId = [guid]'7d511115-2a1d-4ddf-a5fe-91ad903d4b4d'
-    $partId = [guid]'72fac1a0-9f20-4a39-8c4d-42654f63b767'
+} elseif ($Wide -or $Combined) {
+    if ($Combined) {
+        $diskId = [guid]'6f223b27-f9f4-400c-894c-88dfe5786163'
+        $partId = [guid]'8019b342-b03d-43dc-bae6-0b946d2d73be'
+    } else {
+        $diskId = [guid]'7d511115-2a1d-4ddf-a5fe-91ad903d4b4d'
+        $partId = [guid]'72fac1a0-9f20-4a39-8c4d-42654f63b767'
+    }
     $diskBytes = 270950400L
     $partitionBytes = 256MB
     $writeProbe = 'plain.txt'

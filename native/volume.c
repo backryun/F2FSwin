@@ -193,28 +193,36 @@ static int HashBytes(void *context, uint32_t digestBytes, const uint8_t *data,
 
 /* The volume gate serializes these buffers even for paging reads. Keep
  * ownership out of the parser snapshot, which is replaced by F2Verify. */
+static VOID FreeSlot(F2_VCB *v, unsigned slot)
+{
+    if (v->Workspace[slot].Data) ExFreePoolWithTag(v->Workspace[slot].Data, F2_TAG);
+    v->Workspace[slot].Data = NULL;
+    v->Workspace[slot].Bytes = 0;
+}
+
 static VOID FreeWorkspace(F2_VCB *v)
 {
     v->Fs.decoded = NULL;
-    if (v->Workspace) ExFreePoolWithTag(v->Workspace, F2_TAG);
-    v->Workspace = NULL;
-    v->WorkspaceBytes = 0;
+    for (unsigned i = 0; i < F2_WORK_COUNT; ++i)
+        FreeSlot(v, i);
 }
 
-static uint8_t *ReserveWorkspace(void *context, uint32_t bytes)
+static uint8_t *ReserveWorkspace(void *context, unsigned slot, uint32_t bytes)
 {
     F2_VCB *v = context;
-    if (!bytes || bytes > F2_WORKSPACE_LIMIT) return NULL;
+    if (!bytes || slot >= F2_WORK_COUNT) return NULL;
+    unsigned other = slot == F2_WORK_MAIN ? F2_WORK_PROOF : F2_WORK_MAIN;
+    if (bytes > F2_WORKSPACE_LIMIT - v->Workspace[other].Bytes) return NULL;
     /* A candidate RO image may overwrite the mounted volume's cached
      * cluster during verification, even if the candidate is rejected. */
     v->Fs.decoded = NULL;
-    if (v->WorkspaceBytes < bytes) {
-        /* Do not transiently double the per-volume pool budget on growth. */
-        FreeWorkspace(v);
-        v->Workspace = ExAllocatePool2(POOL_FLAG_NON_PAGED, bytes, F2_TAG);
-        if (v->Workspace) v->WorkspaceBytes = bytes;
+    if (v->Workspace[slot].Bytes < bytes) {
+        /* A decoder may grow while the verifier still holds its tree. */
+        FreeSlot(v, slot);
+        v->Workspace[slot].Data = ExAllocatePool2(POOL_FLAG_NON_PAGED, bytes, F2_TAG);
+        if (v->Workspace[slot].Data) v->Workspace[slot].Bytes = bytes;
     }
-    return v->Workspace;
+    return v->Workspace[slot].Data;
 }
 
 /* Both read callbacks complete all lower I/O before returning. After detach the

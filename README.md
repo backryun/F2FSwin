@@ -35,11 +35,12 @@ of that volume. Link targets use exact spelling outside `+F` directories.
 Windows applications can read Linux `user.*` [extended attributes](native/README.md#extended-attributes)
 on files and directories. For example, `user.note` appears as `USER.NOTE`.
 
-For uncompressed files protected by [fs-verity](native/README.md#fs-verity),
-F2FSwin checks each requested block against the root hash recorded on
-the volume. Use a trusted image. The driver cannot authenticate the
-source of that hash. Files with built-in signatures, encrypted files
-and files combining compression with fs-verity remain unsupported.
+For files protected by [fs-verity](native/README.md#fs-verity), F2FSwin
+checks each requested block against the root hash recorded on the volume.
+For [compressed files](tests/fixtures/combined-7.3.8.txt), it verifies the
+bytes after decompression. Use a trusted image. The driver cannot
+authenticate the source of the root hash. Files with built-in signatures
+and encrypted files remain unsupported.
 
 Directory listings may omit names that
 Windows cannot represent. The [F2FS feature table](docs/linux-7.3.8/features.md)

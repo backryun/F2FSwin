@@ -351,10 +351,11 @@ def test_invalid_metadata(dll, data, nodes):
     rewrite_inode(image, original, lambda raw: raw.__setitem__(ADVISE, raw[ADVISE] | VERITY_FLAG))
     with opened(dll, image) as volume:
         current = volume.inode(original.ino)
-        assert current.verity and current.unsupported
-        open_verity(volume, current, UNSUPPORTED)
-        assert volume.read(current, 0, 17) == (UNSUPPORTED, b"")
-    print("PASS hostile descriptors, unsupported versions and signatures, and encrypted/inline/compressed layouts.")
+        assert current.verity and current.cluster_pages and not current.unsupported
+        # A forged flag must never allow a fallback to unverified decompression.
+        open_verity(volume, current, BAD)
+        assert volume.read(current, 0, 17) == (BAD, b"")
+    print("PASS invalid descriptors, unsupported signatures, encrypted/inline files and missing verity metadata.")
 
 
 def test_packed_blocks(dll, data, node):

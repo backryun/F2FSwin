@@ -35,9 +35,11 @@ typedef int (*F2_READ_BLOCK)(void *context, uint64_t block, uint8_t *out);
 /* Optional synchronous read of 2..F2_MAX_READ_BLOCKS consecutive blocks.
  * Fill the entire (possibly unaligned) output or return an error. */
 typedef int (*F2_READ_BLOCKS)(void *context, uint64_t block, uint32_t count, uint8_t *out);
-/* Serialized, owned by the caller. Return an 8-byte-aligned buffer that
- * remains valid until the next reserve call, detach or volume teardown. */
-typedef uint8_t *(*F2_RESERVE)(void *context, uint32_t size);
+/* Two independent buffers share one per-volume budget. A reservation
+ * stays valid until the next reservation of the same slot or detach.
+ * Only a compressed verity file needs both slots at the same time. */
+enum { F2_WORK_MAIN, F2_WORK_PROOF, F2_WORK_COUNT };
+typedef uint8_t *(*F2_RESERVE)(void *context, unsigned slot, uint32_t size);
 /* Kernel callers wrap the codec in a stack callout. Return 1 on success,
  * 0 for invalid frame data, or -1 if the callout could not be run. */
 typedef int (*F2_DECODE_ZSTD)(const uint8_t *, uint32_t, uint8_t *, uint32_t, void *, uint32_t);

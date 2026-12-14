@@ -56,6 +56,8 @@ extension and invalidates them before media verification.
 16 KiB support requires packed SSA and excludes the SSA-less `ro` layout.
 The [16 KiB Linux fixture](../tests/fixtures/wide-7.3.8.txt) includes both
 compressed files and separate files protected by fs-verity.
+A [second image](../tests/fixtures/combined-7.3.8.txt) enables
+fs-verity on those same five compressed files.
 [Parser tests](tests/test_packed.py) cover all four slots, an artificial
 compact checkpoint, backup superblock recovery and failed reads.
 
@@ -162,7 +164,7 @@ share a [Linux 7.3.8 volume](../tests/fixtures/xattr-7.3.8.txt).
 
 ## fs-verity
 
-F2FSwin reads unsigned, unencrypted and uncompressed regular files with
+F2FSwin reads unsigned, unencrypted regular files with
 a version 1 [fs-verity descriptor](https://docs.kernel.org/filesystems/fsverity.html#file-digest).
 It supports SHA-256 and SHA-512 and optional salts up to 32 bytes.
 Verification blocks can be any power of two from 1 KiB through the
@@ -175,6 +177,13 @@ On the first open of a stream, [f2verity.c](f2verity.c) reads the private
 and descriptor position. The tree starts at the file size rounded up
 to 64 KiB. Metadata past EOF is accessible only to the verifier. All
 handles to the same open inode share the original root hash and salt.
+
+For compressed files, [f2core.c](f2core.c) resolves the cluster containing
+each data or metadata page. It checks the compressed payload CRC when
+present, decodes the cluster and passes the requested page to the verifier.
+The Merkle tree covers the logical bytes, including any plain tail.
+Recomputing the CRC after changing the payload cannot make a changed
+data block match the original root.
 
 For each read, the driver walks from the root down to the requested
 block. It verifies full blocks in private memory, including zero-filled
@@ -195,6 +204,11 @@ The [parser tests](tests/test_verity.py) reconstruct the tree and file
 digest independently. The [guest tests](tests/Test-GuestVerity.ps1)
 exercise a [Linux 7.3.8 volume](../tests/fixtures/verity-7.3.8.txt) and
 a disposable copy with changes to data and tree blocks.
+The [combined tests](tests/test_combined.py) use Linux images with
+[4 KiB](../tests/fixtures/combined4k-7.3.8.txt) and
+[16 KiB](../tests/fixtures/combined-7.3.8.txt) blocks. Linux stored the
+Merkle trees uncompressed in both images. A separate in-memory case
+exercises compressed tree blocks.
 
 ## Cancellation and dismount
 
@@ -217,9 +231,11 @@ The parser handles clusters of 4, 8, 16, 32, 64, 128 or 256 filesystem
 blocks. The largest cluster is 1 MiB on a 4 KiB volume and 4 MiB on
 a 16 KiB volume. The driver allocates nonpaged memory on demand for the
 occupied input blocks, the decoded cluster and any Zstd context. The
-per-volume workspace is capped at 8.25 MiB. Only the most recent decoded
-cluster stays cached. A verified read invalidates it before reusing the
-workspace.
+per-volume workspace is capped at 8.25 MiB. For compressed fs-verity
+files, a separate buffer within that budget holds the verifier's pages
+while the decoder grows or reuses its buffer. Only the most recent
+decoded cluster stays cached. Each verified read starts with an empty
+cluster cache.
 
 [f2lzo.c](f2lzo.c) uses the safe LZO1X decoder from
 [miniLZO 2.10](vendor/minilzo/README.md) with a local extension for

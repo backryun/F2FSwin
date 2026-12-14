@@ -18,4 +18,5 @@ int f2_read_verified(F2_VOLUME *v, const F2_NODE *node, const F2_VERITY *proof,
                      const volatile uint8_t *cancel);
 
 /* Internal transport for file data and hidden metadata pages. */
-int f2_verity_page(F2_VOLUME *v, const F2_NODE *node, uint64_t page, uint8_t *out, int metadata);
+int f2_verity_page(F2_VOLUME *v, const F2_NODE *node, uint64_t page, uint8_t *out, int metadata,
+                   const volatile uint8_t *cancel);

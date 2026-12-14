@@ -847,8 +847,7 @@ int f2_inode(F2_VOLUME *v, uint32_t ino, F2_NODE *out)
         }
     }
     node.verity = (p[2] & INODE_ADVICE_VERITY) != 0;
-    if (node.verity && (!(v->features & FEATURE_VERITY) || node.kind != F2_FILE ||
-                        node.inline_data || node.cluster_pages))
+    if (node.verity && (!(v->features & FEATURE_VERITY) || node.kind != F2_FILE || node.inline_data))
         node.unsupported = 1;
     uint64_t max = (node.addresses + external_slots(v, direct_slots(v, &node))) * v->block_size;
     if (node.size > max || (node.inline_data && node.kind != F2_DIR && node.size > node.addresses * 4u))
@@ -1003,7 +1002,7 @@ static int check_ro_allocation(F2_VOLUME *v, const uint8_t *head)
         return F2_BAD;
     if (segments > RO_MAP_LIMIT / SIT_MAP_BYTES)
         return F2_UNSUPPORTED;
-    map.data = v->reserve ? v->reserve(v->context, segments * SIT_MAP_BYTES) : NULL;
+    map.data = v->reserve ? v->reserve(v->context, F2_WORK_MAIN, segments * SIT_MAP_BYTES) : NULL;
     if (!map.data)
         return F2_NO_MEMORY;
     uint32_t nodes = 0;
@@ -1230,8 +1229,8 @@ static int address_for_page(F2_VOLUME *v, const F2_NODE *node, uint8_t inode_ver
     return F2_OK;
 }
 
-/* Keep one fully verified cluster per immutable volume. Never publish a
- * partially read or decoded buffer, including on cancellation and retries. */
+/* Cache a complete decode only. A verity reader must still authenticate
+ * the logical bytes before returning them, including on a cache hit. */
 static int read_cluster(F2_VOLUME *v, const F2_NODE *node, uint8_t version, F2_PATH_NODE cached[3],
     uint64_t first, const volatile uint8_t *cancel, const uint8_t **decoded)
 {
@@ -1271,7 +1270,7 @@ static int read_cluster(F2_VOLUME *v, const F2_NODE *node, uint8_t version, F2_P
     if (buffers > F2_WORKSPACE_LIMIT || context_size > F2_WORKSPACE_LIMIT - buffers)
         return F2_NO_MEMORY;
     v->decoded = NULL; /* reserve may release or overwrite the prior result */
-    uint8_t *packed = v->reserve(v->context, buffers + context_size);
+    uint8_t *packed = v->reserve(v->context, F2_WORK_MAIN, buffers + context_size);
     if (!packed)
         return F2_NO_MEMORY;
     uint8_t *plain = packed + input_size;
@@ -1321,6 +1320,25 @@ static int read_cluster(F2_VOLUME *v, const F2_NODE *node, uint8_t version, F2_P
     return F2_OK;
 }
 
+/* Data, Merkle trees and descriptors use the same cluster mapping. Look
+ * at the first slot before interpreting a later slot as a physical page.
+ * Return either the whole decoded cluster or the requested plain block. */
+static int resolve_page(F2_VOLUME *v, const F2_NODE *node, uint8_t version, F2_PATH_NODE path[3],
+                        uint64_t page, const volatile uint8_t *cancel,
+                        uint32_t *block, const uint8_t **decoded)
+{
+    *decoded = NULL;
+    uint64_t first = node->cluster_pages ? page - page % node->cluster_pages : page;
+    int status = address_for_page(v, node, version, path, first, block);
+    if (status != F2_OK)
+        return status;
+    if (*block == COMPRESS_ADDR)
+        return read_cluster(v, node, version, path, first, cancel, decoded);
+    if (first != page)
+        return address_for_page(v, node, version, path, page, block);
+    return F2_OK;
+}
+
 static int load_inode_page(F2_VOLUME *v, const F2_NODE *node, uint8_t *version)
 {
     uint32_t pages = node->cluster_pages;
@@ -1344,19 +1362,27 @@ static int load_inode_page(F2_VOLUME *v, const F2_NODE *node, uint8_t *version)
 
 /* A verity descriptor and its tree follow EOF. Apply the normal allocation
  * checks for this layout, with an independent upper bound on logical pages.
- * Bypass the payload cache so verification always covers this read's bytes. */
-int f2_verity_page(F2_VOLUME *v, const F2_NODE *node, uint64_t page, uint8_t *out, int metadata)
+ * The verifier passes private storage, never the caller's output buffer. */
+int f2_verity_page(F2_VOLUME *v, const F2_NODE *node, uint64_t page, uint8_t *out, int metadata,
+                   const volatile uint8_t *cancel)
 {
-    if (!node->verity || node->unsupported || node->kind != F2_FILE || node->inline_data ||
-        node->cluster_pages || page >= node->addresses + external_slots(v, POINTERS(v)))
+    if (!node->verity || node->unsupported || node->kind != F2_FILE || node->inline_data)
         return F2_BAD;
     uint8_t version;
     int status = load_inode_page(v, node, &version);
     if (status != F2_OK) return status;
+    if (page >= node->addresses + external_slots(v, direct_slots(v, node)))
+        return F2_BAD;
     F2_PATH_NODE path[3] = {0};
     uint32_t block;
-    status = address_for_page(v, node, version, path, page, &block);
+    const uint8_t *decoded;
+    status = resolve_page(v, node, version, path, page, cancel, &block, &decoded);
     if (status != F2_OK) return status;
+    if (cancel && *cancel) return F2_CANCELLED;
+    if (decoded) {
+        memcpy(out, decoded + (page % node->cluster_pages) * v->block_size, v->block_size);
+        return F2_OK;
+    }
     if (!block) {
         if (metadata) return F2_BAD;
         memset(out, 0, v->block_size);
@@ -1457,16 +1483,12 @@ int f2_read_cancellable(F2_VOLUME *v, const F2_NODE *node, uint64_t offset, uint
             take = length - copied;
 
         uint64_t page = offset / v->block_size;
-        uint64_t first = node->cluster_pages ? page - page % node->cluster_pages : page;
         uint32_t block;
-        status = address_for_page(v, node, inode_version, cached, first, &block);
+        const uint8_t *plain;
+        status = resolve_page(v, node, inode_version, cached, page, cancel, &block, &plain);
         if (status != F2_OK)
             return status;
-        if (block == COMPRESS_ADDR) {
-            const uint8_t *plain;
-            status = read_cluster(v, node, inode_version, cached, first, cancel, &plain);
-            if (status != F2_OK)
-                return status;
+        if (plain) {
             if (cancel && *cancel)
                 return F2_CANCELLED;
             uint32_t size = node->cluster_pages * v->block_size;
@@ -1479,12 +1501,6 @@ int f2_read_cancellable(F2_VOLUME *v, const F2_NODE *node, uint64_t offset, uint
             offset += take;
             continue;
         }
-        /* Compression-enabled files can contain ordinary and sparse clusters. */
-        if (first != page)
-            status = address_for_page(v, node, inode_version, cached, page, &block);
-        if (status != F2_OK)
-            return status;
-
         /* Only merge complete pages of ordinary files. Physical adjacency
          * alone never establishes ownership, even within one direct node. */
         uint32_t count = 1;

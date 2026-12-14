@@ -53,7 +53,7 @@
 | 12 | xattr·ACL·소유권, 하드 링크, 심볼릭 링크, casefold | 부분. [`user.*` 확장 속성 조회, 하드 링크의 파일 ID·공유 모드, 볼륨 내부 심볼릭 링크, `+F` 디렉터리의 Unicode 12.1 이름 조회](../../native/tests/HyperV.md)를 검증했다. 하드 링크 전체 이름 열거, Linux 권한 적용, 암호화된 이름 조회는 미지원 |
 | 13 | 특수 RO, packed SSA, 큰 페이지, 다중 장치·존 | 부분. [Linux 7.3.8 특수 RO 이미지](../../tests/fixtures/readonly-7.3.8.txt)는 SSA가 없고 main 영역이 72 GiB 이하인 경우 지원한다. [파서 시험](../../native/tests/test_readonly.py)에서 중복·누락 주소와 간접·이중 간접 트리를 검사했다. [16 KiB packed SSA](../../native/tests/test_packed.py)의 4개 슬롯을 검증했다. 16 KiB 일반 SSA, 다중 장치·존은 미지원 |
 | 14 | LZO, LZ4, Zstd, LZO-RLE | 네 가지 형식의 읽기를 [Windows 게스트](../../native/tests/HyperV.md)에서 확인. [miniLZO 2.10과 RLE 확장](../../native/vendor/minilzo/README.md), [LZ4 v1.11.1](../../native/vendor/lz4/README.md), [Zstd v1.6.0](../../native/vendor/zstd/README.md)을 사용한다. 4 KiB 볼륨에서 최대 1 MiB, [16 KiB 볼륨](../../tests/fixtures/wide-7.3.8.txt)에서 최대 4 MiB 클러스터를 읽는다. LZ4HC와 일반 구간 혼합, 선택적 체크섬도 지원한다. 압축 쓰기는 미지원 |
-| 15 | fs-verity, fscrypt | 부분. 비압축·비암호화 파일의 [fs-verity v1 검증](../../native/README.md#fs-verity)을 구현했다. [16 KiB 시험](../../native/tests/test_wide.py)에서 1·2·4·8·16 KiB 검증 블록을 확인했다. 내장 서명 확인, 압축과 verity를 함께 쓴 파일, fscrypt는 미지원 |
+| 15 | fs-verity, fscrypt | 부분. [fs-verity v1 검증](../../native/README.md#fs-verity)은 압축 파일에도 적용한다. [4 KiB·16 KiB 시험](../../native/tests/test_combined.py)에서 압축 해제 후 1·2·4·8·16 KiB 단위로 검증했다. 내장 서명과 fscrypt는 미지원 |
 | 16 | 비정상 종료의 읽기 전용 복구 뷰 | 미구현. 메모리 안에서만 복구하고 Linux 기준 결과와 대조 |
 | 별도 | 파일 생성·변경, 할당, 체크포인트 저장, GC, TRIM, 크기 변경, 원자 쓰기 | 읽기 전용 범위에서 실행하지 않는다. Linux 작동 원리는 모듈 문서에서 분류 |
 

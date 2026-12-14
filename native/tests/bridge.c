@@ -21,20 +21,22 @@ static int hash_test(void *context, uint32_t digest_bytes, const uint8_t *data,
 typedef struct {
     F2_VOLUME fs;
     F2_SCRATCH scratch;
-    uint8_t *buffer;
-    uint32_t bytes, limit;
+    uint8_t *buffer[F2_WORK_COUNT];
+    uint32_t bytes[F2_WORK_COUNT], limit;
 } TEST_VOLUME;
 
-static uint8_t *reserve_test(void *context, uint32_t size)
+static uint8_t *reserve_test(void *context, unsigned slot, uint32_t size)
 {
     TEST_VOLUME *v = context;
-    if (!size || size > v->limit || size > F2_WORKSPACE_LIMIT) return NULL;
-    if (size > v->bytes) {
-        free(v->buffer);
-        v->buffer = malloc(size);
-        v->bytes = v->buffer ? size : 0;
+    if (!size || slot >= F2_WORK_COUNT) return NULL;
+    uint32_t other = v->bytes[slot == F2_WORK_MAIN ? F2_WORK_PROOF : F2_WORK_MAIN];
+    if (other > v->limit || size > v->limit - other || size > F2_WORKSPACE_LIMIT - other) return NULL;
+    if (size > v->bytes[slot]) {
+        free(v->buffer[slot]);
+        v->buffer[slot] = malloc(size);
+        v->bytes[slot] = v->buffer[slot] ? size : 0;
     }
-    return v->buffer;
+    return v->buffer[slot];
 }
 
 TEST_API void workspace_limit(F2_VOLUME *volume, uint32_t limit)
@@ -54,7 +56,8 @@ TEST_API int mount_image(F2_VOLUME *volume, F2_READ_BLOCK read_block, uint64_t b
 
 TEST_API uint32_t workspace_bytes(F2_VOLUME *volume)
 {
-    return ((TEST_VOLUME *)volume)->bytes;
+    TEST_VOLUME *v = (TEST_VOLUME *)volume;
+    return v->bytes[F2_WORK_MAIN] + v->bytes[F2_WORK_PROOF];
 }
 
 TEST_API void set_read_blocks(F2_VOLUME *volume, F2_READ_BLOCKS callback)
@@ -69,7 +72,10 @@ TEST_API F2_VOLUME *new_volume(void)
 
 TEST_API void delete_volume(F2_VOLUME *volume)
 {
-    if (volume) free(((TEST_VOLUME *)volume)->buffer);
+    if (volume) {
+        for (unsigned i = 0; i < F2_WORK_COUNT; ++i)
+            free(((TEST_VOLUME *)volume)->buffer[i]);
+    }
     free(volume);
 }
 

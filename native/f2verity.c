@@ -24,12 +24,13 @@ static int zeroes(const uint8_t *p, uint32_t n)
     return 1;
 }
 
-/* The shared workspace may have held a decoded compression cluster, even
- * when no growth is needed. Invalidate its key before reusing any byte. */
-static uint8_t *workspace(F2_VOLUME *v, uint32_t size)
+/* Decompression can happen during any data or metadata fetch. Keep
+ * the verifier's pages stable and scope decoded hits to this operation. */
+static uint8_t *workspace(F2_VOLUME *v, const F2_NODE *node, uint32_t size)
 {
     v->decoded = NULL;
-    return v->reserve ? v->reserve(v->context, size) : NULL;
+    unsigned slot = node->cluster_pages ? F2_WORK_PROOF : F2_WORK_MAIN;
+    return v->reserve ? v->reserve(v->context, slot, size) : NULL;
 }
 
 /* The private F2FS attribute 11:"v" identifies the descriptor, not the
@@ -83,15 +84,15 @@ int f2_open_verity(F2_VOLUME *v, const F2_NODE *node, F2_VERITY *proof)
 {
     memset(proof, 0, sizeof(*proof));
     if (!node->verity || node->unsupported || node->kind != F2_FILE ||
-        node->inline_data || node->cluster_pages || !v->hash) return F2_UNSUPPORTED;
+        node->inline_data || !v->hash) return F2_UNSUPPORTED;
 
-    uint8_t *raw = workspace(v, F2_XATTR_MAX);
+    uint8_t *raw = workspace(v, node, F2_XATTR_MAX);
     if (!raw) return F2_NO_MEMORY;
     uint64_t pos;
     uint32_t size;
     int status = location(v, node, raw, &pos, &size);
     if (status != F2_OK) return status;
-    status = f2_verity_page(v, node, pos / v->block_size, raw, 1);
+    status = f2_verity_page(v, node, pos / v->block_size, raw, 1, NULL);
     if (status != F2_OK) return status;
 
     /* location() requires 1 KiB alignment, so the 256-byte descriptor
@@ -165,7 +166,7 @@ static int verify_path(F2_VOLUME *v, const F2_NODE *node, const F2_VERITY *proof
         const uint8_t *entry = block + pos % v->block_size;
         if (work->index[level] != index) {
             if (cancel && *cancel) return F2_CANCELLED;
-            int status = f2_verity_page(v, node, pos / v->block_size, block, 1);
+            int status = f2_verity_page(v, node, pos / v->block_size, block, 1, cancel);
             if (status != F2_OK) return status;
             status = verify_block(v, proof, work, entry, expected);
             if (status != F2_OK) return status;
@@ -195,7 +196,7 @@ int f2_read_verified(F2_VOLUME *v, const F2_NODE *node, const F2_VERITY *proof,
 
     VERIFY_READ work;
     uint32_t page_size = v->block_size;
-    work.data = workspace(v, (1 + proof->levels) * page_size + proof->bytes + MAX_PREFIX);
+    work.data = workspace(v, node, (1 + proof->levels) * page_size + proof->bytes + MAX_PREFIX);
     if (!work.data) return F2_NO_MEMORY;
     work.input = work.data + page_size;
     work.tree = work.input + proof->bytes + MAX_PREFIX;
@@ -213,7 +214,7 @@ int f2_read_verified(F2_VOLUME *v, const F2_NODE *node, const F2_VERITY *proof,
         uint64_t page = offset / page_size;
         if (page != loaded) {
             if (cancel && *cancel) return F2_CANCELLED;
-            status = f2_verity_page(v, node, page, work.data, 0);
+            status = f2_verity_page(v, node, page, work.data, 0, cancel);
             if (status != F2_OK) return status;
             uint64_t valid = node->size - page * page_size;
             if (valid < page_size) memset(work.data + valid, 0, page_size - (uint32_t)valid);

@@ -254,6 +254,16 @@ WIDE = DiskLayout(
     UUID("30001b6d-de79-46e2-9b3c-012f37f5ce5d"),
     GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
 )
+COMBINED = DiskLayout(
+    "combined-7.3.8",
+    Fixture(FIXTURES / "combined-7.3.8.img.gz",
+            "9429b6f3157915a21cc6834d0ec72bc090e263ad2c42ffc1dabc5c11168e15d3",
+            "F2FS Compression and Verity"),
+    UUID("6f223b27-f9f4-400c-894c-88dfe5786163"),
+    UUID("8019b342-b03d-43dc-bae6-0b946d2d73be"),
+    UUID("acc4b845-874a-4d08-b59c-375170964231"),
+    GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
+)
 LINKS_READ_ONLY = DiskLayout(
     "links-7.3.8",
     Fixture(FIXTURES / "links-7.3.8.img.gz",
@@ -482,6 +492,8 @@ def main():
                          help="Create a 256 MiB F2FS packed SSA test partition with 16 KiB blocks.")
     options.add_argument("--wide", dest="layout", action="store_const", const=WIDE,
                          help="Create a 16 KiB F2FS volume with compressed and fs-verity files.")
+    options.add_argument("--combined", dest="layout", action="store_const", const=COMBINED,
+                         help="Create a 16 KiB F2FS volume with fs-verity on compressed files.")
     options.add_argument("--links", dest="layout", action="store_const", const=LINKS_READ_ONLY,
                          help="Create a read-only Linux 7.3.8 disk with hard and symbolic links.")
     options.add_argument("--lz4", dest="layout", action="store_const", const=LZ4_READ_ONLY,
@@ -503,7 +515,7 @@ def main():
     parser.set_defaults(layout=READ_ONLY)
     args = parser.parse_args()
     layout = args.layout
-    if layout in (PACKED_SSA, WIDE):
+    if layout in (PACKED_SSA, WIDE, COMBINED):
         # The larger fixtures require 63 sectors per track under the VHD CHS rules.
         configure_geometry(256 * MIB, 63)
     else:
