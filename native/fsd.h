@@ -1,0 +1,71 @@
+#pragma once
+#include <ntifs.h>
+#include <ntdddisk.h>
+#include <ntddstor.h>
+#include "f2core.h"
+
+#define F2_TAG 'oR2F'
+#define F2_NAME_MAX 255
+#define F2_PATH_BYTES 32760u
+typedef struct _F2_FCB {
+    FSRTL_ADVANCED_FCB_HEADER Header;
+    FAST_MUTEX Mutex;
+    SECTION_OBJECT_POINTERS Sections;
+    ERESOURCE Resource;
+    ERESOURCE Paging;
+    LIST_ENTRY Link;
+    SHARE_ACCESS Share;
+    ULONG References;
+    F2_NODE Node;
+} F2_FCB;
+
+typedef struct _F2_CCB {
+    F2_FCB *Fcb;
+    BOOLEAN Volume;
+    BOOLEAN Cleaned;
+    BOOLEAN FirstQuery;
+    UNICODE_STRING Name; /* owned full path with leading slash; empty for raw volume */
+    UNICODE_STRING Pattern; /* owned, or empty for match-all */
+    uint64_t Cursor;
+    ACCESS_MASK Access;
+} F2_CCB;
+
+typedef struct _F2_VCB {
+    PDEVICE_OBJECT Target;
+    PVPB Vpb;
+    PVOID Bounce;
+    ERESOURCE Gate;
+    LIST_ENTRY Files;
+    ULONG Handles;
+    BOOLEAN Dismounted;
+    BOOLEAN Removing;
+    PFILE_OBJECT LockOwner;
+    NTSTATUS IoStatus;
+    EX_RUNDOWN_REF Lifetime;
+    PIO_WORKITEM RetireWork;
+    KTIMER RetireTimer;
+    KDPC RetireDpc;
+    PVPB Spare;
+    ULONGLONG Capacity;
+    BOOLEAN Verifying;
+    BOOLEAN Retiring;
+    F2_VOLUME Fs;
+} F2_VCB;
+
+/* Dispatch serializes file operations using Vcb->Gate. Mount is private,
+ * teardown is deferred. Use only the supplied mapped buffers for output. */
+NTSTATUS F2Status(F2_VCB *v, int code);
+NTSTATUS F2Mount(PDRIVER_OBJECT driver, PIO_STACK_LOCATION stack);
+NTSTATUS F2Verify(F2_VCB *v, PVPB vpb);
+VOID F2Detach(F2_VCB *v);
+VOID F2ScheduleRetirement(F2_VCB *v);
+NTSTATUS F2Open(F2_VCB *v, PIO_STACK_LOCATION stack);
+VOID F2ReleaseFile(F2_VCB *v, PFILE_OBJECT file, BOOLEAN close);
+VOID F2Unlock(F2_VCB *v);
+NTSTATUS F2DecodeName(const F2_ENTRY *entry, UNICODE_STRING *name); /* caller supplies buffer */
+NTSTATUS F2QueryFile(F2_VCB *v, F2_CCB *ccb, PFILE_OBJECT file, FILE_INFORMATION_CLASS type,
+                     PVOID buffer, ULONG size, PULONG_PTR written);
+NTSTATUS F2QueryVolume(F2_VCB *v, FS_INFORMATION_CLASS type, PVOID buffer, ULONG size,
+                       PULONG_PTR written);
+NTSTATUS F2QueryDirectory(F2_VCB *v, F2_CCB *ccb, PIO_STACK_LOCATION stack,
+                          PVOID buffer, ULONG size, PULONG_PTR written);

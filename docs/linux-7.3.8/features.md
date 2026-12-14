@@ -1,0 +1,91 @@
+# Linux 7.3.8 F2FS 기능별 판정표
+
+[전체 순서와 검증 현황](README.md) · [구조별 필드](disk.md) · [런타임 구현](runtime.md) · [Linux 인터페이스](interfaces.md)
+
+표는 Windows 네이티브 드라이버를 대상으로 한다. **허용**은 기능 비트가 켜져 있어도 볼륨을 읽을 수 있다는 뜻이다. **처리**는 해당 형식의 해석이나 검증까지 수행한다. **거부**는 볼륨 전체 또는 개별 inode를 열지 않는다는 뜻이다. 허용한 기능 중 실제 표본이 없는 것은 별도로 표시했다. Linux에서 활성화할 수 있는 기능과 개별 파일에 실제로 적용된 기능은 다르다.
+
+## 슈퍼블록의 기능 비트 17개
+
+원본은 [fs/f2fs/f2fs.h의 F2FS_FEATURE_*](https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/fs/f2fs/f2fs.h?h=v7.3.8#n273)다. 필드는 슈퍼블록 내부의 +2180에 있다. 아래 값은 16진수다.
+
+| ID | 비트 | 이름 | Linux에서의 의미 | Windows 읽기 경로와 검증 |
+|---|---|---|---|---|
+| S01 | 00001 | ENCRYPT | fscrypt의 이름·내용 암호화 | 볼륨 허용. 암호화 inode 거부. 키 관리·복호화 미구현 |
+| S02 | 00002 | BLKZONED | 존 순차 쓰기 제약과 용량 차이 | 볼륨 거부. 장치 및 zone 기하 검증 필요 |
+| S03 | 00004 | ATOMIC_WRITE | 파일 단위 원자 갱신 | 볼륨 허용. 확정된 데이터만 읽고 트랜잭션 생성은 제외 |
+| S04 | 00008 | EXTRA_ATTR | inode 주소 영역 앞부분에 추가 필드 | 처리. 4바이트 단위 오프셋을 modern과 journal에서 검증 |
+| S05 | 00010 | PRJQUOTA | 파일별 프로젝트 ID와 할당량 | 허용. ID 및 한도는 Windows로 변환하지 않음 |
+| S06 | 00020 | INODE_CHKSUM | UUID, inode 번호 및 세대를 포함한 inode CRC | 처리. 정상 및 CRC 변조 검증 |
+| S07 | 00040 | FLEXIBLE_INLINE_XATTR | inode별 인라인 xattr 공간 | 처리. 실제 데이터의 시작·끝을 계산. 속성 값 자체의 조회는 미구현 |
+| S08 | 00080 | QUOTA_INO | 할당량을 숨은 inode에 저장 | 허용. 할당량 파일 관리 제외 |
+| S09 | 00100 | INODE_CRTIME | 생성 시각 확장 | 처리. 생성 시각이 없으면 메타데이터 변경 시각으로 대체. 현재 초 단위 |
+| S10 | 00200 | LOST_FOUND | 복구용 디렉터리 | 허용. 기존 항목 열거만 가능. 고아 파일 복구 제외 |
+| S11 | 00400 | VERITY | 파일 끝 너머의 Merkle 트리 및 검증 설명자 | 볼륨 허용. 적용된 inode는 거부하며 CRC가 유효한 변조 표본으로 차단 확인. Merkle 검증 미구현 |
+| S12 | 00800 | SB_CHKSUM | 슈퍼블록 CRC | 처리. 정상 복사본을 선택하며 두 사본 손상 시 거부 |
+| S13 | 01000 | CASEFOLD | 디렉터리별 Unicode 정규화·대소문자 무시 | 부분. Windows 비교와 원래 표기 우선 탐색. Linux 정규화 동등성 미구현 |
+| S14 | 02000 | COMPRESSION | 클러스터 단위 압축 | 볼륨 허용. 압축 표시가 있는 일반 파일은 거부. 네 코덱 미구현 |
+| S15 | 04000 | RO | 읽기 전용으로 제작한 특수 레이아웃 | 현재 볼륨 거부. 일반 볼륨을 Windows에서 읽기 전용으로 여는 동작과 구별 |
+| S16 | 08000 | DEVICE_ALIAS | 하나의 inode에 별도 장치를 연결 | 볼륨 거부. 장치별 주소·경계·동일성 검증 필요 |
+| S17 | 10000 | PACKED_SSA | 한 블록에 여러 4 KiB 요약을 배치 가능 | 현재 볼륨 거부. 4 KiB 동등 배치와 큰 페이지 배치를 따로 검증할 것 |
+
+S04·S06·S07·S09·S12 조합은 테스트 이미지의 0x968이다. 모르는 비트는 마운트를 거부한다. [특수 RO의 기하 검사](https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/fs/f2fs/super.c?h=v7.3.8#n4294), [요약 크기 산식](https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/fs/f2fs/super.c?h=v7.3.8#n4498), [추가 필드의 의존성](https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/fs/f2fs/inode.c?h=v7.3.8#n341)을 함께 확인한다.
+
+## 체크포인트 플래그 15개
+
+[원본 CP_*_FLAG](https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/include/linux/f2fs_fs.h?h=v7.3.8#n169). 두 팩의 첫 블록과 마지막 블록을 각각 검증한 후 최신 유효 세대를 고른다. CRC가 유효하더라도 현재 정책에 맞지 않는 최신 팩이면 임의로 과거 세대로 되돌리지 않는다.
+
+| 비트 | CP 이름 | 의미와 읽기 정책 |
+|---|---|---|
+| 0001 | UMOUNT | 정상 언마운트. 네이티브 드라이버의 필수 조건 |
+| 0002 | ORPHAN_PRESENT | 고아 목록이 존재. 복구가 필요하므로 거부 |
+| 0004 | COMPACT_SUM | 요약 앞쪽에 저널을 연속 배치. 일반 요약과 분리 처리 |
+| 0008 | ERROR | 체크포인트 오류. 거부 |
+| 0010 | FSCK | 검사 필요. 거부 |
+| 0020 | FASTBOOT | 빠른 부팅용 노드 요약. UMOUNT를 대체하지 않음 |
+| 0040 | CRC_RECOVERY | 롤포워드용 CRC 규칙. 롤포워드 미실행 |
+| 0080 | NAT_BITS | 비어 있거나 꽉 찬 NAT 블록의 가속 정보. 주소 선택 비트맵과 별개. 가속 생략 |
+| 0100 | TRIMMED | 미사용 공간 정리 완료. 읽기에 영향 없음 |
+| 0200 | NOCRC_RECOVERY | 복구용 CRC 생략 모드. 체크포인트 자체 CRC는 검사 |
+| 0400 | LARGE_NAT_BITMAP | CRC를 192로 옮기고 +196부터 NAT와 SIT를 배치. 코드 경로 있음, 전용 실이미지 필요 |
+| 0800 | QUOTA_NEED_FSCK | 할당량 검사 필요. 보수적으로 거부 |
+| 1000 | DISABLED | 체크포인트 비활성. 거부 |
+| 2000 | DISABLED_QUICK | 빠른 비활성화 상태. 거부 |
+| 4000 | RESIZEFS | 크기 조정 중. 거부 |
+
+위 목록에 없는 체크포인트 비트가 설정되면 거부한다.
+
+## inode, 노드 및 블록의 구분자
+
+[인라인 플래그](https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/include/linux/f2fs_fs.h?h=v7.3.8#n284), [i_advise](https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/fs/f2fs/f2fs.h?h=v7.3.8#n868), [i_flags](https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/fs/f2fs/f2fs.h?h=v7.3.8#n3366)를 구분한다. 같은 숫자가 필드마다 다른 뜻이다.
+
+| 비트 | i_inline | i_advise |
+|---|---|---|
+| 01 | INLINE_XATTR · 내부 xattr 공간 | COLD · 저빈도 갱신 힌트 |
+| 02 | INLINE_DATA · inode 내부 데이터 | LOST_PINO · 상위 inode 정보 재확인 필요 |
+| 04 | INLINE_DENTRY · inode 내부 디렉터리 | ENCRYPT · 암호화 적용 |
+| 08 | DATA_EXIST · 인라인 데이터 존재 표시 | ENC_NAME · 이름 암호화 표시 |
+| 10 | INLINE_DOTS · 이전 형식의 암시적 점 항목 | KEEP_SIZE · 할당 후 기존 파일 길이 유지 |
+| 20 | EXTRA_ATTR · 추가 필드 길이 사용 | HOT · 고빈도 갱신 힌트 |
+| 40 | PIN_FILE · GC 이동 제한 | VERITY · 검증 필요 |
+| 80 | COMPRESS_RELEASED · 압축 예약 블록 반환 | TRUNC · 잘라내기 상태 |
+
+| i_flags 값 | 이름 | 기능 |
+|---|---|---|
+| 00000004 | COMPR | 압축 적용 또는 디렉터리 상속 정책 |
+| 00000008 | SYNC | 동기 갱신 |
+| 00000010 | IMMUTABLE | 변경 금지 |
+| 00000020 | APPEND | 추가 쓰기만 허용 |
+| 00000040 | NODUMP | 덤프 제외 |
+| 00000080 | NOATIME | 접근 시간 갱신 생략 |
+| 00000400 | NOCOMP | 압축 제외 |
+| 00001000 | INDEX | 해시 디렉터리 |
+| 00010000 | DIRSYNC | 디렉터리 변경 동기화 |
+| 20000000 | PROJINHERIT | 프로젝트 ID 상속 |
+| 40000000 | CASEFOLD | 유니코드 이름 비교 정책 |
+| 80000000 | DEVICE_ALIAS | 장치 별칭 파일 |
+
+- 데이터 주소 0은 구멍, 0xFFFFFFFF는 미기록 예약, 0xFFFFFFFE는 압축 클러스터 표시다. 앞의 둘은 0을 반환한다. 마지막은 해제기 없이 반환하지 않는다.
+- 노드 푸터 flag 하위 3비트는 cold, fsync, dentry 순서다. 나머지는 노드 트리 내 오프셋이다. 읽을 때 노드 번호·소유 inode·트리 위치를 대조한다.
+- SIT의 vblocks는 하위 10비트가 유효 블록 수, 상위 6비트가 종류다. NAT/SIT 버전 비트맵은 높은 비트부터, 디렉터리 할당 비트맵은 낮은 비트부터 해석한다.
+- 확장 속성 이름 공간은 [xattr.h](https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/fs/f2fs/xattr.h?h=v7.3.8#n26)의 USER(1), POSIX_ACL_ACCESS(2), POSIX_ACL_DEFAULT(3), TRUSTED(4), LUSTRE(5), SECURITY(6), ADVISE(7), ENCRYPTION(9), VERITY(11)다. 이름 공간이 존재해도 Windows 보안 설명자로 자동 변환되지는 않는다.
+- [압축 알고리즘](https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/fs/f2fs/f2fs.h?h=v7.3.8#n1641)은 LZO(0), LZ4(1), ZSTD(2), LZORLE(3)다. 클러스터의 페이지 수는 2의 i_log_cluster_size승이며 i_compress_flag의 비트 0은 체크섬, 상위 8비트는 수준이다.

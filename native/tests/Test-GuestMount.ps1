@@ -1,0 +1,73 @@
+# Run only in the test VM. The fixture is selected by its GPT identity, never by disk number alone.
+[CmdletBinding(DefaultParameterSetName='Standard')]
+param(
+    [Parameter(Mandatory)][guid]$VMId,
+    [string]$Letter = 'R',
+    [Parameter(ParameterSetName='Control')][switch]$WritableBacking,
+    [Parameter(ParameterSetName='Sample')][switch]$Sample
+)
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version 2
+if ($Letter -cnotmatch '^[D-Z]$') { throw 'Use a single uppercase drive letter from D through Z.' }
+$guest = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Virtual Machine\Guest\Parameters'
+if (!$VMId -or $VMId -eq [guid]::Empty -or [guid]$guest.VirtualMachineId -ne $VMId) { throw 'Wrong guest.' }
+if ((Get-CimInstance Win32_SystemDriver -Filter "Name='F2fsRo'").State -ne 'Running') { throw 'F2fsRo is not running.' }
+$diskId = [guid]'28b3f4d5-fc78-4d7a-8a5f-7c4283f90de5'
+$partId = [guid]'cb075c11-9f57-44bb-8f53-c0aa7f6c204c'
+$writeProbe = 'tiny.txt'
+if ($Sample) {
+    $diskId = [guid]'3efb2aea-86ba-4dfa-8d96-79820e817e64'
+    $partId = [guid]'f71410c5-68c4-4ef2-b301-d3334604176c'
+    $writeProbe = 'hello.txt'
+} elseif ($WritableBacking) {
+    $diskId = [guid]'09f9339e-0e98-49c0-af3d-ff80e7fce1bb'
+    $partId = [guid]'96c310cc-2cfb-401c-85b4-e953d30ffe08'
+}
+$disk = @(Get-Disk | Where-Object { $_.PartitionStyle -eq 'GPT' -and $_.Guid -and
+    [guid]$_.Guid -eq $diskId })
+if ($disk.Count -ne 1 -or $disk[0].IsBoot -or $disk[0].IsSystem -or $disk[0].Size -ne 136339456) {
+    throw 'The expected disposable GPT test disk was not found.'
+}
+$part = @(Get-Partition -DiskNumber $disk[0].Number | Where-Object {
+    $_.Guid -and [guid]$_.Guid -eq $partId
+})
+if ($part.Count -ne 1 -or $part[0].Offset -ne 1048576 -or $part[0].Size -ne 134217728 -or
+    $part[0].IsReadOnly -ne (!$WritableBacking) -or ($WritableBacking -and $disk[0].IsReadOnly) -or
+    $part[0].IsSystem -or $part[0].IsBoot) {
+    throw 'Wrong partition identity, offset, length or read-only status.'
+}
+$part = $part[0]
+$root = $Letter + ':\'
+if ($part.DriveLetter -ne $Letter) {
+    if ([int]$part.DriveLetter -ne 0) { throw 'Fixture already has another drive letter.' }
+    if ([IO.Directory]::GetLogicalDrives() -contains $root -or (Get-PSDrive -Name $Letter -ErrorAction SilentlyContinue)) {
+        throw 'Requested drive letter already in use.'
+    }
+    Add-PartitionAccessPath -InputObject $part -AccessPath $root -ErrorAction Stop
+}
+$check = Get-Partition -DriveLetter $Letter
+if ([guid]$check.Guid -ne [guid]$part.Guid -or $check.DiskNumber -ne $part.DiskNumber) { throw 'Drive mapping changed.' }
+$drive = [IO.DriveInfo]::new($root)
+if ($drive.DriveFormat -cne 'F2FS') { throw ('Unexpected filesystem: ' + $drive.DriveFormat) }
+# Request write access on an existing file only. No creation, truncation, deletion or actual write.
+$stream = $null
+$refused = 0
+try {
+    $stream = [IO.File]::Open(($root+$writeProbe), [IO.FileMode]::Open, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite)
+} catch {
+    $code = $_.Exception.GetBaseException().HResult -band 65535
+    if ($code -notin 5,19) { throw }
+    $refused = $code
+} finally {
+    if ($stream) { $stream.Dispose() }
+}
+if (!$refused) { throw 'Unexpectedly granted write access.' }
+[pscustomobject]@{
+    Root = $root
+    FileSystem = $drive.DriveFormat
+    Label = $drive.VolumeLabel
+    PartitionGuid = $part.Guid
+    DiskReadOnly = $disk[0].IsReadOnly
+    PartitionReadOnly = $part.IsReadOnly
+    WriteOpenDeniedWin32 = $refused
+}

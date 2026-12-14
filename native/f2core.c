@@ -1,0 +1,901 @@
+#include "f2core.h"
+#include <string.h>
+
+/* On-disk offsets follow include/linux/f2fs_fs.h. All reads are byte based
+ * because the packed structures contain unaligned little-endian fields. */
+#define SUPER_MAGIC 0xf2f52010u
+#define SUPER_OFFSET 1024u
+#define SUPER_CRC 3068u
+#define BLOCKS_PER_SEGMENT 512u
+#define CP_CUR_DATA_SEG 84u
+#define CP_CUR_DATA_OFF 116u
+#define CP_FLAGS 132u
+#define CP_BLOCKS 136u
+#define CP_SUMMARY 140u
+#define CP_SIT_BYTES 156u
+#define CP_NAT_BYTES 160u
+#define CP_CRC 164u
+#define CP_ALLOC_TYPE 176u
+#define CP_BITMAP 192u
+#define CP_UNMOUNT 0x0001u
+#define CP_ORPHANS 0x0002u
+#define CP_COMPACT 0x0004u
+#define CP_NAT_BITS 0x0080u
+#define CP_UNKNOWN 0xffff8000u
+#define CP_INVALID (CP_ORPHANS | 0x0008u | 0x0010u | 0x0800u | 0x1000u | 0x2000u | 0x4000u | CP_UNKNOWN)
+#define CP_LARGE_NAT_BITMAP 0x0400u
+#define DATA_SUMMARIES 3u
+#define NODE_SUMMARIES 3u
+#define ALLOC_LFS 0u
+#define ALLOC_SSR 1u
+#define NAT_RECORD_SIZE 9u
+#define NAT_PER_BLOCK (F2_BLOCK / NAT_RECORD_SIZE)
+#define JOURNAL_RECORD_SIZE 13u
+#define SIT_MAP_BYTES (BLOCKS_PER_SEGMENT / 8u)
+#define SIT_RECORD_SIZE (2u + SIT_MAP_BYTES + 8u)
+#define SIT_PER_BLOCK (F2_BLOCK / SIT_RECORD_SIZE)
+#define SIT_JOURNAL_RECORD_SIZE (4u + SIT_RECORD_SIZE)
+#define SIT_TYPE_SHIFT 10u
+#define SIT_COUNT_MASK ((1u << SIT_TYPE_SHIFT) - 1)
+#define SUMMARY_ENTRY_SIZE 7u
+#define SUMMARY_ENTRIES_SIZE (BLOCKS_PER_SEGMENT * SUMMARY_ENTRY_SIZE)
+#define SUMMARY_FOOTER (F2_BLOCK - 5u)
+#define SUMMARY_TYPE_DATA 0u
+#define JOURNAL_SIZE (SUMMARY_FOOTER - SUMMARY_ENTRIES_SIZE)
+#define COMPACT_START (2u * JOURNAL_SIZE)
+#define COMPACT_FIRST_COUNT ((SUMMARY_FOOTER - COMPACT_START) / SUMMARY_ENTRY_SIZE)
+#define COMPACT_REST_COUNT (SUMMARY_FOOTER / SUMMARY_ENTRY_SIZE)
+#define INODE_ADDR_START 360u
+#define NODE_FOOTER (F2_BLOCK - 24u)
+#define INODE_NIDS (NODE_FOOTER - 20u)
+#define INODE_MIN_EXTRA 4u
+#define INODE_MAX_EXTRA 36u
+#define INODE_MIN_XATTR_WORDS 6u
+#define INODE_MAX_XATTR_WORDS ((INODE_NIDS - INODE_ADDR_START - INODE_MAX_EXTRA - 4u - 40u) / 4u)
+#define INODE_FLAG_EXTRA 0x20u
+#define INODE_ADVICE_ENCRYPTED 0x04u
+#define INODE_ADVICE_VERITY 0x40u
+#define FEATURE_EXTRA_ATTR 0x0008u
+#define FEATURE_EXTRA_DEPENDENTS (0x0010u | 0x0020u | 0x0040u | 0x0100u | 0x2000u)
+#define FEATURE_FLEX_XATTR 0x0040u
+#define POINTERS (NODE_FOOTER / 4u)
+#define INDIRECT ((uint64_t)POINTERS * POINTERS)
+#define INDIRECT_MAX (INDIRECT * POINTERS)
+#define DIRENT_SIZE 11u
+#define NAME_SLOT 8u
+#define DIR_SLOT_COUNT(n) ((n) * 8u / ((DIRENT_SIZE + NAME_SLOT) * 8u + 1u))
+#define DIR_MAX_BYTES (UINT64_C(256) * 1024u * 1024u)
+
+enum {
+    INODE_PAGE, NAT_PAGE, NODE_PAGE, PAYLOAD_PAGE,
+    CP_FIRST_PAGE, CP_SECOND_PAGE, CP_OTHER_PAGE, NAT_BITMAP_PAGE,
+    SIT_PAGE, SIT_BITMAP_PAGE, DATA_SUMMARY_PAGE
+};
+
+_Static_assert(sizeof(F2_VOLUME) <= 55u * 1024u, "volume storage exceeds budget");
+_Static_assert(sizeof(((F2_VOLUME *)0)->sit_journal[0].record) == SIT_RECORD_SIZE,
+    "wrong SIT journal record storage");
+
+static uint16_t le16(const uint8_t *p)
+{
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
+static uint32_t le32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+        ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static uint64_t le64(const uint8_t *p)
+{
+    return le32(p) | ((uint64_t)le32(p + 4) << 32);
+}
+
+static int64_t timestamp(const uint8_t *p)
+{
+    uint64_t raw = le64(p);
+    return raw <= INT64_MAX ? (int64_t)raw : -1 - (int64_t)(UINT64_MAX - raw);
+}
+
+static uint32_t crc32(uint32_t crc, const uint8_t *p, uint32_t size)
+{
+    static const uint32_t table[16] = {
+        0x00000000u, 0x1db71064u, 0x3b6e20c8u, 0x26d930acu,
+        0x76dc4190u, 0x6b6b51f4u, 0x4db26158u, 0x5005713cu,
+        0xedb88320u, 0xf00f9344u, 0xd6d6a3e8u, 0xcb61b38cu,
+        0x9b64c2b0u, 0x86d3d2d4u, 0xa00ae278u, 0xbdbdf21cu
+    };
+    for (uint32_t i = 0; i < size; ++i) {
+        crc ^= p[i];
+        crc = (crc >> 4) ^ table[crc & 15];
+        crc = (crc >> 4) ^ table[crc & 15];
+    }
+    return crc;
+}
+
+static int load_page(F2_VOLUME *v, uint32_t address, unsigned slot)
+{
+    uint32_t valid = 1u << slot;
+    if ((uint64_t)address >= v->bytes / F2_BLOCK)
+        return F2_BAD;
+    if ((v->scratch_valid & valid) != 0 && v->scratch_address[slot] == address)
+        return F2_OK;
+
+    v->scratch_valid &= ~valid;
+    if (v->read_block(v->context, address, v->scratch[slot]) != F2_OK)
+        return F2_IO;
+    v->scratch_address[slot] = address;
+    v->scratch_valid |= valid;
+    return F2_OK;
+}
+
+static int is_main(const F2_VOLUME *v, uint32_t address)
+{
+    return address >= v->main_blk && (uint64_t)address < v->main_end && address < UINT32_MAX - 1u;
+}
+
+static int msb_bit(const uint8_t *bitmap, uint32_t bit)
+{
+    return (bitmap[bit / 8] & (0x80u >> (bit % 8))) != 0;
+}
+
+static uint32_t main_segments(const F2_VOLUME *v)
+{
+    return (uint32_t)((v->main_end - v->main_blk) / BLOCKS_PER_SEGMENT);
+}
+
+static int valid_sit_record(const uint8_t *entry)
+{
+    uint32_t encoded = le16(entry);
+    uint32_t count = encoded & SIT_COUNT_MASK;
+    uint32_t type = encoded >> SIT_TYPE_SHIFT;
+    if (count > BLOCKS_PER_SEGMENT || type >= DATA_SUMMARIES + NODE_SUMMARIES)
+        return 0;
+
+    uint32_t present = 0;
+    for (unsigned i = 0; i < SIT_MAP_BYTES; ++i) {
+        unsigned bits = entry[2 + i];
+        /* Count set bits in a byte without platform-specific instructions. */
+        bits -= (bits >> 1) & 0x55u;
+        bits = (bits & 0x33u) + ((bits >> 2) & 0x33u);
+        present += (bits + (bits >> 4)) & 0x0fu;
+    }
+    return count == present;
+}
+
+static int bitmap_selects_second(F2_VOLUME *v, uint32_t start, uint32_t bit,
+    unsigned slot, int *second)
+{
+    uint32_t position = start + bit / 8;
+    int status = load_page(v, v->checkpoint_block + position / F2_BLOCK, slot);
+    if (status != F2_OK)
+        return status;
+    *second = msb_bit(v->scratch[slot] + position % F2_BLOCK, bit % 8);
+    return F2_OK;
+}
+
+static int check_live_block(F2_VOLUME *v, uint32_t address, int is_node)
+{
+    if (!is_main(v, address))
+        return F2_BAD;
+    uint32_t relative = address - v->main_blk;
+    uint32_t segment = relative / BLOCKS_PER_SEGMENT;
+    const uint8_t *entry = NULL;
+    for (uint32_t i = 0; i < v->sit_journal_count; ++i) {
+        if (v->sit_journal[i].segment == segment) {
+            entry = v->sit_journal[i].record;
+            break;
+        }
+    }
+    if (!entry) {
+        uint32_t index = segment / SIT_PER_BLOCK;
+        int second;
+        int status = bitmap_selects_second(v, v->sit_bitmap_start, index, SIT_BITMAP_PAGE, &second);
+        if (status != F2_OK)
+            return status;
+        /* Unlike NAT, the two SIT copies are contiguous halves. */
+        uint32_t sit = v->sit + index + (second ? v->sit_bytes * 8 : 0);
+        status = load_page(v, sit, SIT_PAGE);
+        if (status != F2_OK)
+            return status;
+        entry = v->scratch[SIT_PAGE] + (segment % SIT_PER_BLOCK) * SIT_RECORD_SIZE;
+        if (!valid_sit_record(entry))
+            return F2_BAD;
+    }
+    uint32_t type = le16(entry) >> SIT_TYPE_SHIFT;
+    if ((type >= DATA_SUMMARIES) != is_node ||
+        !msb_bit(entry + 2, relative % BLOCKS_PER_SEGMENT))
+        return F2_BAD;
+    return F2_OK;
+}
+
+static int check_data_owner(F2_VOLUME *v, uint32_t address, uint32_t nid, uint32_t offset, uint8_t version)
+{
+    uint32_t relative = address - v->main_blk; /* Already checked against SIT. */
+    uint32_t segment = relative / BLOCKS_PER_SEGMENT;
+    uint32_t block_offset = relative % BLOCKS_PER_SEGMENT;
+    uint32_t summary = v->ssa + segment;
+    uint32_t entry_pos = block_offset * SUMMARY_ENTRY_SIZE;
+    int compact = 0;
+
+    for (unsigned i = 0; i < DATA_SUMMARIES; ++i) {
+        if (v->current_data[i].segment != segment)
+            continue;
+        if (block_offset >= v->current_data[i].entry_count)
+            return F2_BAD;
+        compact = (v->cp_flags & CP_COMPACT) != 0;
+        if (compact) {
+            uint32_t index = v->current_data[i].first_entry + block_offset;
+            summary = v->summary_start;
+            if (index < COMPACT_FIRST_COUNT) {
+                entry_pos = COMPACT_START + index * SUMMARY_ENTRY_SIZE;
+            } else {
+                /* Clean compact checkpoints contain at most two data summary blocks. */
+                summary++;
+                entry_pos = (index - COMPACT_FIRST_COUNT) * SUMMARY_ENTRY_SIZE;
+            }
+        } else {
+            summary = v->summary_start + i;
+        }
+        break;
+    }
+
+    int status = load_page(v, summary, DATA_SUMMARY_PAGE);
+    if (status != F2_OK)
+        return status;
+    const uint8_t *page = v->scratch[DATA_SUMMARY_PAGE];
+    if (!compact && page[SUMMARY_FOOTER] != SUMMARY_TYPE_DATA)
+        return F2_BAD;
+    const uint8_t *entry = page + entry_pos;
+    if (le32(entry) != nid || le16(entry + 5) != offset || entry[4] != version)
+        return F2_BAD;
+    return F2_OK;
+}
+
+static int parse_super(F2_VOLUME *v, const uint8_t *s)
+{
+    if (le32(s) != SUPER_MAGIC)
+        return F2_NOT_F2FS;
+
+    uint32_t features = le32(s + 2180);
+    if ((features & 0x0800u) != 0 &&
+        (le32(s + 32) != SUPER_CRC || crc32(SUPER_MAGIC, s, SUPER_CRC) != le32(s + SUPER_CRC)))
+        return F2_BAD;
+    /* Unknown extensions, zoned storage, read-only layout and multiple devices
+     * can change the mapping and summary geometry supported below. */
+    if (le32(s + 16) != 12 || le32(s + 20) != 9 ||
+        (features & ~UINT32_C(0x3ffd)) != 0 || s[2201] != 0)
+        return F2_UNSUPPORTED;
+    if ((features & FEATURE_EXTRA_DEPENDENTS) != 0 && (features & FEATURE_EXTRA_ATTR) == 0)
+        return F2_BAD;
+
+    uint32_t sector_bits = le32(s + 8);
+    if (sector_bits < 9 || sector_bits > 12 || le32(s + 12) != 12 - sector_bits)
+        return F2_BAD;
+    uint64_t blocks = le64(s + 36);
+    uint32_t cp = le32(s + 76);
+    uint32_t sit_segments = le32(s + 56);
+    uint32_t nat_segments = le32(s + 60);
+    uint32_t payload = le32(s + 1664);
+    if (blocks == 0 || blocks > (UINT64_C(1) << 32) || blocks > v->bytes / F2_BLOCK ||
+        cp < 2 || cp != le32(s + 72) || le32(s + 52) != 2 ||
+        le32(s + 96) != 3 || le32(s + 100) != 1 || le32(s + 104) != 2 ||
+        payload > BLOCKS_PER_SEGMENT - 3 || sit_segments < 2 || nat_segments < 2 ||
+        ((sit_segments | nat_segments) & 1) != 0 || le32(s + 68) == 0)
+        return F2_BAD;
+
+    uint64_t end = cp;
+    for (unsigned i = 0; i < 5; ++i) {
+        if (end != le32(s + 76 + 4 * i))
+            return F2_BAD;
+        end += (uint64_t)le32(s + 52 + 4 * i) * BLOCKS_PER_SEGMENT;
+    }
+    if (end > blocks || end > cp + (uint64_t)le32(s + 48) * BLOCKS_PER_SEGMENT)
+        return F2_BAD;
+    uint32_t ssa = le32(s + 88);
+    uint32_t main_block = le32(s + 92);
+    /* Unpacked SSA has one 4 KiB summary per main segment. */
+    if (main_block - ssa < le32(s + 68))
+        return F2_BAD;
+
+    v->bytes = blocks * F2_BLOCK;
+    v->cp = cp;
+    v->sit = le32(s + 80);
+    v->nat = le32(s + 84);
+    v->ssa = ssa;
+    v->nat_bytes = nat_segments * (BLOCKS_PER_SEGMENT / 16u);
+    v->sit_bytes = sit_segments * (BLOCKS_PER_SEGMENT / 16u);
+    v->main_blk = main_block;
+    v->main_end = end;
+    v->payload = payload;
+    v->features = features;
+    memcpy(v->uuid, s + 108, sizeof(v->uuid));
+    v->seed = crc32(UINT32_MAX, v->uuid, sizeof(v->uuid));
+    v->serial = crc32(SUPER_MAGIC, v->uuid, sizeof(v->uuid));
+    for (unsigned i = 0; i < sizeof(v->label) / sizeof(v->label[0]); ++i) {
+        uint16_t c = le16(s + 124 + 2 * i);
+        if (c == 0)
+            break;
+        if (c < 32 || (c >= 127 && c < 160))
+            c = (uint16_t)'_';
+        if (c >= 0xd800 && c <= 0xdbff) {
+            uint16_t next = le16(s + 124 + 2 * (i + 1));
+            if (i + 1 < sizeof(v->label) / sizeof(v->label[0]) && next >= 0xdc00 && next <= 0xdfff) {
+                v->label[i++] = c;
+                v->label[i] = next;
+                continue;
+            }
+            c = 0xfffd;
+        } else if (c >= 0xdc00 && c <= 0xdfff) {
+            c = 0xfffd;
+        }
+        v->label[i] = c;
+    }
+    return F2_OK;
+}
+
+static int valid_checkpoint_crc(const uint8_t *p)
+{
+    uint32_t offset = le32(p + CP_CRC);
+    if (offset < CP_BITMAP || offset > F2_BLOCK - 4)
+        return 0;
+    uint32_t crc = crc32(SUPER_MAGIC, p, offset);
+    crc = crc32(crc, p + offset + 4, F2_BLOCK - offset - 4);
+    return crc == le32(p + offset);
+}
+
+static int checkpoint_copy(F2_VOLUME *v, uint32_t address, unsigned slot)
+{
+    int status = load_page(v, address, slot);
+    if (status != F2_OK)
+        return status;
+    const uint8_t *head = v->scratch[slot];
+    uint32_t count = le32(head + CP_BLOCKS);
+    if (count <= 2 || count > BLOCKS_PER_SEGMENT || !valid_checkpoint_crc(head))
+        return F2_BAD;
+
+    status = load_page(v, address + count - 1, CP_OTHER_PAGE);
+    if (status != F2_OK)
+        return status;
+    const uint8_t *tail = v->scratch[CP_OTHER_PAGE];
+    /* Both ends commit the version. Only the first contains the authoritative bitmap. */
+    if (!valid_checkpoint_crc(tail) || le64(head) != le64(tail))
+        return F2_BAD;
+    return F2_OK;
+}
+
+static int valid_nid(const F2_VOLUME *v, uint32_t nid)
+{
+    return nid >= 3 && nid / NAT_PER_BLOCK < v->nat_bytes * 8;
+}
+
+static int parse_sit_journal(F2_VOLUME *v, const uint8_t *journal)
+{
+    uint32_t count = le16(journal);
+    if (count > (JOURNAL_SIZE - 2) / SIT_JOURNAL_RECORD_SIZE)
+        return F2_BAD;
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint8_t *entry = journal + 2 + i * SIT_JOURNAL_RECORD_SIZE;
+        uint32_t segment = le32(entry);
+        if (segment >= main_segments(v) || !valid_sit_record(entry + 4))
+            return F2_BAD;
+        for (uint32_t j = 0; j < i; ++j) {
+            if (v->sit_journal[j].segment == segment)
+                return F2_BAD;
+        }
+        v->sit_journal[i].segment = segment;
+        memcpy(v->sit_journal[i].record, entry + 4, SIT_RECORD_SIZE);
+    }
+    v->sit_journal_count = count;
+    return F2_OK;
+}
+
+static int parse_data_segments(F2_VOLUME *v, const uint8_t *head, int compact,
+    uint32_t summary_pages)
+{
+    uint32_t entries = 0;
+    for (unsigned i = 0; i < DATA_SUMMARIES; ++i) {
+        uint32_t segment = le32(head + CP_CUR_DATA_SEG + 4 * i);
+        uint32_t next = le16(head + CP_CUR_DATA_OFF + 2 * i);
+        uint8_t alloc = head[CP_ALLOC_TYPE + i];
+        if (segment >= main_segments(v) || next >= BLOCKS_PER_SEGMENT ||
+            (alloc != ALLOC_LFS && alloc != ALLOC_SSR))
+            return F2_BAD;
+        for (unsigned j = 0; j < i; ++j) {
+            if (v->current_data[j].segment == segment)
+                return F2_BAD;
+        }
+        /* LFS records the used prefix. SSR keeps summaries for every slot
+         * because live blocks can precede and follow the next free slot. */
+        uint32_t count = alloc == ALLOC_SSR ? BLOCKS_PER_SEGMENT : next;
+        v->current_data[i].segment = segment;
+        v->current_data[i].first_entry = entries;
+        v->current_data[i].entry_count = count;
+        entries += count;
+    }
+    if (compact) {
+        uint32_t expected = entries <= COMPACT_FIRST_COUNT ? 1u : 2u;
+        if (entries > COMPACT_FIRST_COUNT + COMPACT_REST_COUNT || expected != summary_pages)
+            return F2_BAD;
+    }
+    return F2_OK;
+}
+
+static int parse_checkpoint(F2_VOLUME *v, uint32_t address, unsigned slot)
+{
+    const uint8_t *head = v->scratch[slot];
+    uint32_t flags = le32(head + CP_FLAGS);
+    if ((flags & CP_INVALID) != 0 || (flags & CP_UNMOUNT) == 0)
+        return F2_BAD;
+
+    uint32_t summary = le32(head + CP_SUMMARY);
+    uint32_t tail = le32(head + CP_BLOCKS) - 1;
+    int compact = (flags & CP_COMPACT) != 0;
+    if (summary <= v->payload || summary >= tail)
+        return F2_BAD;
+    /* A clean checkpoint ends with three node summaries and the commit
+     * block. Before these are either three data summaries or one to two
+     * blocks of compact data summaries. */
+    uint32_t summaries = tail - summary;
+    if (compact ? (summaries <= NODE_SUMMARIES ||
+                   summaries >= NODE_SUMMARIES + DATA_SUMMARIES)
+                : summaries != NODE_SUMMARIES + DATA_SUMMARIES)
+        return F2_BAD;
+    int status = parse_data_segments(v, head, compact, summaries - NODE_SUMMARIES);
+    if (status != F2_OK)
+        return status;
+    /* NAT bits are an optional cache at the end of the checkpoint segment.
+     * We don't use them. The checkpoint pack must still leave them room. */
+    uint32_t nat_bits_blocks = (4 * v->nat_bytes + 8 + F2_BLOCK - 1) / F2_BLOCK;
+    if ((flags & CP_NAT_BITS) != 0 && tail + 1 + nat_bits_blocks > BLOCKS_PER_SEGMENT)
+        return F2_BAD;
+
+    uint32_t crc_offset = le32(head + CP_CRC);
+    int large = (flags & CP_LARGE_NAT_BITMAP) != 0;
+    if (le32(head + CP_SIT_BYTES) != v->sit_bytes || le32(head + CP_NAT_BYTES) != v->nat_bytes ||
+        crc_offset != (large ? CP_BITMAP : F2_BLOCK - 4))
+        return F2_BAD;
+    uint32_t pack_bytes = (1 + v->payload) * F2_BLOCK;
+    uint32_t nat_bitmap = CP_BITMAP;
+    uint32_t sit_bitmap = CP_BITMAP;
+    if (large) {
+        nat_bitmap += 4;
+        sit_bitmap = nat_bitmap + v->nat_bytes;
+    } else if (v->payload != 0) {
+        sit_bitmap = F2_BLOCK;
+    } else {
+        nat_bitmap += v->sit_bytes;
+    }
+    uint32_t nat_limit = large ? pack_bytes : crc_offset;
+    uint32_t sit_limit = large || v->payload != 0 ? pack_bytes : crc_offset;
+    if ((uint64_t)nat_bitmap + v->nat_bytes > nat_limit ||
+        (uint64_t)sit_bitmap + v->sit_bytes > sit_limit ||
+        (main_segments(v) + SIT_PER_BLOCK - 1) / SIT_PER_BLOCK > v->sit_bytes * 8)
+        return F2_BAD;
+
+    status = load_page(v, address + summary, CP_OTHER_PAGE);
+    if (status != F2_OK)
+        return status;
+    const uint8_t *page = v->scratch[CP_OTHER_PAGE];
+    const uint8_t *journal = page + (compact ? 0 : SUMMARY_ENTRIES_SIZE);
+    uint32_t count = le16(journal);
+    if (count > (JOURNAL_SIZE - 2) / JOURNAL_RECORD_SIZE)
+        return F2_BAD;
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint8_t *entry = journal + 2 + i * JOURNAL_RECORD_SIZE;
+        uint32_t nid = le32(entry);
+        uint32_t owner = le32(entry + 5);
+        uint32_t block = le32(entry + 9);
+        if (!valid_nid(v, nid) || (block != 0 && (!is_main(v, block) || !valid_nid(v, owner))))
+            return F2_BAD;
+        for (uint32_t j = 0; j < i; ++j) {
+            if (v->journal[j].nid == nid)
+                return F2_BAD;
+        }
+        v->journal[i].nid = nid;
+        v->journal[i].owner = owner;
+        v->journal[i].addr = block;
+        v->journal[i].version = entry[4];
+    }
+    if (!compact) {
+        /* Cold-data summary is third among the normal data summaries. */
+        status = load_page(v, address + summary + DATA_SUMMARIES - 1, CP_OTHER_PAGE);
+        if (status != F2_OK)
+            return status;
+    }
+    status = parse_sit_journal(v, v->scratch[CP_OTHER_PAGE] + (compact ? JOURNAL_SIZE : SUMMARY_ENTRIES_SIZE));
+    if (status != F2_OK)
+        return status;
+
+    v->checkpoint_block = address;
+    v->cp_flags = flags;
+    v->cp_version = le64(head);
+    v->summary_start = address + summary;
+    v->nat_bitmap_start = nat_bitmap;
+    v->sit_bitmap_start = sit_bitmap;
+    v->journal_count = count;
+    return F2_OK;
+}
+
+int f2_mount(F2_VOLUME *v, F2_READ_BLOCK read_block, void *context, uint64_t capacity)
+{
+    memset(v, 0, sizeof(*v));
+    if (capacity < 2u * F2_BLOCK)
+        return F2_NOT_F2FS;
+    v->read_block = read_block;
+    v->context = context;
+    v->bytes = capacity;
+
+    int super_error = F2_NOT_F2FS;
+    for (uint32_t address = 0; address < 2; ++address) {
+        int status = load_page(v, address, CP_OTHER_PAGE);
+        if (status == F2_OK)
+            status = parse_super(v, v->scratch[CP_OTHER_PAGE] + SUPER_OFFSET);
+        if (status == F2_OK) {
+            super_error = F2_OK;
+            break;
+        }
+        if (super_error == F2_NOT_F2FS || status == F2_UNSUPPORTED)
+            super_error = status;
+    }
+    if (super_error != F2_OK)
+        return super_error;
+
+    uint32_t second = v->cp + BLOCKS_PER_SEGMENT;
+    int first_status = checkpoint_copy(v, v->cp, CP_FIRST_PAGE);
+    int second_status = checkpoint_copy(v, second, CP_SECOND_PAGE);
+    if (first_status == F2_IO || second_status == F2_IO)
+        return F2_IO;
+    if (first_status != F2_OK && second_status != F2_OK)
+        return F2_BAD;
+    /* A small positive serial delta is newer, including uint64_t wrap. */
+    uint64_t delta = le64(v->scratch[CP_SECOND_PAGE]) - le64(v->scratch[CP_FIRST_PAGE]);
+    int use_second = first_status != F2_OK ||
+        (second_status == F2_OK && delta != 0 && delta < (UINT64_C(1) << 63));
+    int status = parse_checkpoint(v, use_second ? second : v->cp,
+        use_second ? CP_SECOND_PAGE : CP_FIRST_PAGE);
+    if (status != F2_OK)
+        return status;
+    status = f2_inode(v, 3, &v->root);
+    if (status != F2_OK)
+        return status;
+    if (v->root.kind != F2_DIR)
+        return F2_BAD;
+    return v->root.unsupported ? F2_UNSUPPORTED : F2_OK;
+}
+
+static int map_node(F2_VOLUME *v, uint32_t nid, uint32_t owner, uint32_t node_offset,
+    unsigned slot, uint32_t *block, uint8_t *version)
+{
+    if (!valid_nid(v, nid))
+        return F2_BAD;
+
+    uint32_t address = 0, found_owner = 0;
+    uint8_t nat_version = 0;
+    int in_journal = 0;
+    for (uint32_t i = 0; i < v->journal_count; ++i) {
+        if (v->journal[i].nid == nid) {
+            address = v->journal[i].addr;
+            found_owner = v->journal[i].owner;
+            nat_version = v->journal[i].version;
+            in_journal = 1;
+            break;
+        }
+    }
+    if (!in_journal) {
+        uint32_t index = nid / NAT_PER_BLOCK;
+        int second;
+        int status = bitmap_selects_second(v, v->nat_bitmap_start, index, NAT_BITMAP_PAGE, &second);
+        if (status != F2_OK)
+            return status;
+        uint32_t nat = v->nat + (index / BLOCKS_PER_SEGMENT) * (2 * BLOCKS_PER_SEGMENT) +
+            index % BLOCKS_PER_SEGMENT;
+        if (second)
+            nat += BLOCKS_PER_SEGMENT;
+        status = load_page(v, nat, NAT_PAGE);
+        if (status != F2_OK)
+            return status;
+        const uint8_t *entry = v->scratch[NAT_PAGE] + (nid % NAT_PER_BLOCK) * NAT_RECORD_SIZE;
+        nat_version = entry[0];
+        found_owner = le32(entry + 1);
+        address = le32(entry + 5);
+    }
+    if (found_owner != owner)
+        return F2_BAD;
+    int status = check_live_block(v, address, 1);
+    if (status != F2_OK)
+        return status;
+    status = load_page(v, address, slot);
+    if (status != F2_OK)
+        return status;
+    const uint8_t *footer = v->scratch[slot] + NODE_FOOTER;
+    if (le32(footer) != nid || le32(footer + 4) != owner || le32(footer + 8) >> 3 != node_offset)
+        return F2_BAD;
+    *block = address;
+    if (version)
+        *version = nat_version;
+    return F2_OK;
+}
+
+int f2_inode(F2_VOLUME *v, uint32_t ino, F2_NODE *out)
+{
+    F2_NODE node = {0};
+    int status = map_node(v, ino, ino, 0, INODE_PAGE, &node.block, NULL);
+    if (status != F2_OK)
+        return status;
+
+    const uint8_t *p = v->scratch[INODE_PAGE];
+    uint8_t flags = p[3];
+    uint32_t xattr_nid = le32(p + 76);
+    if (le64(p + 24) == 0 || xattr_nid == ino || (xattr_nid != 0 && !valid_nid(v, xattr_nid)))
+        return F2_BAD;
+
+    uint32_t extra = 0;
+    if ((flags & INODE_FLAG_EXTRA) != 0) {
+        extra = le16(p + INODE_ADDR_START);
+        if (extra < INODE_MIN_EXTRA || extra > INODE_MAX_EXTRA || extra % 4 != 0 ||
+            (v->features & FEATURE_EXTRA_ATTR) == 0)
+            return F2_BAD;
+    }
+    if ((v->features & FEATURE_FLEX_XATTR) != 0 && extra == 0)
+        return F2_BAD;
+    if ((v->features & 0x20) != 0 && extra >= 12) {
+        static const uint8_t zero[4] = {0};
+        uint32_t crc = crc32(v->seed, p + NODE_FOOTER + 4, 4);
+        crc = crc32(crc, p + 68, 4);
+        crc = crc32(crc, p, 368);
+        crc = crc32(crc, zero, 4);
+        crc = crc32(crc, p + 372, F2_BLOCK - 372);
+        if (crc != le32(p + 368))
+            return F2_BAD;
+    }
+
+    uint32_t mode = le16(p) & 0xf000u;
+    node.kind = mode == 0x8000u ? F2_FILE : (mode == 0x4000u ? F2_DIR : F2_SPECIAL);
+    node.links = le32(p + 12);
+    if (node.kind == F2_DIR && node.links == 1)
+        return F2_BAD;
+    node.unsupported = (p[2] & (INODE_ADVICE_ENCRYPTED | INODE_ADVICE_VERITY)) != 0 ||
+        node.kind == F2_SPECIAL ||
+        (node.kind == F2_FILE && (le32(p + 80) & 4) != 0);
+    if (((flags & 4) != 0 && node.kind != F2_DIR) || ((flags & 2) != 0 && node.kind == F2_DIR))
+        return F2_BAD;
+
+    node.inline_data = (flags & 6) != 0;
+    node.data_start = INODE_ADDR_START + extra + (node.inline_data ? 4u : 0u);
+    uint32_t words = (INODE_NIDS - node.data_start) / 4;
+    uint32_t xattr_words;
+    if ((v->features & FEATURE_FLEX_XATTR) != 0) {
+        xattr_words = le16(p + INODE_ADDR_START + 2);
+        if (xattr_words > INODE_MAX_XATTR_WORDS ||
+            ((flags & 1) != 0 && xattr_words < INODE_MIN_XATTR_WORDS))
+            return F2_BAD;
+    } else {
+        xattr_words = (flags & 5) != 0 ? 50u : 0u;
+    }
+    if (xattr_words >= words)
+        return F2_BAD;
+    node.addresses = words - xattr_words;
+    node.size = le64(p + 16);
+    uint64_t max = (node.addresses + 2 * POINTERS + 2 * INDIRECT + INDIRECT_MAX) * F2_BLOCK;
+    if (node.size > max || (node.inline_data && node.kind != F2_DIR && node.size > node.addresses * 4u))
+        return F2_BAD;
+
+    node.ino = ino;
+    node.atime = timestamp(p + 32);
+    node.ctime = timestamp(p + 40);
+    node.mtime = timestamp(p + 48);
+    node.birth = (v->features & 0x100) != 0 && extra >= 24 ? timestamp(p + 372) : node.ctime;
+    *out = node;
+    return F2_OK;
+}
+
+static int address_for_page(F2_VOLUME *v, const F2_NODE *node, uint8_t inode_version,
+    uint64_t page_index, uint32_t *address)
+{
+    /* The checkpoint comparison buffers are free after mount. Cache each level
+     * separately so sequential reads don't keep reloading parent nodes. */
+    static const unsigned node_pages[] = { NODE_PAGE, CP_FIRST_PAGE, CP_SECOND_PAGE };
+    const uint8_t *inode = v->scratch[INODE_PAGE];
+    uint32_t block, parent_nid = node->ino, parent_offset;
+    uint8_t parent_version = inode_version;
+    if (page_index < node->addresses) {
+        parent_offset = (uint32_t)page_index;
+        block = le32(inode + node->data_start + 4 * parent_offset);
+    } else {
+        uint64_t index = page_index - node->addresses;
+        if (index >= 2 * POINTERS + 2 * INDIRECT + INDIRECT_MAX)
+            return F2_BAD;
+        uint32_t slot, depth;
+        uint32_t path[3], offsets[3];
+        if (index < 2 * POINTERS) {
+            slot = (uint32_t)index / POINTERS;
+            depth = 1;
+            offsets[0] = slot + 1;
+        } else if ((index -= 2 * POINTERS) < 2 * INDIRECT) {
+            slot = 2 + (uint32_t)(index / INDIRECT);
+            depth = 2;
+            path[0] = (uint32_t)(index / POINTERS) % POINTERS;
+            offsets[0] = 3 + (slot - 2) * (POINTERS + 1);
+            offsets[1] = offsets[0] + 1 + path[0];
+        } else {
+            index -= 2 * INDIRECT;
+            slot = 4;
+            depth = 3;
+            path[0] = (uint32_t)(index / INDIRECT);
+            path[1] = (uint32_t)(index / POINTERS) % POINTERS;
+            offsets[0] = 5 + 2 * POINTERS;
+            offsets[1] = offsets[0] + 1 + path[0] * (POINTERS + 1);
+            offsets[2] = offsets[1] + 1 + path[1];
+        }
+        path[depth - 1] = (uint32_t)(index % POINTERS);
+        parent_offset = path[depth - 1];
+        block = le32(inode + INODE_NIDS + 4 * slot);
+        for (uint32_t i = 0; i < depth && block != 0; ++i) {
+            uint32_t address_node;
+            parent_nid = block;
+            int status = map_node(v, parent_nid, node->ino, offsets[i], node_pages[i], &address_node, &parent_version);
+            if (status != F2_OK)
+                return status;
+            block = le32(v->scratch[node_pages[i]] + 4 * path[i]);
+        }
+    }
+    if (block == UINT32_MAX)
+        block = 0; /* Allocated but unwritten, equivalent to a hole. */
+    if (block == UINT32_MAX - 1)
+        return F2_UNSUPPORTED;
+    if (block != 0) {
+        int status = check_live_block(v, block, 0);
+        if (status != F2_OK)
+            return status;
+        status = check_data_owner(v, block, parent_nid, parent_offset, parent_version);
+        if (status != F2_OK)
+            return status;
+    }
+    *address = block;
+    return F2_OK;
+}
+
+static int load_inode_page(F2_VOLUME *v, const F2_NODE *node, uint8_t *version)
+{
+    if (!is_main(v, node->block) || node->data_start < INODE_ADDR_START ||
+        node->data_start > INODE_NIDS || node->addresses == 0 ||
+        node->addresses > (INODE_NIDS - node->data_start) / 4)
+        return F2_BAD;
+    uint32_t address;
+    int status = map_node(v, node->ino, node->ino, 0, INODE_PAGE, &address, version);
+    if (status != F2_OK)
+        return status;
+    return address == node->block ? F2_OK : F2_BAD;
+}
+
+int f2_read(F2_VOLUME *v, const F2_NODE *node, uint64_t offset, uint8_t *out, uint32_t length, uint32_t *done)
+{
+    *done = 0;
+    if (node->kind != F2_FILE || node->unsupported)
+        return F2_UNSUPPORTED;
+    if (offset >= node->size || length == 0)
+        return F2_OK;
+
+    uint64_t available = node->size - offset;
+    if (length > available)
+        length = (uint32_t)available;
+    uint8_t inode_version;
+    int status = load_inode_page(v, node, &inode_version);
+    if (status != F2_OK)
+        return status;
+
+    if (node->inline_data) {
+        if (offset + length > node->addresses * 4u)
+            return F2_BAD;
+        memcpy(out, v->scratch[INODE_PAGE] + node->data_start + (uint32_t)offset, length);
+        *done = length;
+        return F2_OK;
+    }
+
+    uint32_t copied = 0;
+    while (copied < length) {
+        uint32_t skip = (uint32_t)(offset % F2_BLOCK);
+        uint32_t take = F2_BLOCK - skip;
+        if (take > length - copied)
+            take = length - copied;
+
+        uint32_t block;
+        status = address_for_page(v, node, inode_version, offset / F2_BLOCK, &block);
+        if (status != F2_OK)
+            return status;
+        if (block == 0) {
+            memset(out + copied, 0, take);
+        } else {
+            status = load_page(v, block, PAYLOAD_PAGE);
+            if (status != F2_OK)
+                return status;
+            memcpy(out + copied, v->scratch[PAYLOAD_PAGE] + skip, take);
+        }
+        copied += take;
+        offset += take;
+    }
+    *done = copied;
+    return F2_OK;
+}
+
+static int entry_bit(const uint8_t *p, uint32_t bit)
+{
+    return (p[bit / 8] & (1u << (bit % 8))) != 0;
+}
+
+int f2_next(F2_VOLUME *v, const F2_NODE *dir, uint64_t *cursor, F2_ENTRY *out)
+{
+    if (dir->kind != F2_DIR || dir->unsupported || dir->size > DIR_MAX_BYTES)
+        return F2_UNSUPPORTED;
+
+    uint8_t inode_version;
+    int status = load_inode_page(v, dir, &inode_version);
+    if (status != F2_OK)
+        return status;
+
+    uint32_t bytes = dir->inline_data ? dir->addresses * 4u : F2_BLOCK;
+    uint32_t slots = DIR_SLOT_COUNT(bytes);
+    if (slots == 0)
+        return F2_BAD;
+    uint32_t names = bytes - NAME_SLOT * slots;
+    uint32_t records = names - DIRENT_SIZE * slots;
+    uint64_t count = dir->inline_data ? 1 : (dir->size + F2_BLOCK - 1) / F2_BLOCK;
+    uint64_t position = *cursor;
+    uint32_t slot = (uint32_t)(position % slots);
+
+    for (uint64_t page = position / slots; page < count; ++page, slot = 0) {
+        const uint8_t *p;
+        if (dir->inline_data) {
+            p = v->scratch[INODE_PAGE] + dir->data_start;
+        } else {
+            uint32_t block;
+            status = address_for_page(v, dir, inode_version, page, &block);
+            if (status != F2_OK)
+                return status;
+            if (block == 0)
+                continue;
+            status = load_page(v, block, PAYLOAD_PAGE);
+            if (status != F2_OK)
+                return status;
+            p = v->scratch[PAYLOAD_PAGE];
+        }
+
+        while (slot < slots) {
+            if (!entry_bit(p, slot)) {
+                ++slot;
+                continue;
+            }
+            const uint8_t *record = p + records + slot * DIRENT_SIZE;
+            uint16_t length = le16(record + 8);
+            uint32_t used = ((uint32_t)length + NAME_SLOT - 1) / NAME_SLOT;
+            if (length == 0 || length > 255 || used > slots - slot)
+                return F2_BAD;
+            for (uint32_t i = 1; i < used; ++i) {
+                if (!entry_bit(p, slot + i))
+                    return F2_BAD;
+            }
+            const uint8_t *name = p + names + slot * NAME_SLOT;
+            slot += used;
+            if ((length == 1 && name[0] == '.') ||
+                (length == 2 && name[0] == '.' && name[1] == '.'))
+                continue;
+            for (unsigned i = 0; i < length; ++i) {
+                if (name[i] == 0 || name[i] == '/')
+                    return F2_BAD;
+            }
+            uint32_t ino = le32(record + 4);
+            if (!valid_nid(v, ino) || ino == dir->ino)
+                return F2_BAD;
+
+            out->ino = ino;
+            out->length = length;
+            memcpy(out->name, name, length);
+            out->name[length] = 0;
+            *cursor = page * slots + slot;
+            return F2_OK;
+        }
+    }
+    return F2_END;
+}

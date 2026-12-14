@@ -1,0 +1,320 @@
+#include "fsd.h"
+
+/* MountVolume supplies the storage stack below the file system. Never issue
+ * reads through the file system's own device or via a user-provided path. */
+NTSTATUS F2Status(F2_VCB *v, int code)
+{
+    switch (code) {
+    case F2_OK: return STATUS_SUCCESS;
+    case F2_END: return STATUS_NO_MORE_FILES;
+    case F2_NOT_F2FS: return STATUS_UNRECOGNIZED_VOLUME;
+    case F2_UNSUPPORTED: return STATUS_NOT_SUPPORTED;
+    case F2_IO: return NT_SUCCESS(v->IoStatus) ? STATUS_IO_DEVICE_ERROR : v->IoStatus;
+    default: return STATUS_FILE_CORRUPT_ERROR;
+    }
+}
+
+static NTSTATUS LengthOfDevice(PDEVICE_OBJECT target, PULONGLONG capacity)
+{
+    KEVENT event;
+    IO_STATUS_BLOCK iosb = { 0 };
+    GET_LENGTH_INFORMATION data = { 0 };
+    KeInitializeEvent(&event, NotificationEvent, FALSE);
+    PIRP request = IoBuildDeviceIoControlRequest(IOCTL_DISK_GET_LENGTH_INFO, target, NULL, 0,
+        &data, sizeof(data), FALSE, &event, &iosb);
+    if (!request) return STATUS_INSUFFICIENT_RESOURCES;
+    IoGetNextIrpStackLocation(request)->Flags |= SL_OVERRIDE_VERIFY_VOLUME;
+    NTSTATUS status = IoCallDriver(target, request);
+    if (status == STATUS_PENDING) {
+        KeWaitForSingleObject(&event, Executive, KernelMode, FALSE, NULL);
+        status = iosb.Status;
+    }
+    if (!NT_SUCCESS(status)) return status;
+    if (iosb.Information < sizeof(data) || data.Length.QuadPart < 2 * F2_BLOCK)
+        return STATUS_UNRECOGNIZED_VOLUME;
+    *capacity = (ULONGLONG)data.Length.QuadPart;
+    return STATUS_SUCCESS;
+}
+
+static IO_COMPLETION_ROUTINE BlockComplete;
+_Use_decl_annotations_
+static NTSTATUS BlockComplete(PDEVICE_OBJECT device, PIRP irp, PVOID context)
+{
+    UNREFERENCED_PARAMETER(device);
+    UNREFERENCED_PARAMETER(irp);
+    NT_ASSERT(context != NULL);
+    if (context) KeSetEvent((PKEVENT)context, IO_NO_INCREMENT, FALSE);
+    return STATUS_MORE_PROCESSING_REQUIRED;
+}
+
+/* The page-aligned, nonpaged bounce buffer and parser cache are protected by
+ * Gate, or private to the mounting thread. The completion routine does not
+ * need that lock. Only an IRP_MJ_READ can reach this path. */
+static int ReadBlock(void *context, uint32_t block, uint8_t *out)
+{
+    F2_VCB *v = context;
+    PDEVICE_OBJECT target = v->Target;
+    LONGLONG offset = (LONGLONG)block * F2_BLOCK;
+    if ((ULONGLONG)offset + F2_BLOCK > v->Capacity) {
+        v->IoStatus = STATUS_DISK_CORRUPT_ERROR;
+        return F2_IO;
+    }
+    v->IoStatus = STATUS_INSUFFICIENT_RESOURCES;
+    PIRP request = IoAllocateIrp(target->StackSize, FALSE);
+    if (!request) return F2_IO;
+    PMDL mdl = NULL;
+    if (FlagOn(target->Flags, DO_DIRECT_IO)) {
+        mdl = IoAllocateMdl(v->Bounce, F2_BLOCK, FALSE, FALSE, request);
+        if (!mdl) {
+            IoFreeIrp(request);
+            return F2_IO;
+        }
+        MmBuildMdlForNonPagedPool(mdl);
+    } else if (FlagOn(target->Flags, DO_BUFFERED_IO)) {
+        request->AssociatedIrp.SystemBuffer = v->Bounce;
+        request->Flags |= IRP_BUFFERED_IO;
+    }
+    request->UserBuffer = v->Bounce;
+    request->RequestorMode = KernelMode;
+    request->Tail.Overlay.Thread = PsGetCurrentThread();
+    request->Flags |= IRP_READ_OPERATION | IRP_NOCACHE;
+    PIO_STACK_LOCATION next = IoGetNextIrpStackLocation(request);
+    next->MajorFunction = IRP_MJ_READ;
+    next->Parameters.Read.ByteOffset.QuadPart = offset;
+    next->Parameters.Read.Length = F2_BLOCK;
+    if (v->Verifying) next->Flags |= SL_OVERRIDE_VERIFY_VOLUME;
+    KEVENT event;
+    KeInitializeEvent(&event, NotificationEvent, FALSE);
+    IoSetCompletionRoutine(request, BlockComplete, &event, TRUE, TRUE, TRUE);
+    (void)IoCallDriver(target, request);
+    KeWaitForSingleObject(&event, Executive, KernelMode, FALSE, NULL);
+    NTSTATUS status = request->IoStatus.Status;
+    if (NT_SUCCESS(status) && request->IoStatus.Information != F2_BLOCK)
+        status = STATUS_DEVICE_DATA_ERROR;
+    if (mdl) {
+        request->MdlAddress = NULL;
+        IoFreeMdl(mdl);
+    }
+    IoFreeIrp(request);
+    v->IoStatus = status;
+    if (!NT_SUCCESS(status)) return F2_IO;
+    RtlCopyMemory(out, v->Bounce, F2_BLOCK);
+    return F2_OK;
+}
+
+static IO_WORKITEM_ROUTINE RetireWorker;
+static KDEFERRED_ROUTINE RetireDpc;
+
+static VOID FreeVolume(_In_ __drv_freesMem(Mem) PDEVICE_OBJECT device)
+{
+    F2_VCB *v = device->DeviceExtension;
+    if (v->RetireWork) IoFreeWorkItem(v->RetireWork);
+    if (v->Bounce) ExFreePoolWithTag(v->Bounce, F2_TAG);
+    if (v->Spare) ExFreePoolWithTag(v->Spare, F2_TAG);
+    ExDeleteResourceLite(&v->Gate);
+    IoDeleteDevice(device);
+}
+
+/* The allocations are owned by the VCB from here until FreeVolume.
+ * On dismount, ownership of Spare passes to the I/O manager. */
+static NTSTATUS AllocateBuffers(_Inout_ F2_VCB *v)
+{
+    v->Bounce = ExAllocatePool2(POOL_FLAG_NON_PAGED, F2_BLOCK, F2_TAG);
+    v->Spare = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(VPB), F2_TAG);
+    return v->Bounce && v->Spare ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
+}
+
+NTSTATUS F2Mount(PDRIVER_OBJECT driver, PIO_STACK_LOCATION stack)
+{
+    PDEVICE_OBJECT target = stack->Parameters.MountVolume.DeviceObject;
+    PVPB vpb = stack->Parameters.MountVolume.Vpb;
+    if (!target || !vpb || !vpb->RealDevice || target->StackSize <= 0 ||
+        target->StackSize >= 126 || target->AlignmentRequirement >= F2_BLOCK ||
+        target->SectorSize > F2_BLOCK ||
+        (target->SectorSize != 0 && F2_BLOCK % target->SectorSize != 0))
+        return STATUS_UNRECOGNIZED_VOLUME;
+
+    ULONGLONG capacity = 0;
+    NTSTATUS status = LengthOfDevice(target, &capacity);
+    if (!NT_SUCCESS(status))
+        return status == STATUS_INSUFFICIENT_RESOURCES ? status : STATUS_UNRECOGNIZED_VOLUME;
+
+    C_ASSERT(sizeof(F2_VCB) < MAXUSHORT - sizeof(DEVICE_OBJECT));
+    PDEVICE_OBJECT device = NULL;
+    status = IoCreateDevice(driver, sizeof(F2_VCB), NULL, FILE_DEVICE_DISK_FILE_SYSTEM,
+        FILE_READ_ONLY_DEVICE | (target->Characteristics & FILE_REMOVABLE_MEDIA), FALSE, &device);
+    if (!NT_SUCCESS(status)) return status;
+    F2_VCB *v = device->DeviceExtension;
+    status = ExInitializeResourceLite(&v->Gate);
+    if (!NT_SUCCESS(status)) {
+        IoDeleteDevice(device);
+        return status;
+    }
+    InitializeListHead(&v->Files);
+    ExInitializeRundownProtection(&v->Lifetime);
+    v->RetireWork = IoAllocateWorkItem(device);
+    if (!v->RetireWork) {
+        FreeVolume(device);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    KeInitializeTimer(&v->RetireTimer);
+    KeInitializeDpc(&v->RetireDpc, RetireDpc, v);
+    /* Preallocate a replacement VPB so even surprise removal cannot fail
+     * for lack of memory when file objects still reference the old VPB. */
+    status = AllocateBuffers(v);
+    if (!NT_SUCCESS(status)) {
+        FreeVolume(device);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    v->Target = target;
+    v->Vpb = vpb;
+    v->Capacity = capacity;
+    v->Verifying = TRUE;
+    int rc = f2_mount(&v->Fs, ReadBlock, v, capacity);
+    v->Verifying = FALSE;
+    if (rc != F2_OK) {
+        status = F2Status(v, rc);
+        FreeVolume(device);
+        return rc == F2_BAD ? STATUS_DISK_CORRUPT_ERROR : status;
+    }
+
+    device->StackSize = (CCHAR)(target->StackSize + 1);
+    device->AlignmentRequirement = max(device->AlignmentRequirement, target->AlignmentRequirement);
+    device->SectorSize = target->SectorSize ? target->SectorSize : 512;
+    SetFlag(device->Flags, DO_DIRECT_IO);
+    ULONG units = 0;
+    while (units < RTL_NUMBER_OF(v->Fs.label) && v->Fs.label[units]) ++units;
+    KIRQL saved;
+    IoAcquireVpbSpinLock(&saved);
+    if (vpb->RealDevice->Vpb != vpb || FlagOn(vpb->Flags, VPB_MOUNTED | VPB_REMOVE_PENDING)) {
+        IoReleaseVpbSpinLock(saved);
+        FreeVolume(device);
+        return STATUS_DEVICE_NOT_READY;
+    }
+    vpb->DeviceObject = device;
+    vpb->SerialNumber = v->Fs.serial;
+    vpb->VolumeLabelLength = (USHORT)(units * sizeof(WCHAR));
+    RtlCopyMemory(vpb->VolumeLabel, v->Fs.label, vpb->VolumeLabelLength);
+    ++vpb->ReferenceCount; /* private mount reference, released at retirement */
+    ClearFlag(vpb->RealDevice->Flags, DO_VERIFY_VOLUME);
+    ClearFlag(device->Flags, DO_DEVICE_INITIALIZING);
+    IoReleaseVpbSpinLock(saved);
+    /* The I/O manager sets VPB_MOUNTED and transfers the target device
+     * reference to this file system after a successful mount. */
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS F2Verify(F2_VCB *v, PVPB vpb)
+{
+    if (v->Dismounted || v->Vpb != vpb) return STATUS_WRONG_VOLUME;
+    F2_VOLUME *check = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*check), F2_TAG);
+    if (!check) return STATUS_INSUFFICIENT_RESOURCES;
+    ULONGLONG capacity = 0;
+    NTSTATUS status = LengthOfDevice(v->Target, &capacity);
+    if (NT_SUCCESS(status)) {
+        v->Verifying = TRUE;
+        int rc = f2_mount(check, ReadBlock, v, min(capacity, v->Capacity));
+        v->Verifying = FALSE;
+        /* A failed read says nothing about media identity. Keep verification
+         * pending and let the caller retry instead of invalidating open files. */
+        if (rc == F2_IO) {
+            status = F2Status(v, rc);
+        } else if (rc != F2_OK || capacity != v->Capacity ||
+            !RtlEqualMemory(check->uuid, v->Fs.uuid, sizeof(check->uuid)) ||
+            check->bytes != v->Fs.bytes || check->cp_version != v->Fs.cp_version ||
+            check->root.block != v->Fs.root.block || check->features != v->Fs.features) {
+            status = STATUS_WRONG_VOLUME;
+        } else {
+            RtlCopyMemory(&v->Fs, check, sizeof(*check));
+            KIRQL saved;
+            IoAcquireVpbSpinLock(&saved);
+            if (vpb->RealDevice->Vpb == vpb && !FlagOn(vpb->Flags, VPB_REMOVE_PENDING))
+                ClearFlag(vpb->RealDevice->Flags, DO_VERIFY_VOLUME);
+            else
+                status = STATUS_WRONG_VOLUME;
+            IoReleaseVpbSpinLock(saved);
+        }
+    }
+    ExFreePoolWithTag(check, F2_TAG);
+    if (status == STATUS_WRONG_VOLUME) F2Detach(v);
+    return status;
+}
+
+VOID F2Unlock(F2_VCB *v)
+{
+    KIRQL saved;
+    IoAcquireVpbSpinLock(&saved);
+    ClearFlag(v->Vpb->Flags, VPB_LOCKED);
+    v->LockOwner = NULL;
+    IoReleaseVpbSpinLock(saved);
+}
+
+VOID F2Detach(F2_VCB *v)
+{
+    if (v->Dismounted) return;
+    v->Dismounted = TRUE;
+    v->LockOwner = NULL;
+    KIRQL saved;
+    IoAcquireVpbSpinLock(&saved);
+    PVPB old = v->Vpb;
+    ClearFlag(old->Flags, VPB_LOCKED);
+    if (old->RealDevice->Vpb == old) {
+        PVPB fresh = v->Spare;
+        fresh->Type = IO_TYPE_VPB;
+        fresh->Size = sizeof(VPB);
+        fresh->RealDevice = old->RealDevice;
+        fresh->Flags = old->Flags & VPB_REMOVE_PENDING;
+        old->RealDevice->Vpb = fresh;
+        v->Spare = NULL;
+    }
+    IoReleaseVpbSpinLock(saved);
+}
+
+/* Gate serializes the one-way transition. Only this work item can delete
+ * an already mounted volume, including when the final CLOSE runs at APC. */
+VOID F2ScheduleRetirement(F2_VCB *v)
+{
+    v->Retiring = TRUE;
+    IoQueueWorkItem(v->RetireWork, RetireWorker, DelayedWorkQueue, NULL);
+}
+
+_Use_decl_annotations_
+static VOID RetireDpc(PKDPC dpc, PVOID context, PVOID arg1, PVOID arg2)
+{
+    UNREFERENCED_PARAMETER(dpc);
+    UNREFERENCED_PARAMETER(arg1);
+    UNREFERENCED_PARAMETER(arg2);
+    NT_ASSERT(context != NULL);
+    if (!context) return;
+    F2_VCB *v = context;
+    IoQueueWorkItem(v->RetireWork, RetireWorker, DelayedWorkQueue, NULL);
+}
+
+_Use_decl_annotations_
+static VOID RetireWorker(PDEVICE_OBJECT device, PVOID context)
+{
+    UNREFERENCED_PARAMETER(context);
+    F2_VCB *v = device->DeviceExtension;
+    PVPB old = v->Vpb;
+    KIRQL saved;
+    IoAcquireVpbSpinLock(&saved);
+    BOOLEAN ready = (BOOLEAN)(old->ReferenceCount == 1 && old->RealDevice->Vpb != old);
+    IoReleaseVpbSpinLock(saved);
+    if (!ready) {
+        /* A failed create can drop its VPB reference only after completion.
+         * Recheck without sleeping in a system worker or waiting for new IRPs. */
+        LARGE_INTEGER delay;
+        delay.QuadPart = -2500000; /* 250 ms, relative */
+        KeSetTimer(&v->RetireTimer, delay, &v->RetireDpc);
+        return;
+    }
+    ExWaitForRundownProtectionRelease(&v->Lifetime);
+    IoAcquireVpbSpinLock(&saved);
+    --old->ReferenceCount;
+    BOOLEAN freeOld = (old->ReferenceCount == 0 && old->RealDevice->Vpb != old &&
+                       !FlagOn(old->Flags, VPB_PERSISTENT));
+    IoReleaseVpbSpinLock(saved);
+    if (freeOld) ExFreePool(old);
+    ObDereferenceObject(v->Target);
+    FreeVolume(device);
+}

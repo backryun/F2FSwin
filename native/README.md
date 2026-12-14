@@ -1,0 +1,48 @@
+# F2FSwin driver notes
+
+[Build and test instructions](../README.md#build) · [F2FS disk layout](../docs/linux-7.3.8/disk.md) · [Hyper-V tests](tests/HyperV.md)
+
+Windows must expose the partition as a local volume. The Windows service is
+named `F2fsRo`. The driver reports the file system name `F2FS`.
+It does not parse a partition table, attach a raw image or assign a drive
+letter. For VM tests, [New-TestDisk.py](tests/New-TestDisk.py) wraps a
+fixture in a partitioned VHD.
+
+## From a path to a block
+
+1. [volume.c](volume.c) checks the device length and provides the block read
+   callback. [f2core.c](f2core.c) checks the superblock copies and selects
+   the newest complete checkpoint. A volume that needs recovery is rejected.
+2. [open.c](open.c) resolves path components and tracks sharing and handle
+   state. The parser checks the NAT journal before looking up a node in the
+   active copy of the node address table.
+3. For a regular file, the parser follows the inode and its direct and
+   indirect nodes. It checks the segment validity bitmap and the data block's
+   owner before returning bytes. Inline files are read from the inode.
+   Holes and unwritten reservations read as zeroes.
+4. [query.c](query.c) converts UTF-8 names to UTF-16 and keeps a directory
+   cursor for each handle. An exact match takes precedence over a
+   case-insensitive match. This can differ from Linux Unicode casefolding.
+
+[driver.c](driver.c) dispatches I/O requests and rejects changes to the
+volume. The parser has no block write callback. It does not apply Linux
+UIDs, GIDs, POSIX ACLs or SELinux policies.
+
+## Testing
+
+The [core tests](tests/test_core.py) use a DLL built from the same parser
+sources. They can replace blocks in memory to exercise damaged metadata
+without changing the original fixtures. The [query harness](tests/query_harness.c)
+links the driver's `query.obj` against user-mode stubs. It checks twelve
+directory information classes, short buffers, name filters and enumeration
+across multiple requests.
+
+The [Linux 7.3.8 test](tests/test_linux738.py) compares seven complete files
+against their [expected sizes and hashes](../tests/fixtures/linux-7.3.8-expected.json).
+It also checks the length and three ranges of a 5 GiB sparse file. The
+fixture was written on Linux and remounted there with `ro,norecovery` before
+the Windows tests.
+
+The kernel tests used disposable virtual disks. Physical device removal,
+long-running concurrent workloads and installation through the INF still
+need testing. The driver does not support unloading while Windows is running.

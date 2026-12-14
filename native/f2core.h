@@ -1,0 +1,55 @@
+#pragma once
+/* This C ABI is shared by the kernel driver and its image test harness.
+ * The owner serializes each F2_VOLUME. ReadBlock must synchronously fill 4096 bytes.
+ * No heap, CRT, OS calls or large kernel stack allocations inside the parser. */
+#include <stdint.h>
+#define F2_BLOCK 4096u
+#define F2_OK 0
+#define F2_END 1
+#define F2_BAD 2
+#define F2_UNSUPPORTED 3
+#define F2_IO 4
+#define F2_NOT_F2FS 5
+#define F2_FILE 1u
+#define F2_DIR 2u
+#define F2_SPECIAL 3u
+
+typedef int (*F2_READ_BLOCK)(void *context, uint32_t block, uint8_t *out);
+
+typedef struct {
+    uint64_t size;
+    int64_t atime, mtime, ctime, birth; /* Unix seconds */
+    uint32_t ino, block, kind, unsupported;
+    uint32_t inline_data, data_start, addresses, links;
+} F2_NODE;
+
+typedef struct {
+    F2_READ_BLOCK read_block;
+    void *context;
+    uint64_t bytes, cp_version, main_end;
+    uint32_t features, cp_flags, journal_count, serial;
+    uint16_t label[32]; /* NUL-terminated or 32 code units */
+    F2_NODE root;
+    uint8_t uuid[16];
+    /* Parser implementation may extend below this line. No dynamic storage. */
+    uint32_t cp, nat, sit, ssa, nat_bytes, sit_bytes, main_blk, seed, payload;
+    uint32_t nat_bitmap_start, sit_bitmap_start, sit_journal_count;
+    uint32_t summary_start;
+    struct { uint32_t segment, first_entry, entry_count; } current_data[3];
+    struct { uint32_t nid, owner, addr; uint8_t version; } journal[38];
+    struct { uint32_t segment; uint8_t record[74]; } sit_journal[6];
+    uint32_t checkpoint_block, scratch_valid, scratch_address[11];
+    uint8_t scratch[11][F2_BLOCK];
+} F2_VOLUME;
+
+typedef struct {
+    uint32_t ino;
+    uint16_t length;
+    uint8_t name[256]; /* exact UTF-8 bytes followed by NUL, no dot entries */
+} F2_ENTRY;
+
+int f2_mount(F2_VOLUME *v, F2_READ_BLOCK read_block, void *context, uint64_t capacity);
+int f2_inode(F2_VOLUME *v, uint32_t ino, F2_NODE *out);
+int f2_read(F2_VOLUME *v, const F2_NODE *node, uint64_t offset, uint8_t *out, uint32_t length, uint32_t *done);
+/* Opaque resumable cursor, 0 initially. Returns F2_END after the final entry. */
+int f2_next(F2_VOLUME *v, const F2_NODE *dir, uint64_t *cursor, F2_ENTRY *out);

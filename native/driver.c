@@ -1,0 +1,340 @@
+#include "fsd.h"
+
+DRIVER_INITIALIZE DriverEntry;
+static DRIVER_DISPATCH Dispatch;
+static PDEVICE_OBJECT Control;
+
+/* Directory requests can arrive as neither I/O. Lock and map their buffers
+ * before taking the volume resource: a fault can itself cause file I/O. */
+typedef struct {
+    PMDL Owned;
+    PVOID Data;
+    ULONG Length;
+} OUTPUT;
+
+static NTSTATUS MapOutput(PIRP irp, PIO_STACK_LOCATION sp, OUTPUT *out)
+{
+    switch (sp->MajorFunction) {
+    case IRP_MJ_READ:
+        if (sp->MinorFunction != IRP_MN_NORMAL) return STATUS_NOT_SUPPORTED;
+        out->Length = sp->Parameters.Read.Length;
+        break;
+    case IRP_MJ_DIRECTORY_CONTROL:
+        if (sp->MinorFunction != IRP_MN_QUERY_DIRECTORY) return STATUS_NOT_SUPPORTED;
+        out->Length = sp->Parameters.QueryDirectory.Length;
+        break;
+    case IRP_MJ_QUERY_INFORMATION:
+        out->Length = sp->Parameters.QueryFile.Length;
+        out->Data = irp->AssociatedIrp.SystemBuffer;
+        return out->Data ? STATUS_SUCCESS : STATUS_INFO_LENGTH_MISMATCH;
+    case IRP_MJ_QUERY_VOLUME_INFORMATION:
+        out->Length = sp->Parameters.QueryVolume.Length;
+        out->Data = irp->AssociatedIrp.SystemBuffer;
+        return out->Data ? STATUS_SUCCESS : STATUS_INFO_LENGTH_MISMATCH;
+    default:
+        return STATUS_SUCCESS;
+    }
+    if (!out->Length)
+        return sp->MajorFunction == IRP_MJ_READ ? STATUS_SUCCESS : STATUS_INFO_LENGTH_MISMATCH;
+    if (FlagOn(irp->Flags, IRP_BUFFERED_IO)) {
+        out->Data = irp->AssociatedIrp.SystemBuffer;
+        return out->Data ? STATUS_SUCCESS : STATUS_INVALID_USER_BUFFER;
+    }
+    PMDL mdl = irp->MdlAddress;
+    if (!mdl) {
+        if (!irp->UserBuffer || KeGetCurrentIrql() != PASSIVE_LEVEL ||
+            (irp->RequestorMode == UserMode && IoGetRequestorProcess(irp) != PsGetCurrentProcess()) ||
+            out->Length > 64u * 1024 * 1024) return STATUS_INVALID_USER_BUFFER;
+        mdl = IoAllocateMdl(irp->UserBuffer, out->Length, FALSE, FALSE, NULL);
+        if (!mdl) return STATUS_INSUFFICIENT_RESOURCES;
+        __try {
+            MmProbeAndLockPages(mdl, irp->RequestorMode, IoWriteAccess);
+        } __except (FsRtlIsNtstatusExpected(GetExceptionCode()) ?
+                    EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+            IoFreeMdl(mdl);
+            return STATUS_INVALID_USER_BUFFER;
+        }
+        out->Owned = mdl;
+    }
+    if (MmGetMdlByteCount(mdl) < out->Length) return STATUS_INVALID_USER_BUFFER;
+    out->Data = MmGetSystemAddressForMdlSafe(mdl, NormalPagePriority | MdlMappingNoExecute);
+    return out->Data ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
+}
+
+static NTSTATUS ReadFileData(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp,
+                             OUTPUT *out, PULONG_PTR written)
+{
+    BOOLEAN paging = BooleanFlagOn(irp->Flags, IRP_PAGING_IO);
+    if (c->Volume) return STATUS_ACCESS_DENIED; /* never expose raw sectors */
+    if (c->Fcb->Node.kind != F2_FILE) return STATUS_FILE_IS_A_DIRECTORY;
+    if (out->Length == 0) return STATUS_SUCCESS;
+    LONGLONG offset = sp->Parameters.Read.ByteOffset.QuadPart;
+    /* Sign-extend the WDK's 32-bit sentinel. 0x00000000fffffffe is a real offset. */
+    if (offset == (LONG)FILE_USE_FILE_POINTER_POSITION && FlagOn(sp->FileObject->Flags, FO_SYNCHRONOUS_IO))
+        offset = sp->FileObject->CurrentByteOffset.QuadPart;
+    if (offset < 0) return STATUS_INVALID_PARAMETER;
+    if ((ULONGLONG)offset >= c->Fcb->Node.size) return STATUS_END_OF_FILE;
+    uint32_t received = 0;
+    while (received < out->Length) {
+        if (irp->Cancel) return STATUS_CANCELLED;
+        uint32_t part = 0;
+        ULONG size = min(out->Length - received, 256u * 1024u);
+        int rc = f2_read(&v->Fs, &c->Fcb->Node, (uint64_t)offset + received,
+                         (PUCHAR)out->Data + received, size, &part);
+        if (rc != F2_OK) return F2Status(v, rc);
+        received += part;
+        if (part != size) break;
+    }
+    if (paging && received < out->Length)
+        RtlZeroMemory((PUCHAR)out->Data + received, out->Length - received);
+    if (!paging && FlagOn(sp->FileObject->Flags, FO_SYNCHRONOUS_IO))
+        sp->FileObject->CurrentByteOffset.QuadPart = offset + received;
+    *written = received;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS SetPosition(PIRP irp, PIO_STACK_LOCATION sp)
+{
+    if (sp->Parameters.SetFile.FileInformationClass != FilePositionInformation)
+        return STATUS_MEDIA_WRITE_PROTECTED;
+    PFILE_POSITION_INFORMATION position = irp->AssociatedIrp.SystemBuffer;
+    if (!position || sp->Parameters.SetFile.Length < sizeof(*position))
+        return STATUS_INFO_LENGTH_MISMATCH;
+    if (position->CurrentByteOffset.QuadPart < 0) return STATUS_INVALID_PARAMETER;
+    sp->FileObject->CurrentByteOffset = position->CurrentByteOffset;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS FileSystemControl(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp,
+                                  PULONG_PTR written)
+{
+    if (sp->MinorFunction != IRP_MN_USER_FS_REQUEST && sp->MinorFunction != IRP_MN_KERNEL_CALL)
+        return STATUS_INVALID_DEVICE_REQUEST;
+    ULONG code = sp->Parameters.FileSystemControl.FsControlCode;
+    ULONG size = sp->Parameters.FileSystemControl.OutputBufferLength;
+    if (code == FSCTL_GET_COMPRESSION) {
+        if (size < sizeof(USHORT) || !irp->AssociatedIrp.SystemBuffer) return STATUS_BUFFER_TOO_SMALL;
+        *(PUSHORT)irp->AssociatedIrp.SystemBuffer = COMPRESSION_FORMAT_NONE;
+        *written = sizeof(USHORT);
+        return STATUS_SUCCESS;
+    }
+    if (!c || !c->Volume) return STATUS_INVALID_DEVICE_REQUEST;
+    switch (code) {
+    case FSCTL_IS_VOLUME_MOUNTED: return STATUS_SUCCESS;
+    case FSCTL_IS_VOLUME_DIRTY:
+        if (size < sizeof(ULONG) || !irp->AssociatedIrp.SystemBuffer) return STATUS_BUFFER_TOO_SMALL;
+        *(PULONG)irp->AssociatedIrp.SystemBuffer = 0;
+        *written = sizeof(ULONG);
+        return STATUS_SUCCESS;
+    case FSCTL_LOCK_VOLUME:
+        if (irp->RequestorMode == UserMode &&
+            (irp->Tail.Overlay.Thread != PsGetCurrentThread() ||
+             IoGetRequestorProcess(irp) != PsGetCurrentProcess()))
+            return STATUS_PRIVILEGE_NOT_HELD;
+        if (!SeSinglePrivilegeCheck(SeExports->SeManageVolumePrivilege, irp->RequestorMode))
+            return STATUS_PRIVILEGE_NOT_HELD;
+        if (v->Handles != 1 || v->LockOwner) return STATUS_ACCESS_DENIED;
+        {
+            KIRQL saved;
+            IoAcquireVpbSpinLock(&saved);
+            v->LockOwner = sp->FileObject;
+            SetFlag(v->Vpb->Flags, VPB_LOCKED);
+            IoReleaseVpbSpinLock(saved);
+        }
+        return STATUS_SUCCESS;
+    case FSCTL_UNLOCK_VOLUME:
+        if (v->LockOwner != sp->FileObject) return STATUS_NOT_LOCKED;
+        F2Unlock(v);
+        return STATUS_SUCCESS;
+    case FSCTL_DISMOUNT_VOLUME:
+        if (v->LockOwner != sp->FileObject || v->Handles != 1) return STATUS_ACCESS_DENIED;
+        F2Detach(v);
+        return STATUS_SUCCESS;
+    default:
+        return STATUS_INVALID_DEVICE_REQUEST;
+    }
+}
+
+/* Allow only information requests. In particular, never pass arbitrary
+ * IOCTLs, filesystem writes or volume mutations to the underlying disk. */
+static NTSTATUS DeviceControl(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp,
+                              PULONG_PTR written)
+{
+    if (!c || !c->Volume) return STATUS_INVALID_DEVICE_REQUEST;
+    switch (sp->Parameters.DeviceIoControl.IoControlCode) {
+    case IOCTL_DISK_IS_WRITABLE: return STATUS_MEDIA_WRITE_PROTECTED;
+    case IOCTL_DISK_GET_LENGTH_INFO:
+    case IOCTL_DISK_GET_DRIVE_GEOMETRY:
+    case IOCTL_DISK_GET_PARTITION_INFO_EX:
+    case IOCTL_STORAGE_GET_DEVICE_NUMBER:
+        if (!IoForwardIrpSynchronously(v->Target, irp)) return STATUS_IO_DEVICE_ERROR;
+        *written = irp->IoStatus.Information;
+        return irp->IoStatus.Status;
+    default: return STATUS_INVALID_DEVICE_REQUEST;
+    }
+}
+
+static NTSTATUS Pnp(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp, PULONG_PTR written)
+{
+    UCHAR minor = sp->MinorFunction;
+    if (minor == IRP_MN_QUERY_REMOVE_DEVICE) {
+        if (v->Handles) return STATUS_DEVICE_BUSY;
+        v->Removing = TRUE;
+    }
+    if (minor == IRP_MN_CANCEL_REMOVE_DEVICE) v->Removing = FALSE;
+    BOOLEAN removing = (BOOLEAN)(minor == IRP_MN_REMOVE_DEVICE || minor == IRP_MN_SURPRISE_REMOVAL);
+    if (removing) v->Removing = TRUE;
+    NTSTATUS status = STATUS_IO_DEVICE_ERROR;
+    if (IoForwardIrpSynchronously(v->Target, irp)) {
+        status = irp->IoStatus.Status;
+        *written = irp->IoStatus.Information;
+    }
+    if (removing) F2Detach(v);
+    if (minor == IRP_MN_QUERY_REMOVE_DEVICE) {
+        if (NT_SUCCESS(status)) F2Detach(v);
+        else v->Removing = FALSE;
+    }
+    return status;
+}
+
+static NTSTATUS VolumeRequest(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp,
+                              OUTPUT *out, PULONG_PTR written)
+{
+    UCHAR op = sp->MajorFunction;
+    PFILE_OBJECT file = sp->FileObject;
+    if (op == IRP_MJ_CLOSE || op == IRP_MJ_CLEANUP) {
+        F2ReleaseFile(v, file, (BOOLEAN)(op == IRP_MJ_CLOSE));
+        return STATUS_SUCCESS;
+    }
+    if (op == IRP_MJ_SHUTDOWN || op == IRP_MJ_FLUSH_BUFFERS) return STATUS_SUCCESS;
+    if (op == IRP_MJ_PNP) return Pnp(v, irp, sp, written);
+    if (v->Retiring) return STATUS_DELETE_PENDING;
+    if (op == IRP_MJ_FILE_SYSTEM_CONTROL && sp->MinorFunction == IRP_MN_VERIFY_VOLUME)
+        return F2Verify(v, sp->Parameters.VerifyVolume.Vpb);
+    if (v->Dismounted || v->Removing) return STATUS_VOLUME_DISMOUNTED;
+    if (FlagOn(v->Vpb->RealDevice->Flags, DO_VERIFY_VOLUME)) {
+        if (KeGetCurrentIrql() != PASSIVE_LEVEL) return STATUS_VERIFY_REQUIRED;
+        NTSTATUS verify = F2Verify(v, v->Vpb);
+        if (!NT_SUCCESS(verify)) return verify;
+    }
+    if (irp->Cancel) return STATUS_CANCELLED;
+    if (op == IRP_MJ_CREATE) {
+        if (!file || !sp->Parameters.Create.SecurityContext) return STATUS_INVALID_PARAMETER;
+        NTSTATUS status = F2Open(v, sp);
+        if (NT_SUCCESS(status)) *written = FILE_OPENED;
+        return status;
+    }
+    if (op == IRP_MJ_QUERY_VOLUME_INFORMATION)
+        return F2QueryVolume(v, sp->Parameters.QueryVolume.FsInformationClass,
+                             out->Data, out->Length, written);
+    F2_CCB *c = file ? file->FsContext2 : NULL;
+    if (!c || (c->Cleaned && !FlagOn(irp->Flags, IRP_PAGING_IO))) return STATUS_FILE_CLOSED;
+    switch (op) {
+    case IRP_MJ_READ: {
+        NTSTATUS status = ReadFileData(v, c, irp, sp, out, written);
+        if (status != STATUS_VERIFY_REQUIRED || KeGetCurrentIrql() != PASSIVE_LEVEL) return status;
+        /* Recheck identity with this volume's private override reads. Never
+         * call back into the mount manager while holding the volume gate. */
+        status = F2Verify(v, v->Vpb);
+        return NT_SUCCESS(status) ? ReadFileData(v, c, irp, sp, out, written) : status;
+    }
+    case IRP_MJ_DIRECTORY_CONTROL:
+        return F2QueryDirectory(v, c, sp, out->Data, out->Length, written);
+    case IRP_MJ_QUERY_INFORMATION:
+        return F2QueryFile(v, c, file, sp->Parameters.QueryFile.FileInformationClass,
+                           out->Data, out->Length, written);
+    case IRP_MJ_SET_INFORMATION:
+        return SetPosition(irp, sp);
+    case IRP_MJ_DEVICE_CONTROL:
+        return DeviceControl(v, c, irp, sp, written);
+    case IRP_MJ_FILE_SYSTEM_CONTROL:
+        return FileSystemControl(v, c, irp, sp, written);
+    case IRP_MJ_WRITE:
+    case IRP_MJ_SET_VOLUME_INFORMATION:
+    case IRP_MJ_SET_SECURITY:
+    case IRP_MJ_SET_EA:
+    case IRP_MJ_SET_QUOTA:
+        return STATUS_MEDIA_WRITE_PROTECTED;
+    case IRP_MJ_QUERY_EA:
+        return STATUS_EAS_NOT_SUPPORTED;
+    default:
+        return STATUS_INVALID_DEVICE_REQUEST;
+    }
+}
+
+static NTSTATUS DispatchVolume(PDEVICE_OBJECT device, PIRP irp, PIO_STACK_LOCATION sp, PULONG_PTR written)
+{
+    F2_VCB *v = device->DeviceExtension;
+    if (!ExAcquireRundownProtection(&v->Lifetime)) return STATUS_DELETE_PENDING;
+    OUTPUT out = { 0 };
+    NTSTATUS status = MapOutput(irp, sp, &out);
+    if (NT_SUCCESS(status)) {
+        ExAcquireResourceExclusiveLite(&v->Gate, TRUE);
+        __try {
+            status = VolumeRequest(v, irp, sp, &out, written);
+        } __except (FsRtlIsNtstatusExpected(GetExceptionCode()) ?
+                    EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+            status = GetExceptionCode();
+            *written = 0;
+        }
+        if (v->Dismounted && !v->Retiring && !v->Handles) F2ScheduleRetirement(v);
+        ExReleaseResourceLite(&v->Gate);
+    }
+    if (out.Owned) {
+        MmUnlockPages(out.Owned);
+        IoFreeMdl(out.Owned);
+    }
+    ExReleaseRundownProtection(&v->Lifetime);
+    return status;
+}
+
+_Use_decl_annotations_
+static NTSTATUS Dispatch(PDEVICE_OBJECT device, PIRP irp)
+{
+    PIO_STACK_LOCATION sp = IoGetCurrentIrpStackLocation(irp);
+    ULONG_PTR written = 0;
+    NTSTATUS status = STATUS_INVALID_DEVICE_REQUEST;
+    KIRQL irql = KeGetCurrentIrql();
+    if (irql == PASSIVE_LEVEL || (irql == APC_LEVEL &&
+        (sp->MajorFunction == IRP_MJ_READ || sp->MajorFunction == IRP_MJ_WRITE ||
+         sp->MajorFunction == IRP_MJ_CLEANUP || sp->MajorFunction == IRP_MJ_CLOSE))) {
+        FsRtlEnterFileSystem();
+        BOOLEAN top = (IoGetTopLevelIrp() == NULL);
+        if (top) IoSetTopLevelIrp(irp);
+        if (device == Control) {
+            if (sp->MajorFunction == IRP_MJ_FILE_SYSTEM_CONTROL &&
+                sp->MinorFunction == IRP_MN_MOUNT_VOLUME)
+                status = F2Mount(device->DriverObject, sp);
+            else if (sp->MajorFunction == IRP_MJ_CLEANUP || sp->MajorFunction == IRP_MJ_CLOSE ||
+                     sp->MajorFunction == IRP_MJ_SHUTDOWN)
+                status = STATUS_SUCCESS;
+        } else {
+            status = DispatchVolume(device, irp, sp, &written);
+        }
+        if (top) IoSetTopLevelIrp(NULL);
+        FsRtlExitFileSystem();
+    }
+    irp->IoStatus.Status = status;
+    irp->IoStatus.Information = NT_ERROR(status) ? 0 : written;
+    IoCompleteRequest(irp, IO_NO_INCREMENT);
+    return status;
+}
+
+_Use_decl_annotations_
+NTSTATUS DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING servicePath)
+{
+    UNREFERENCED_PARAMETER(servicePath);
+    /* The filesys service already owns \FileSystem\F2fsRo as a driver
+     * object. Its control device must have a distinct object name. */
+    UNICODE_STRING name = RTL_CONSTANT_STRING(L"\\FileSystem\\F2fsRoControl");
+    for (ULONG i = 0; i <= IRP_MJ_MAXIMUM_FUNCTION; ++i) driver->MajorFunction[i] = Dispatch;
+    NTSTATUS status = IoCreateDevice(driver, 0, &name, FILE_DEVICE_DISK_FILE_SYSTEM,
+                                    FILE_DEVICE_SECURE_OPEN, FALSE, &Control);
+    if (!NT_SUCCESS(status)) return status;
+    /* Demand-start and low priority. No live unload while Windows may hold
+     * file objects, mounted volumes or filter references to this filesystem. */
+    SetFlag(Control->Flags, DO_LOW_PRIORITY_FILESYSTEM);
+    ClearFlag(Control->Flags, DO_DEVICE_INITIALIZING);
+    IoRegisterFileSystem(Control);
+    return STATUS_SUCCESS;
+}

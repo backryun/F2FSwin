@@ -1,0 +1,56 @@
+# F2FSwin
+
+F2FSwin is a read-only driver for the Flash-Friendly File System (F2FS) on
+Windows x64. It lets you browse F2FS volumes in File Explorer and copy files
+to another drive. The driver runs in the Windows kernel without WSL or WinFsp.
+
+**Experimental.** Testing so far has used virtual disks in a Windows 11
+Hyper-V guest. Use a disposable copy of a trusted volume. The driver does
+not enforce Linux ownership, permissions or ACLs.
+
+## Supported volumes
+
+F2FSwin supports single-device volumes with 4 KiB blocks and 512 blocks per
+segment. Unmount the volume cleanly on Linux first. The driver refuses to
+mount a volume that needs roll-forward recovery or orphan cleanup.
+
+The driver reads regular files, including inline data and sparse files.
+Compressed files are not supported.
+
+F2FSwin cannot open encrypted files or files protected by fs-verity, and
+it does not follow symbolic links. Directory listings may omit names that
+Windows cannot represent. The [F2FS feature table](docs/linux-7.3.8/features.md)
+documents how the driver handles individual flags (in Korean).
+
+## Build
+
+Install Visual Studio 2026 with the x64 C++ tools and Windows SDK 26100.
+The [build script](native/Build.ps1) downloads the matching WDK package
+from NuGet on the first build.
+
+Run this command from the repository root in PowerShell 7.
+
+```powershell
+pwsh -NoProfile -File .\native\Build.ps1 -Analyze
+```
+
+`-Analyze` enables MSVC static analysis. The build writes `F2fsRo.sys`,
+the INF and the catalog to `artifacts/native/`. It does not sign or install
+the driver.
+
+## Test without loading the driver
+
+The test suite also requires [uv](https://docs.astral.sh/uv/) and Python 3.14 or later.
+
+```powershell
+pwsh -NoProfile -File .\native\tests\Run-CoreTests.ps1
+pwsh -NoProfile -File .\native\tests\Run-QueryTests.ps1 -Analyze
+```
+
+The first suite reads the [test images](tests/fixtures) through the same C
+parser as the driver. The second checks how the driver reports file, directory
+and volume information to Windows. Both run in user mode.
+
+See [Driver notes](native/README.md) for the read path and test coverage.
+The [Hyper-V guide](native/tests/HyperV.md) (Korean) covers test signing and
+mounting a disposable virtual disk.

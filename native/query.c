@@ -1,0 +1,684 @@
+#include "fsd.h"
+
+static BOOLEAN
+ReservedName(PCWCH name, ULONG chars)
+{
+    static const UNICODE_STRING names[] = {
+        RTL_CONSTANT_STRING(L"CON"), RTL_CONSTANT_STRING(L"PRN"),
+        RTL_CONSTANT_STRING(L"AUX"), RTL_CONSTANT_STRING(L"NUL"),
+        RTL_CONSTANT_STRING(L"CONIN$"), RTL_CONSTANT_STRING(L"CONOUT$"),
+        RTL_CONSTANT_STRING(L"CLOCK$")
+    };
+    UNICODE_STRING stem;
+    ULONG end = 0;
+
+    while (end < chars && name[end] != L'.')
+        ++end;
+    while (end != 0 && name[end - 1] == L' ')
+        --end;
+
+    stem.Buffer = (PWCH)name;
+    stem.Length = (USHORT)(end * sizeof(WCHAR));
+    stem.MaximumLength = stem.Length;
+    for (ULONG i = 0; i < RTL_NUMBER_OF(names); ++i)
+        if (RtlEqualUnicodeString(&stem, &names[i], TRUE))
+            return TRUE;
+
+    if (end == 4) {
+        static const UNICODE_STRING com = RTL_CONSTANT_STRING(L"COM");
+        static const UNICODE_STRING lpt = RTL_CONSTANT_STRING(L"LPT");
+        WCHAR digit = name[3];
+        stem.Length = 3 * sizeof(WCHAR);
+        return (BOOLEAN)(((digit >= L'0' && digit <= L'9') ||
+                          digit == 0x00B9 || digit == 0x00B2 || digit == 0x00B3) &&
+                         (RtlEqualUnicodeString(&stem, &com, TRUE) ||
+                          RtlEqualUnicodeString(&stem, &lpt, TRUE)));
+    }
+    return FALSE;
+}
+
+NTSTATUS
+F2DecodeName(const F2_ENTRY *entry, UNICODE_STRING *name)
+{
+    ULONG bytes = 0;
+    ULONG chars;
+
+    name->Length = 0;
+    if (entry->length == 0 || entry->length > F2_NAME_MAX || name->Buffer == NULL)
+        return STATUS_OBJECT_NAME_INVALID;
+
+    /* STATUS_SOME_NOT_MAPPED is success by NT_SUCCESS but substitutes U+FFFD. */
+    if (RtlUTF8ToUnicodeN(name->Buffer, name->MaximumLength, &bytes,
+                          (PCCH)entry->name, entry->length) != STATUS_SUCCESS ||
+        bytes == 0 || bytes > F2_NAME_MAX * sizeof(WCHAR))
+        return STATUS_OBJECT_NAME_INVALID;
+
+    chars = bytes / sizeof(WCHAR);
+    for (ULONG i = 0; i < chars; ++i) {
+        WCHAR c = name->Buffer[i];
+        if (c < 0x20 || c == L'/' || c == L'\\' || c == L':' || c == L'<' ||
+            c == L'>' || c == L'"' || c == L'|' || c == L'?' || c == L'*')
+            return STATUS_OBJECT_NAME_INVALID;
+    }
+    if (name->Buffer[chars - 1] == L'.' || name->Buffer[chars - 1] == L' ' ||
+        ReservedName(name->Buffer, chars))
+        return STATUS_OBJECT_NAME_INVALID;
+
+    name->Length = (USHORT)bytes;
+    return STATUS_SUCCESS;
+}
+
+static LARGE_INTEGER
+FileTime(int64_t unixSeconds)
+{
+    LARGE_INTEGER result;
+    if (unixSeconds < -11644473600LL || unixSeconds > 253402300799LL)
+        unixSeconds = 0;
+    result.QuadPart = (unixSeconds + 11644473600LL) * 10000000LL;
+    return result;
+}
+
+static void
+BasicInfo(FILE_BASIC_INFORMATION *info, const F2_NODE *node)
+{
+    info->CreationTime = FileTime(node->birth);
+    info->LastAccessTime = FileTime(node->atime);
+    info->LastWriteTime = FileTime(node->mtime);
+    info->ChangeTime = FileTime(node->ctime);
+    info->FileAttributes = FILE_ATTRIBUTE_READONLY;
+    if (node->kind == F2_DIR)
+        info->FileAttributes |= FILE_ATTRIBUTE_DIRECTORY;
+}
+
+static LONGLONG
+FileSize(const F2_NODE *node)
+{
+    return node->kind == F2_DIR ? 0 : (LONGLONG)node->size;
+}
+
+static LONGLONG
+AllocationSize(const F2_NODE *node)
+{
+    return (FileSize(node) + F2_BLOCK - 1) & ~((LONGLONG)F2_BLOCK - 1);
+}
+
+static ULONG
+SectorSize(const F2_VCB *v)
+{
+    ULONG size = v->Target->SectorSize;
+    return size >= 512 && size <= F2_BLOCK && (size & (size - 1)) == 0 ? size : 512;
+}
+
+static ULONG
+FileMode(const FILE_OBJECT *file)
+{
+    ULONG mode = 0;
+    if (BooleanFlagOn(file->Flags, FO_SYNCHRONOUS_IO))
+        mode |= BooleanFlagOn(file->Flags, FO_ALERTABLE_IO) ?
+            FILE_SYNCHRONOUS_IO_ALERT : FILE_SYNCHRONOUS_IO_NONALERT;
+    if (BooleanFlagOn(file->Flags, FO_NO_INTERMEDIATE_BUFFERING))
+        mode |= FILE_NO_INTERMEDIATE_BUFFERING;
+    if (BooleanFlagOn(file->Flags, FO_SEQUENTIAL_ONLY))
+        mode |= FILE_SEQUENTIAL_ONLY;
+    if (BooleanFlagOn(file->Flags, FO_RANDOM_ACCESS))
+        mode |= FILE_RANDOM_ACCESS;
+    return mode;
+}
+
+static void
+StoreId128(PVOID buffer, ULONG ino)
+{
+    FILE_ID_128 id = {0};
+    RtlCopyMemory(id.Identifier, &ino, sizeof(ino));
+    RtlCopyMemory(buffer, &id, sizeof(id));
+}
+
+/* Variable-tail query structures carry the full name length when the caller's
+ * buffer can only hold a prefix. Never return a partial UTF-16 code point. */
+static NTSTATUS
+CopyName(PVOID buffer, ULONG header, ULONG capacity, PCWCH name, ULONG length, PULONG_PTR written)
+{
+    ULONG copied = min(length, (capacity - header) & ~1u);
+    if (copied != length && copied != 0) {
+        WCHAR last = name[copied / sizeof(WCHAR) - 1];
+        if (last >= 0xD800 && last <= 0xDBFF)
+            copied -= sizeof(WCHAR);
+    }
+    if (copied != 0)
+        RtlCopyMemory((PUCHAR)buffer + header, name, copied);
+    *written = (ULONG_PTR)header + copied;
+    return copied == length ? STATUS_SUCCESS : STATUS_BUFFER_OVERFLOW;
+}
+
+#define F2_FIXED(T, p) \
+    T *p = (T *)buffer; \
+    if (size < sizeof(T)) return STATUS_INFO_LENGTH_MISMATCH; \
+    RtlZeroMemory(p, sizeof(T)); \
+    *written = sizeof(T)
+
+#define F2_TAIL(T, p, field) \
+    T *p = (T *)buffer; \
+    ULONG header = FIELD_OFFSET(T, field); \
+    if (size < header) return STATUS_INFO_LENGTH_MISMATCH; \
+    RtlZeroMemory(p, header)
+
+static void
+StandardInfo(FILE_STANDARD_INFORMATION *info, const F2_CCB *ccb, const F2_NODE *node, ULONGLONG volumeBytes)
+{
+    info->AllocationSize.QuadPart = ccb->Volume ? (LONGLONG)volumeBytes : AllocationSize(node);
+    info->EndOfFile.QuadPart = ccb->Volume ? (LONGLONG)volumeBytes : FileSize(node);
+    info->NumberOfLinks = ccb->Volume ? 1 : node->links;
+    info->Directory = (BOOLEAN)(!ccb->Volume && node->kind == F2_DIR);
+}
+
+NTSTATUS
+F2QueryFile(F2_VCB *v, F2_CCB *ccb, PFILE_OBJECT file, FILE_INFORMATION_CLASS type,
+            PVOID buffer, ULONG size, PULONG_PTR written)
+{
+    static const UNICODE_STRING dataStream = RTL_CONSTANT_STRING(L"::$DATA");
+    const F2_NODE *node;
+    FILE_BASIC_INFORMATION basic = {0};
+    FILE_STANDARD_INFORMATION standard = {0};
+    ULONG fileId;
+
+    *written = 0;
+    if (file == NULL || ccb == NULL || (ccb->Fcb == NULL && !ccb->Volume))
+        return STATUS_INVALID_PARAMETER;
+    if (buffer == NULL || size == 0)
+        return STATUS_INFO_LENGTH_MISMATCH;
+
+    node = ccb->Volume ? &v->Fs.root : &ccb->Fcb->Node;
+    fileId = ccb->Volume ? 0 : node->ino;
+    BasicInfo(&basic, node);
+    if (ccb->Volume)
+        basic.FileAttributes &= ~FILE_ATTRIBUTE_DIRECTORY;
+    StandardInfo(&standard, ccb, node, v->Fs.bytes);
+
+    switch (type) {
+    case FileBasicInformation: {
+        F2_FIXED(FILE_BASIC_INFORMATION, out);
+        *out = basic;
+        break;
+    }
+    case FileStandardInformation: {
+        F2_FIXED(FILE_STANDARD_INFORMATION, out);
+        *out = standard;
+        break;
+    }
+    case FileStandardLinkInformation: {
+        F2_FIXED(FILE_STANDARD_LINK_INFORMATION, out);
+        out->NumberOfAccessibleLinks = standard.NumberOfLinks;
+        out->TotalNumberOfLinks = standard.NumberOfLinks;
+        out->Directory = standard.Directory;
+        break;
+    }
+    case FileInternalInformation: {
+        F2_FIXED(FILE_INTERNAL_INFORMATION, out);
+        out->IndexNumber.QuadPart = fileId;
+        break;
+    }
+    case FilePositionInformation: {
+        F2_FIXED(FILE_POSITION_INFORMATION, out);
+        out->CurrentByteOffset = file->CurrentByteOffset;
+        break;
+    }
+    case FileEaInformation: {
+        F2_FIXED(FILE_EA_INFORMATION, out);
+        out->EaSize = 0;
+        break;
+    }
+    case FileModeInformation: {
+        F2_FIXED(FILE_MODE_INFORMATION, out);
+        out->Mode = FileMode(file);
+        break;
+    }
+    case FileAccessInformation: {
+        F2_FIXED(FILE_ACCESS_INFORMATION, out);
+        out->AccessFlags = ccb->Access;
+        break;
+    }
+    case FileAlignmentInformation: {
+        F2_FIXED(FILE_ALIGNMENT_INFORMATION, out);
+        out->AlignmentRequirement = v->Target->AlignmentRequirement;
+        break;
+    }
+    case FileAttributeTagInformation: {
+        F2_FIXED(FILE_ATTRIBUTE_TAG_INFORMATION, out);
+        out->FileAttributes = basic.FileAttributes;
+        break;
+    }
+    case FileIsRemoteDeviceInformation: {
+        F2_FIXED(FILE_IS_REMOTE_DEVICE_INFORMATION, out);
+        out->IsRemote = FALSE;
+        break;
+    }
+    case FileNameInformation:
+    case FileNormalizedNameInformation: {
+        F2_TAIL(FILE_NAME_INFORMATION, out, FileName);
+        out->FileNameLength = ccb->Name.Length;
+        return CopyName(out, header, size, ccb->Name.Buffer, ccb->Name.Length, written);
+    }
+    case FileAllInformation: {
+        F2_TAIL(FILE_ALL_INFORMATION, out, NameInformation.FileName);
+        out->BasicInformation = basic;
+        out->StandardInformation = standard;
+        out->InternalInformation.IndexNumber.QuadPart = fileId;
+        out->AccessInformation.AccessFlags = ccb->Access;
+        out->PositionInformation.CurrentByteOffset = file->CurrentByteOffset;
+        out->ModeInformation.Mode = FileMode(file);
+        out->AlignmentInformation.AlignmentRequirement = v->Target->AlignmentRequirement;
+        out->NameInformation.FileNameLength = ccb->Name.Length;
+        return CopyName(out, header, size, ccb->Name.Buffer, ccb->Name.Length, written);
+    }
+    case FileNetworkOpenInformation: {
+        F2_FIXED(FILE_NETWORK_OPEN_INFORMATION, out);
+        out->CreationTime = basic.CreationTime;
+        out->LastAccessTime = basic.LastAccessTime;
+        out->LastWriteTime = basic.LastWriteTime;
+        out->ChangeTime = basic.ChangeTime;
+        out->AllocationSize = standard.AllocationSize;
+        out->EndOfFile = standard.EndOfFile;
+        out->FileAttributes = basic.FileAttributes;
+        break;
+    }
+    case FileStatInformation: {
+        F2_FIXED(FILE_STAT_INFORMATION, out);
+        out->FileId.QuadPart = fileId;
+        out->CreationTime = basic.CreationTime;
+        out->LastAccessTime = basic.LastAccessTime;
+        out->LastWriteTime = basic.LastWriteTime;
+        out->ChangeTime = basic.ChangeTime;
+        out->AllocationSize = standard.AllocationSize;
+        out->EndOfFile = standard.EndOfFile;
+        out->FileAttributes = basic.FileAttributes;
+        out->NumberOfLinks = standard.NumberOfLinks;
+        out->EffectiveAccess = ccb->Access;
+        break;
+    }
+#if NTDDI_VERSION >= NTDDI_WIN11_ZN
+    case FileStatBasicInformation: {
+        F2_FIXED(FILE_STAT_BASIC_INFORMATION, out);
+        out->FileId.QuadPart = fileId;
+        out->CreationTime = basic.CreationTime;
+        out->LastAccessTime = basic.LastAccessTime;
+        out->LastWriteTime = basic.LastWriteTime;
+        out->ChangeTime = basic.ChangeTime;
+        out->AllocationSize = standard.AllocationSize;
+        out->EndOfFile = standard.EndOfFile;
+        out->FileAttributes = basic.FileAttributes;
+        out->NumberOfLinks = standard.NumberOfLinks;
+        out->DeviceType = FILE_DEVICE_DISK_FILE_SYSTEM;
+        out->DeviceCharacteristics = FILE_READ_ONLY_DEVICE |
+                                     (v->Target->Characteristics & FILE_REMOVABLE_MEDIA);
+        out->VolumeSerialNumber.QuadPart = v->Fs.serial;
+        StoreId128(&out->FileId128, fileId);
+        break;
+    }
+#endif
+    case FileCaseSensitiveInformation: {
+        F2_FIXED(FILE_CASE_SENSITIVE_INFORMATION, out);
+        out->Flags = standard.Directory ? FILE_CS_FLAG_CASE_SENSITIVE_DIR : 0;
+        break;
+    }
+    case FileIdInformation: {
+        F2_FIXED(FILE_ID_INFORMATION, out);
+        out->VolumeSerialNumber = v->Fs.serial;
+        StoreId128(&out->FileId, fileId);
+        break;
+    }
+    case FileStreamInformation: {
+        if (standard.Directory || ccb->Volume)
+            break;
+        F2_TAIL(FILE_STREAM_INFORMATION, out, StreamName);
+        out->StreamNameLength = dataStream.Length;
+        out->StreamSize = standard.EndOfFile;
+        out->StreamAllocationSize = standard.AllocationSize;
+        return CopyName(out, header, size, dataStream.Buffer, dataStream.Length, written);
+    }
+    case FileCompressionInformation: {
+        F2_FIXED(FILE_COMPRESSION_INFORMATION, out);
+        out->CompressedFileSize = standard.EndOfFile;
+        out->CompressionFormat = COMPRESSION_FORMAT_NONE;
+        break;
+    }
+    default:
+        return STATUS_INVALID_INFO_CLASS;
+    }
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS
+F2QueryVolume(F2_VCB *v, FS_INFORMATION_CLASS type, PVOID buffer, ULONG size, PULONG_PTR written)
+{
+    static const UNICODE_STRING fileSystemName = RTL_CONSTANT_STRING(L"F2FS");
+    ULONG sector = SectorSize(v);
+    ULONG sectorsPerUnit = F2_BLOCK / sector;
+    ULONGLONG units = v->Fs.bytes / F2_BLOCK;
+
+    *written = 0;
+    if (buffer == NULL || size == 0)
+        return STATUS_INFO_LENGTH_MISMATCH;
+    switch (type) {
+    case FileFsVolumeInformation: {
+        ULONG chars = 0;
+        F2_TAIL(FILE_FS_VOLUME_INFORMATION, out, VolumeLabel);
+        while (chars < RTL_NUMBER_OF(v->Fs.label) && v->Fs.label[chars] != 0)
+            ++chars;
+        out->VolumeCreationTime = FileTime(v->Fs.root.birth);
+        out->VolumeSerialNumber = v->Fs.serial;
+        out->VolumeLabelLength = chars * sizeof(WCHAR);
+        return CopyName(out, header, size, (PCWCH)v->Fs.label, out->VolumeLabelLength, written);
+    }
+    case FileFsSizeInformation: {
+        F2_FIXED(FILE_FS_SIZE_INFORMATION, out);
+        out->TotalAllocationUnits.QuadPart = (LONGLONG)units;
+        out->SectorsPerAllocationUnit = sectorsPerUnit;
+        out->BytesPerSector = sector;
+        break;
+    }
+    case FileFsFullSizeInformation: {
+        F2_FIXED(FILE_FS_FULL_SIZE_INFORMATION, out);
+        out->TotalAllocationUnits.QuadPart = (LONGLONG)units;
+        out->SectorsPerAllocationUnit = sectorsPerUnit;
+        out->BytesPerSector = sector;
+        break;
+    }
+    case FileFsFullSizeInformationEx: {
+        F2_FIXED(FILE_FS_FULL_SIZE_INFORMATION_EX, out);
+        out->ActualTotalAllocationUnits = units;
+        out->CallerTotalAllocationUnits = units;
+        out->UsedAllocationUnits = units;
+        out->SectorsPerAllocationUnit = sectorsPerUnit;
+        out->BytesPerSector = sector;
+        break;
+    }
+    case FileFsAttributeInformation: {
+        F2_TAIL(FILE_FS_ATTRIBUTE_INFORMATION, out, FileSystemName);
+        out->FileSystemAttributes = FILE_CASE_SENSITIVE_SEARCH | FILE_CASE_PRESERVED_NAMES |
+                                    FILE_UNICODE_ON_DISK | FILE_READ_ONLY_VOLUME | FILE_SUPPORTS_HARD_LINKS;
+        out->MaximumComponentNameLength = F2_NAME_MAX;
+        out->FileSystemNameLength = fileSystemName.Length;
+        return CopyName(out, header, size, fileSystemName.Buffer, fileSystemName.Length, written);
+    }
+    case FileFsDeviceInformation: {
+        F2_FIXED(FILE_FS_DEVICE_INFORMATION, out);
+        out->DeviceType = FILE_DEVICE_DISK;
+        out->Characteristics = FILE_READ_ONLY_DEVICE |
+                               (v->Target->Characteristics & FILE_REMOVABLE_MEDIA);
+        break;
+    }
+    case FileFsSectorSizeInformation: {
+        F2_FIXED(FILE_FS_SECTOR_SIZE_INFORMATION, out);
+        out->LogicalBytesPerSector = sector;
+        out->PhysicalBytesPerSectorForAtomicity = sector;
+        out->PhysicalBytesPerSectorForPerformance = sector;
+        out->FileSystemEffectivePhysicalBytesPerSectorForAtomicity = sector;
+        out->ByteOffsetForSectorAlignment = SSINFO_OFFSET_UNKNOWN;
+        out->ByteOffsetForPartitionAlignment = SSINFO_OFFSET_UNKNOWN;
+        break;
+    }
+    default:
+        return STATUS_INVALID_INFO_CLASS;
+    }
+    return STATUS_SUCCESS;
+}
+
+#undef F2_TAIL
+#undef F2_FIXED
+
+typedef struct _F2_DIR_FORMAT {
+    FILE_INFORMATION_CLASS Type;
+    ULONG NameOffset;
+    ULONG Id64Offset;   /* 0 when there is no corresponding field */
+    ULONG Id128Offset;
+} F2_DIR_FORMAT;
+
+#define F2_FORMAT(t, s)         {t, FIELD_OFFSET(s, FileName), 0, 0}
+#define F2_FORMAT_ID64(t, s)    {t, FIELD_OFFSET(s, FileName), FIELD_OFFSET(s, FileId), 0}
+#define F2_FORMAT_ID128(t, s)   {t, FIELD_OFFSET(s, FileName), 0, FIELD_OFFSET(s, FileId)}
+#define F2_FORMAT_BOTH(t, s)    {t, FIELD_OFFSET(s, FileName), FIELD_OFFSET(s, FileId), FIELD_OFFSET(s, FileId128)}
+static const F2_DIR_FORMAT DirectoryFormats[] = {
+    F2_FORMAT(FileNamesInformation, FILE_NAMES_INFORMATION),
+    F2_FORMAT(FileDirectoryInformation, FILE_DIRECTORY_INFORMATION),
+    F2_FORMAT(FileFullDirectoryInformation, FILE_FULL_DIR_INFORMATION),
+    F2_FORMAT(FileBothDirectoryInformation, FILE_BOTH_DIR_INFORMATION),
+    F2_FORMAT_ID64(FileIdFullDirectoryInformation, FILE_ID_FULL_DIR_INFORMATION),
+    F2_FORMAT_ID64(FileIdBothDirectoryInformation, FILE_ID_BOTH_DIR_INFORMATION),
+    F2_FORMAT_ID128(FileIdExtdDirectoryInformation, FILE_ID_EXTD_DIR_INFORMATION),
+    F2_FORMAT_ID128(FileIdExtdBothDirectoryInformation, FILE_ID_EXTD_BOTH_DIR_INFORMATION),
+    F2_FORMAT_ID64(FileId64ExtdDirectoryInformation, FILE_ID_64_EXTD_DIR_INFORMATION),
+    F2_FORMAT_ID64(FileId64ExtdBothDirectoryInformation, FILE_ID_64_EXTD_BOTH_DIR_INFORMATION),
+    F2_FORMAT_BOTH(FileIdAllExtdDirectoryInformation, FILE_ID_ALL_EXTD_DIR_INFORMATION),
+    F2_FORMAT_BOTH(FileIdAllExtdBothDirectoryInformation, FILE_ID_ALL_EXTD_BOTH_DIR_INFORMATION)
+};
+#undef F2_FORMAT
+#undef F2_FORMAT_ID64
+#undef F2_FORMAT_ID128
+#undef F2_FORMAT_BOTH
+
+static void
+DirectoryHeader(const F2_DIR_FORMAT *format, PUCHAR target, const F2_NODE *node, ULONG index, ULONG nameBytes)
+{
+    RtlZeroMemory(target, format->NameOffset);
+    if (format->Type == FileNamesInformation) {
+        PFILE_NAMES_INFORMATION row = (PFILE_NAMES_INFORMATION)target;
+        row->FileIndex = index;
+        row->FileNameLength = nameBytes;
+    } else {
+        /* All the other formats share the FILE_DIRECTORY_INFORMATION prefix. */
+        PFILE_DIRECTORY_INFORMATION row = (PFILE_DIRECTORY_INFORMATION)target;
+        FILE_BASIC_INFORMATION basic = {0};
+        BasicInfo(&basic, node);
+        row->FileIndex = index;
+        row->CreationTime = basic.CreationTime;
+        row->LastAccessTime = basic.LastAccessTime;
+        row->LastWriteTime = basic.LastWriteTime;
+        row->ChangeTime = basic.ChangeTime;
+        row->EndOfFile.QuadPart = FileSize(node);
+        row->AllocationSize.QuadPart = AllocationSize(node);
+        row->FileAttributes = basic.FileAttributes;
+        row->FileNameLength = nameBytes;
+        if (format->Id64Offset != 0) {
+            LARGE_INTEGER id;
+            id.QuadPart = node->ino;
+            RtlCopyMemory(target + format->Id64Offset, &id, sizeof(id));
+        }
+        if (format->Id128Offset != 0)
+            StoreId128(target + format->Id128Offset, node->ino);
+    }
+}
+
+static NTSTATUS
+CapturePattern(PCUNICODE_STRING source, UNICODE_STRING *out)
+{
+    UNICODE_STRING copy;
+    NTSTATUS status = STATUS_SUCCESS;
+
+    RtlZeroMemory(out, sizeof(*out));
+    if (source == NULL)
+        return STATUS_SUCCESS;
+
+    /* I/O Manager captures this structured input in the IRP, as consumed by
+     * FastFAT. Take a private copy for the CCB, including filter-built IRPs. */
+    __try {
+        copy = *source;
+        if ((copy.Length & 1) != 0 || copy.Length > copy.MaximumLength ||
+            copy.Length > F2_NAME_MAX * sizeof(WCHAR)) {
+            status = STATUS_INVALID_PARAMETER;
+        } else if (copy.Length != 0) {
+            if (copy.Buffer == NULL) {
+                status = STATUS_INVALID_PARAMETER;
+            } else {
+                out->Buffer = ExAllocatePool2(POOL_FLAG_NON_PAGED, copy.Length, F2_TAG);
+                if (out->Buffer == NULL) {
+                    status = STATUS_INSUFFICIENT_RESOURCES;
+                } else {
+                    RtlCopyMemory(out->Buffer, copy.Buffer, copy.Length);
+                    out->Length = copy.Length;
+                    out->MaximumLength = copy.Length;
+                }
+            }
+        }
+    } __except ((GetExceptionCode() == STATUS_ACCESS_VIOLATION ||
+                  GetExceptionCode() == STATUS_DATATYPE_MISALIGNMENT ||
+                  GetExceptionCode() == STATUS_IN_PAGE_ERROR ||
+                  GetExceptionCode() == STATUS_GUARD_PAGE_VIOLATION) ?
+                 EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+        status = GetExceptionCode();
+    }
+
+    if (!NT_SUCCESS(status) && out->Buffer != NULL) {
+        ExFreePoolWithTag(out->Buffer, F2_TAG);
+        RtlZeroMemory(out, sizeof(*out));
+    }
+    return status;
+}
+
+static NTSTATUS
+MatchName(UNICODE_STRING *pattern, UNICODE_STRING *name, BOOLEAN ignoreCase, BOOLEAN *matches)
+{
+    *matches = TRUE;
+    if (pattern->Length == 0)
+        return STATUS_SUCCESS;
+
+    /* FsRtl may allocate temporary matching state and raise on allocation failure. */
+    __try {
+        *matches = FsRtlIsNameInUnUpcasedExpression(pattern, name, ignoreCase, NULL);
+    } __except (GetExceptionCode() == STATUS_INSUFFICIENT_RESOURCES ?
+                 EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS
+F2QueryDirectory(F2_VCB *v, F2_CCB *ccb, PIO_STACK_LOCATION stack,
+                 PVOID buffer, ULONG size, PULONG_PTR written)
+{
+    const F2_DIR_FORMAT *format = NULL;
+    ULONG_PTR current = 0, previous = 0;
+    F2_ENTRY entry;
+    F2_NODE node;
+    WCHAR nameBuffer[F2_NAME_MAX];
+    UNICODE_STRING name, temporary = {0};
+    UNICODE_STRING *pattern;
+    BOOLEAN noUpdate, initial, ignoreCase;
+    uint64_t cursor;
+    ULONG_PTR alignmentMask;
+    NTSTATUS status;
+
+    *written = 0;
+    if (stack == NULL || stack->FileObject == NULL || ccb == NULL)
+        return STATUS_INVALID_PARAMETER;
+    if (ccb->Volume || ccb->Fcb == NULL || ccb->Fcb->Node.kind != F2_DIR)
+        return STATUS_NOT_A_DIRECTORY;
+
+    for (ULONG i = 0; i < RTL_NUMBER_OF(DirectoryFormats); ++i)
+        if (DirectoryFormats[i].Type == stack->Parameters.QueryDirectory.FileInformationClass) {
+            format = &DirectoryFormats[i];
+            break;
+        }
+    if (format == NULL)
+        return STATUS_INVALID_INFO_CLASS;
+    if (buffer == NULL || size < format->NameOffset)
+        return STATUS_BUFFER_TOO_SMALL;
+    alignmentMask = format->Type == FileNamesInformation ? 3 : 7;
+    if (((ULONG_PTR)buffer & alignmentMask) != 0)
+        return STATUS_DATATYPE_MISALIGNMENT;
+    if (ccb->Fcb->Node.unsupported)
+        return STATUS_NOT_SUPPORTED;
+
+    pattern = &ccb->Pattern;
+    noUpdate = BooleanFlagOn(stack->Flags, SL_NO_CURSOR_UPDATE);
+    initial = ccb->FirstQuery;
+    ignoreCase = !BooleanFlagOn(stack->FileObject->Flags, FO_OPENED_CASE_SENSITIVE);
+    if (noUpdate && stack->Parameters.QueryDirectory.FileName != NULL) {
+        status = CapturePattern(stack->Parameters.QueryDirectory.FileName, &temporary);
+        if (!NT_SUCCESS(status))
+            return status;
+        pattern = &temporary;
+    } else if (initial && !noUpdate) {
+        status = CapturePattern(stack->Parameters.QueryDirectory.FileName, &ccb->Pattern);
+        if (!NT_SUCCESS(status))
+            return status;
+        ccb->FirstQuery = FALSE;
+    }
+    cursor = (noUpdate || initial || BooleanFlagOn(stack->Flags, SL_RESTART_SCAN)) ? 0 : ccb->Cursor;
+    if (BooleanFlagOn(stack->Flags, SL_INDEX_SPECIFIED))
+        cursor = stack->Parameters.QueryDirectory.FileIndex;
+
+    name.Buffer = nameBuffer;
+    name.MaximumLength = sizeof(nameBuffer);
+    for (;;) {
+        uint64_t candidate = cursor;
+        int code = f2_next(&v->Fs, &ccb->Fcb->Node, &candidate, &entry);
+        BOOLEAN matches;
+        ULONG_PTR recordBytes;
+
+        if (code == F2_END) {
+            status = *written != 0 ? STATUS_SUCCESS : initial ? STATUS_NO_SUCH_FILE : STATUS_NO_MORE_FILES;
+            break;
+        }
+        if (code != F2_OK || candidate <= cursor) {
+            status = *written != 0 ? STATUS_SUCCESS : F2Status(v, code == F2_OK ? F2_BAD : code);
+            break;
+        }
+
+        if (!NT_SUCCESS(F2DecodeName(&entry, &name))) {
+            cursor = candidate;
+            continue;
+        }
+        status = MatchName(pattern, &name, ignoreCase, &matches);
+        if (!NT_SUCCESS(status)) {
+            if (*written != 0)
+                status = STATUS_SUCCESS;
+            break;
+        }
+        if (!matches) {
+            cursor = candidate;
+            continue;
+        }
+
+        if ((ULONG_PTR)format->NameOffset + name.Length > size - current &&
+            (*written != 0 || !initial)) {
+            status = STATUS_SUCCESS;
+            break;
+        }
+
+        if (format->Type != FileNamesInformation) {
+            code = f2_inode(&v->Fs, entry.ino, &node);
+            if (code != F2_OK) {
+                status = *written != 0 ? STATUS_SUCCESS : F2Status(v, code);
+                break;
+            }
+        } else {
+            RtlZeroMemory(&node, sizeof(node));
+        }
+
+        if (*written != 0) {
+            RtlZeroMemory((PUCHAR)buffer + *written, current - *written);
+            *(PULONG)((PUCHAR)buffer + previous) = (ULONG)(current - previous);
+        }
+        DirectoryHeader(format, (PUCHAR)buffer + current, &node,
+                         candidate <= MAXULONG ? (ULONG)candidate : 0, name.Length);
+        status = CopyName((PUCHAR)buffer + current, format->NameOffset, size - (ULONG)current,
+                          name.Buffer, name.Length, &recordBytes);
+        *written = current + recordBytes;
+        if (status == STATUS_BUFFER_OVERFLOW)
+            break; /* retry from the same entry with a larger buffer */
+
+        cursor = candidate;
+        if (BooleanFlagOn(stack->Flags, SL_RETURN_SINGLE_ENTRY))
+            break;
+        previous = current;
+        current = (*written + alignmentMask) & ~alignmentMask;
+        if (current > size || format->NameOffset > size - current)
+            break;
+    }
+
+    if (!noUpdate)
+        ccb->Cursor = cursor;
+    if (temporary.Buffer != NULL)
+        ExFreePoolWithTag(temporary.Buffer, F2_TAG);
+    return status;
+}

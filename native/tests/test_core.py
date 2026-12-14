@@ -1,0 +1,718 @@
+"""Test the same C translation unit linked into the F2FS kernel driver."""
+
+import ctypes as c
+from contextlib import contextmanager
+import gzip
+import hashlib
+import json
+from pathlib import Path
+import random
+import struct
+import sys
+import zlib
+
+BLOCK_SIZE = 4096
+BLOCKS_PER_SEGMENT = 512
+SIT_RECORD_SIZE = 74
+SIT_PER_BLOCK = BLOCK_SIZE // SIT_RECORD_SIZE
+SUMMARY_JOURNAL = 7 * BLOCKS_PER_SEGMENT
+SUMMARY_JOURNAL_SIZE = BLOCK_SIZE - SUMMARY_JOURNAL - 5
+MAGIC = 0xF2F52010
+OK, END, BAD, UNSUPPORTED, IO, NOT_F2FS = range(6)
+FILE, DIR = 1, 2
+FIXTURES = Path(__file__).resolve().parents[2] / "tests" / "fixtures"
+READ_BLOCK = c.CFUNCTYPE(c.c_int, c.c_void_p, c.c_uint32, c.POINTER(c.c_uint8))
+
+
+class Node(c.Structure):
+    _fields_ = [
+        ("size", c.c_uint64),
+        ("atime", c.c_int64),
+        ("mtime", c.c_int64),
+        ("ctime", c.c_int64),
+        ("birth", c.c_int64),
+        ("ino", c.c_uint32),
+        ("block", c.c_uint32),
+        ("kind", c.c_uint32),
+        ("unsupported", c.c_uint32),
+        ("inline_data", c.c_uint32),
+        ("data_start", c.c_uint32),
+        ("addresses", c.c_uint32),
+        ("links", c.c_uint32),
+    ]
+
+
+class Entry(c.Structure):
+    _fields_ = [
+        ("ino", c.c_uint32),
+        ("length", c.c_uint16),
+        ("name", c.c_uint8 * 256),
+    ]
+
+
+def bind(dll):
+    dll.new_volume.argtypes = []
+    dll.new_volume.restype = c.c_void_p
+    dll.delete_volume.argtypes = [c.c_void_p]
+    dll.delete_volume.restype = None
+    dll.inspect_volume.argtypes = [c.c_void_p, c.POINTER(c.c_uint64), c.POINTER(c.c_uint16)]
+    dll.inspect_volume.restype = None
+    for object_type, exported in [(Node, dll.node_size), (Entry, dll.entry_size)]:
+        exported.argtypes = []
+        exported.restype = c.c_uint32
+        assert c.sizeof(object_type) == exported(), object_type
+    dll.f2_mount.argtypes = [c.c_void_p, READ_BLOCK, c.c_void_p, c.c_uint64]
+    dll.f2_mount.restype = c.c_int
+    dll.f2_inode.argtypes = [c.c_void_p, c.c_uint32, c.POINTER(Node)]
+    dll.f2_inode.restype = c.c_int
+    dll.f2_read.argtypes = [
+        c.c_void_p, c.POINTER(Node), c.c_uint64, c.POINTER(c.c_uint8), c.c_uint32,
+        c.POINTER(c.c_uint32),
+    ]
+    dll.f2_read.restype = c.c_int
+    dll.f2_next.argtypes = [c.c_void_p, c.POINTER(Node), c.POINTER(c.c_uint64), c.POINTER(Entry)]
+    dll.f2_next.restype = c.c_int
+
+
+class Image:
+    def __init__(self, data, capacity=None):
+        self.data = data
+        self.capacity = len(data) if capacity is None else capacity
+        self.modified = {}
+        self.failed = set()
+        self.outside = None
+        self.callback = READ_BLOCK(self.read_block)
+
+    def read_block(self, _context, index, dest):
+        offset = index * BLOCK_SIZE
+        if offset + BLOCK_SIZE > min(self.capacity, len(self.data)):
+            self.outside = index
+            return IO
+        if index in self.failed:
+            return IO
+        block = self.modified.get(index)
+        if block is None:
+            block = self.data[offset:offset + BLOCK_SIZE]
+        c.memmove(dest, block, BLOCK_SIZE)
+        return OK
+
+    def mutate(self, offset, value):
+        block, start = divmod(offset, BLOCK_SIZE)
+        previous = self.modified.get(block)
+        if previous is None:
+            previous = self.data[block * BLOCK_SIZE:(block + 1) * BLOCK_SIZE]
+        assert len(previous) == BLOCK_SIZE and start + len(value) <= BLOCK_SIZE
+        self.modified[block] = previous[:start] + value + previous[start + len(value):]
+
+    def flip(self, offset):
+        block, start = divmod(offset, BLOCK_SIZE)
+        previous = self.modified.get(block)
+        value = previous[start] if previous is not None else self.data[offset]
+        self.mutate(offset, bytes([value ^ 1]))
+
+
+class Volume:
+    def __init__(self, dll, image):
+        self.dll = dll
+        self.image = image
+        self.handle = dll.new_volume()
+        assert self.handle
+        self.mount_status = dll.f2_mount(self.handle, image.callback, None, image.capacity)
+
+    def volume_info(self):
+        info = (c.c_uint64 * 6)()
+        label = (c.c_uint16 * 32)()
+        self.dll.inspect_volume(self.handle, info, label)
+        return list(info), bytes(label).decode("utf-16-le").split("\0", 1)[0]
+
+    def inode(self, number):
+        node = Node()
+        result = self.dll.f2_inode(self.handle, number, c.byref(node))
+        assert result == OK, ("inode", number, result)
+        return node
+
+    def next_entry(self, node, cursor):
+        entry = Entry()
+        response = self.dll.f2_next(self.handle, c.byref(node), c.byref(cursor), c.byref(entry))
+        return response, entry
+
+    def directory(self, node):
+        cursor = c.c_uint64(0)
+        entries = set()
+        while True:
+            previous = cursor.value
+            result, entry = self.next_entry(node, cursor)
+            if result == END:
+                return
+            assert result == OK, ("directory", node.ino, result)
+            assert cursor.value != previous, ("directory cursor stalled", node.ino, previous)
+            assert 1 <= entry.length < len(entry.name) and entry.name[entry.length] == 0
+            name = bytes(entry.name[:entry.length]).decode("utf-8")
+            assert name not in {".", ".."} and name not in entries and "\0" not in name
+            entries.add(name)
+            assert len(entries) <= 1024, "Unexpected number of entries in test fixture"
+            yield name, self.inode(entry.ino)
+
+    def read(self, node, offset, count, buffer=None):
+        if buffer is None:
+            buffer = (c.c_uint8 * count)()
+        done = c.c_uint32(0xFFFFFFFF)
+        result = self.dll.f2_read(self.handle, c.byref(node), offset, buffer, count, c.byref(done))
+        assert done.value <= count, ("read count", done.value, count)
+        return result, bytes(buffer[:done.value])
+
+    def digest(self, node):
+        digest = hashlib.sha256()
+        chunk = 65537
+        buffer = (c.c_uint8 * chunk)()
+        position = 0
+        while position < node.size:
+            result, data = self.read(node, position, chunk, buffer)
+            assert result == OK and len(data) == min(chunk, node.size - position), (node.ino, result, position)
+            digest.update(data)
+            position += len(data)
+        result, data = self.read(node, node.size, 1)
+        assert result in (OK, END) and data == b"", ("eof", node.ino, result)
+        return digest.hexdigest()
+
+
+@contextmanager
+def opened(dll, image, *status):
+    volume = Volume(dll, image)
+    try:
+        assert volume.mount_status in (status or (OK,)), ("mount", volume.mount_status, status)
+        yield volume
+    finally:
+        dll.delete_volume(volume.handle)
+    assert image.outside is None, ("parser requested block beyond source", image.outside)
+
+
+def walk(volume, node, prefix="", ancestors=frozenset()):
+    assert node.kind == DIR and not node.unsupported and node.ino not in ancestors
+    for name, child in volume.directory(node):
+        path = prefix + name
+        yield path, child
+        if child.kind == DIR:
+            yield from walk(volume, child, path + "/", ancestors | {node.ino})
+
+
+def fixture(name):
+    with gzip.open(FIXTURES / f"{name}.img.gz", "rb") as source:
+        return source.read()
+
+
+def u32(data, offset):
+    return struct.unpack_from("<I", data, offset)[0]
+
+
+def page(data, block):
+    return data[block * BLOCK_SIZE:(block + 1) * BLOCK_SIZE]
+
+
+def checkpoint(data):
+    first = u32(data, 1024 + 76)
+    starts = [first, first + BLOCKS_PER_SEGMENT]
+    address = max(starts, key=lambda start: struct.unpack_from("<Q", data, start * BLOCK_SIZE)[0])
+    return address, bytearray(page(data, address))
+
+
+def crc32(data, seed=MAGIC):
+    return zlib.crc32(data, seed ^ 0xFFFFFFFF) ^ 0xFFFFFFFF
+
+
+def rewrite_checkpoint(image, address, head):
+    crc_offset = u32(head, 164)
+    check = crc32(head[crc_offset + 4:], crc32(head[:crc_offset]))
+    struct.pack_into("<I", head, crc_offset, check)
+    tail = address + u32(head, 136) - 1
+    image.mutate(address * BLOCK_SIZE, bytes(head))
+    image.mutate(tail * BLOCK_SIZE, bytes(head))
+
+
+def rewrite_super(image, offset, value):
+    for block in (0, 1):
+        sb = bytearray(image.modified.get(block, page(image.data, block))[1024:])
+        struct.pack_into("<I", sb, offset, value)
+        if u32(sb, 2180) & 0x800:
+            struct.pack_into("<I", sb, 3068, crc32(sb[:3068]))
+        image.mutate(block * BLOCK_SIZE + 1024, bytes(sb))
+
+
+def rewrite_inode(image, node, change):
+    raw = bytearray(page(image.data, node.block))
+    uuid = image.data[1024 + 108:1024 + 124]
+    seed = crc32(uuid, 0xFFFFFFFF)
+    seed = crc32(raw[4076:4080], seed)
+    seed = crc32(raw[68:72], seed)
+    assert crc32(raw[:368] + bytes(4) + raw[372:], seed) == u32(raw, 368)
+    change(raw)
+    struct.pack_into("<I", raw, 368, crc32(raw[:368] + bytes(4) + raw[372:], seed))
+    image.mutate(node.block * BLOCK_SIZE, bytes(raw))
+
+
+def sit_location(data, block):
+    address, head = checkpoint(data)
+    assert u32(data, 1024 + 1664) == 0 and not u32(head, 132) & 0x400
+    main = u32(data, 1024 + 92)
+    segment, bit = divmod(block - main, BLOCKS_PER_SEGMENT)
+    index, slot = divmod(segment, SIT_PER_BLOCK)
+    sit_base = u32(data, 1024 + 80)
+    half_size = u32(head, 156) * 8
+    second = bool(head[192 + index // 8] & (0x80 >> (index % 8)))
+    table = sit_base + index + (half_size if second else 0)
+    inactive = sit_base + index + (0 if second else half_size)
+    return segment, bit, index, table, inactive, table * BLOCK_SIZE + slot * SIT_RECORD_SIZE
+
+
+def sit_without_block(record, bit):
+    updated = bytearray(record)
+    map_byte, mask = 2 + bit // 8, 0x80 >> (bit % 8)
+    assert updated[map_byte] & mask
+    updated[map_byte] &= ~mask
+    encoded = struct.unpack_from("<H", updated)[0]
+    struct.pack_into("<H", updated, 0, encoded - 1)
+    return bytes(updated)
+
+
+def test_checkpoint_layouts(dll, data):
+    address, original = checkpoint(data)
+    for flag in (2, 0x8000, 0x80000000):
+        changed = Image(data)
+        head = original.copy()
+        struct.pack_into("<I", head, 132, u32(head, 132) | flag)
+        rewrite_checkpoint(changed, address, head)
+        with opened(dll, changed, BAD):
+            pass
+    print("PASS rejected orphan and unknown checkpoint flags with valid CRC.")
+    old_summary = u32(original, 140)
+    old_count = u32(original, 136)
+    assert not u32(original, 132) & 4 and old_count - old_summary == 7
+    wrong_summary = Image(data)
+    head = original.copy()
+    struct.pack_into("<I", head, 140, old_summary + 1)
+    rewrite_checkpoint(wrong_summary, address, head)
+    with opened(dll, wrong_summary, BAD):
+        pass
+
+    wrong_payload = Image(data)
+    rewrite_super(wrong_payload, 1664, old_summary)
+    with opened(dll, wrong_payload, BAD):
+        pass
+
+    sit_length, nat_length = struct.unpack_from("<II", original, 156)
+    sit = original[192:192 + sit_length]
+    nat = original[192 + sit_length:192 + sit_length + nat_length]
+    payload = Image(data)
+    rewrite_super(payload, 1664, 1)
+    head = original.copy()
+    head[192:4092] = bytes(4092 - 192)
+    head[192:192 + nat_length] = nat
+    struct.pack_into("<II", head, 136, old_count + 1, old_summary + 1)
+    payload.mutate((address + 1) * BLOCK_SIZE, bytes(sit).ljust(BLOCK_SIZE, b"\0"))
+    for index in range(old_summary, old_count - 1):
+        payload.mutate((address + index + 1) * BLOCK_SIZE, page(data, address + index))
+    rewrite_checkpoint(payload, address, head)
+    with opened(dll, payload) as volume:
+        assert volume.inode(3).kind == DIR
+
+    # Grow the SIT in the advertised geometry while keeping the one-block
+    # payload. Only superblocks and the checkpoint are backed by this overlay.
+    # A correct parser rejects the impossible bitmap before further disk I/O.
+    sit_segments = u32(data, 1024 + 56)
+    oversized_sit = 130
+    delta_segments = oversized_sit - sit_segments
+    delta_blocks = delta_segments * BLOCKS_PER_SEGMENT
+    truncated_payload = Image(data, len(data) + delta_blocks * BLOCK_SIZE)
+    truncated_payload.modified.update(payload.modified)
+    rewrite_super(truncated_payload, 56, oversized_sit)
+    rewrite_super(truncated_payload, 48, u32(data, 1024 + 48) + delta_segments)
+    for offset in (36, 84, 88, 92):
+        rewrite_super(truncated_payload, offset, u32(data, 1024 + offset) + delta_blocks)
+    struct.pack_into("<I", head, 156, oversized_sit * BLOCKS_PER_SEGMENT // 16)
+    rewrite_checkpoint(truncated_payload, address, head)
+    with opened(dll, truncated_payload, BAD):
+        pass
+
+    large_nat = Image(data)
+    head = original.copy()
+    head[192:4092] = bytes(4092 - 192)
+    struct.pack_into("<I", head, 132, u32(head, 132) | 0x400)
+    struct.pack_into("<I", head, 164, 192)
+    head[196:196 + nat_length + sit_length] = nat + sit
+    rewrite_checkpoint(large_nat, address, head)
+    with opened(dll, large_nat) as volume:
+        assert volume.inode(3).kind == DIR
+
+    assert u32(original, 132) & 0x80
+    overlapping_nat_bits = Image(data)
+    head = original.copy()
+    final_summary = BLOCKS_PER_SEGMENT - 7
+    struct.pack_into("<II", head, 136, BLOCKS_PER_SEGMENT, final_summary)
+    for i in range(6):
+        overlapping_nat_bits.mutate(
+            (address + final_summary + i) * BLOCK_SIZE, page(data, address + old_summary + i)
+        )
+    rewrite_checkpoint(overlapping_nat_bits, address, head)
+    with opened(dll, overlapping_nat_bits, BAD):
+        pass
+    print("PASS checkpoint geometry: exact noncompact summary, payload bounds and ordinary/large NAT bitmaps.")
+
+
+def test_sit_table(dll, data, root, file):
+    cp, head = checkpoint(data)
+    assert not u32(head, 132) & 4
+    segment, bit, index, table, inactive, offset = sit_location(data, root.block)
+    record = data[offset:offset + SIT_RECORD_SIZE]
+    removed = Image(data)
+    removed.mutate(offset, sit_without_block(record, bit))
+    removed.failed.add(root.block)
+    with opened(dll, removed, BAD):
+        pass
+
+    second_copy = Image(data)
+    second_copy.mutate(inactive * BLOCK_SIZE, page(data, table))
+    second_copy.mutate(table * BLOCK_SIZE, bytes(BLOCK_SIZE))
+    head[192 + index // 8] ^= 0x80 >> (index % 8)
+    rewrite_checkpoint(second_copy, cp, head)
+    with opened(dll, second_copy) as volume:
+        assert volume.inode(3).block == root.block
+        assert volume.read(volume.inode(file.ino), 0, 16)[0] == OK
+
+    # The cold-data summary comes third in the noncompact checkpoint. Its
+    # entries override any matching segment in the active SIT copy.
+    overridden = Image(data)
+    normal_journal = (cp + u32(head, 140) + 2) * BLOCK_SIZE + SUMMARY_JOURNAL
+    overridden.mutate(normal_journal, struct.pack("<HI", 1, segment) + record)
+    overridden.mutate(offset, bytes(SIT_RECORD_SIZE))
+    with opened(dll, overridden) as volume:
+        assert volume.inode(3).block == root.block
+
+    block = u32(data, file.block * BLOCK_SIZE + file.data_start)
+    _, bit, _, _, _, offset = sit_location(data, block)
+    record = data[offset:offset + SIT_RECORD_SIZE]
+    wrong_kind = bytearray(record)
+    encoded = struct.unpack_from("<H", record)[0]
+    struct.pack_into("<H", wrong_kind, 0, (3 << 10) | (encoded & 0x3ff))
+    wrong_count = bytearray(record)
+    struct.pack_into("<H", wrong_count, 0, encoded ^ 1)
+    for bad_record in (sit_without_block(record, bit), wrong_kind, wrong_count):
+        invalid = Image(data)
+        invalid.mutate(offset, bad_record)
+        invalid.failed.add(block)
+        with opened(dll, invalid) as volume:
+            assert volume.read(volume.inode(file.ino), 0, 16) == (BAD, b"")
+    print("PASS SIT table: copy selection, noncompact journal override, and invalid node/data addresses.")
+
+
+def test_compact_sit(dll, data, root):
+    cp, head = checkpoint(data)
+    assert u32(head, 132) & 4
+    journal = (cp + u32(head, 140)) * BLOCK_SIZE + SUMMARY_JOURNAL_SIZE
+    count = struct.unpack_from("<H", data, journal)[0]
+    segment, bit, _, _, _, table_offset = sit_location(data, root.block)
+    positions = [journal + 2 + index * (4 + SIT_RECORD_SIZE) for index in range(count)]
+    record_offset = next(position + 4 for position in positions if u32(data, position) == segment)
+    record = data[record_offset:record_offset + SIT_RECORD_SIZE]
+    active_zero = Image(data)
+    active_zero.mutate(table_offset, bytes(SIT_RECORD_SIZE))
+    with opened(dll, active_zero) as volume:
+        assert volume.inode(3).block == root.block
+
+    removed = Image(data)
+    removed.mutate(record_offset, sit_without_block(record, bit))
+    removed.failed.add(root.block)
+    with opened(dll, removed, BAD):
+        pass
+
+    for offset, change in (
+        (journal, struct.pack("<H", 7)),
+        (positions[0], struct.pack("<I", 0xffffffff)),
+        (positions[1], struct.pack("<I", u32(data, positions[0]))),
+    ):
+        bad_journal = Image(data)
+        bad_journal.mutate(offset, change)
+        with opened(dll, bad_journal, BAD):
+            pass
+    print("PASS compact SIT journal: override precedence and invalid count, segment, duplicate and live bit.")
+
+
+def test_inode_validation(dll, data, root, file):
+    missing_extra_feature = Image(data)
+    rewrite_super(missing_extra_feature, 2180, u32(data, 1024 + 2180) & ~8)
+    with opened(dll, missing_extra_feature, BAD):
+        pass
+
+    for offset, layout, value in (
+        (12, "<I", 1),                 # Single link on a directory.
+        (24, "<Q", 0),                 # No inode block.
+        (76, "<I", root.ino),          # Self-referential xattr node.
+        (76, "<I", 0xffffffff),        # Out-of-range xattr node.
+        (360, "<H", 0),                # Extra attribute flag with no bytes.
+        (362, "<H", 904),              # Beyond the Linux maximum.
+    ):
+        invalid = Image(data)
+        rewrite_inode(invalid, root, lambda raw: struct.pack_into(layout, raw, offset, value))
+        with opened(dll, invalid, BAD):
+            pass
+
+    missing_extra = Image(data)
+    rewrite_inode(missing_extra, root, lambda raw: raw.__setitem__(3, raw[3] & ~0x20))
+    with opened(dll, missing_extra, BAD):
+        pass
+
+    def short_xattr(raw):
+        raw[3] |= 1
+        struct.pack_into("<H", raw, 362, 5)
+
+    invalid = Image(data)
+    rewrite_inode(invalid, root, short_xattr)
+    with opened(dll, invalid, BAD):
+        pass
+
+    verity = Image(data)
+    rewrite_super(verity, 2180, u32(data, 1024 + 2180) | 0x400)
+    rewrite_inode(verity, file, lambda raw: raw.__setitem__(2, raw[2] | 0x40))
+    with opened(dll, verity) as volume:
+        inode = volume.inode(file.ino)
+        assert inode.unsupported and volume.read(inode, 0, 16) == (UNSUPPORTED, b"")
+    print("PASS inode validation: attribute bounds and dependencies, link/block checks and fs-verity refusal.")
+
+
+def test_data_owner(dll, data, large, other):
+    cp, head = checkpoint(data)
+    start = large.block * BLOCK_SIZE + large.data_start
+    alternate = other.block * BLOCK_SIZE + other.data_start
+    main = u32(data, 1024 + 92)
+    segment, slot = divmod(u32(data, start) - main, BLOCKS_PER_SEGMENT)
+    currents = struct.unpack_from("<III", head, 84)
+    assert segment not in currents
+    ssa = (u32(data, 1024 + 88) + segment) * BLOCK_SIZE
+    assert u32(data, ssa + 7 * slot) == large.ino
+    current, index = divmod(u32(data, alternate) - main, BLOCKS_PER_SEGMENT)
+    ordinal = currents.index(current)
+    assert head[176 + ordinal] == 1 and not u32(head, 132) & 4
+    current_page = (cp + u32(head, 140) + ordinal) * BLOCK_SIZE
+    assert u32(data, current_page + index * 7) == other.ino
+    for target in (start + 4, alternate):
+        changed = Image(data)
+        changed.mutate(start, data[target:target + 4])
+        with opened(dll, changed) as volume:
+            assert volume.read(volume.inode(large.ino), 0, 16) == (BAD, b"")
+    for node, base, which in ((large, ssa, slot), (other, current_page, index)):
+        for byte in (7 * which, 7 * which + 4, 7 * which + 5, BLOCK_SIZE - 5):
+            changed = Image(data)
+            changed.flip(base + byte)
+            with opened(dll, changed) as volume:
+                assert volume.read(volume.inode(node.ino), 0, 16) == (BAD, b"")
+    print("PASS SSA and current SSR: parent NID, version, node offset, footer and live block ownership.")
+
+
+def test_baseline(dll):
+    data = fixture("sample")
+    with opened(dll, Image(data)) as volume:
+        info, label = volume.volume_info()
+        assert label == "F2FS-RO" and info[0] == len(data) and info[3] & 1 and info[5] == 3
+        manifest = {}
+        for line in (FIXTURES / "expected.sha256").read_text(encoding="utf-8").splitlines():
+            digest, path = line.split("  ", 1)
+            manifest[path] = digest
+        entries = dict(walk(volume, volume.inode(info[5])))
+        assert len(list(volume.directory(entries["crowded"]))) == 240
+        files = {path: node for path, node in entries.items() if node.kind == FILE}
+        assert len(files) == len(manifest) == 247 and files.keys() == manifest.keys()
+        for path, digest in manifest.items():
+            assert volume.digest(files[path]) == digest, path
+        node = files["folder/large.bin"]
+        assert node.size == 13 * 1024 * 1024 and not node.inline_data
+        first_pointer = BLOCK_SIZE * node.block + node.data_start
+        folder = entries["crowded"]
+        assert not folder.inline_data
+        first_directory_data = struct.unpack_from(
+            "<I", data, BLOCK_SIZE * folder.block + folder.data_start
+        )[0] * BLOCK_SIZE
+        for nid in (0, 1, 2, 0xFFFFFFFF):
+            result = dll.f2_inode(volume.handle, nid, c.byref(Node()))
+            assert result != OK, ("invalid nid was accepted", nid)
+        root = volume.inode(3)
+    # Range validation must run before the lower I/O callback.
+    invalid = Image(data)
+    invalid.mutate(first_pointer, struct.pack("<I", len(data) // BLOCK_SIZE))
+    with opened(dll, invalid) as volume:
+        result, contents = volume.read(volume.inode(node.ino), 0, 16)
+        assert result != OK and not contents, ("out-of-range file pointer", result)
+    malformed = Image(data)
+    slots = (BLOCK_SIZE * 8) // (19 * 8 + 1)
+    dentry_area = BLOCK_SIZE - slots * 19
+    first_slot = next(
+        index for index in range(slots)
+        if data[first_directory_data + index // 8] & (1 << (index % 8))
+    )
+    malformed.mutate(
+        first_directory_data + dentry_area + first_slot * 11 + 8, struct.pack("<H", 256)
+    )
+    with opened(dll, malformed) as volume:
+        cursor = c.c_uint64(0)
+        result, _entry = volume.next_entry(volume.inode(folder.ino), cursor)
+        assert result not in (OK, END) and cursor.value == 0, ("dentry bounds", result)
+    test_checkpoint_layouts(dll, data)
+    test_data_owner(dll, data, node, files["folder/zeroes.bin"])
+    test_sit_table(dll, data, root, node)
+    print("PASS sample.img: 247 SHA-256 matches, 240-entry directory, UTF-8 and large-file reads.")
+
+
+def test_two_summary_pages(dll, data, sparse):
+    # Place the four compact entries of modern.img after an SSR segment.
+    cp, head = checkpoint(data)
+    first = cp + u32(head, 140)
+    total = u32(head, 136)
+    assert u32(head, 132) & 4 and total == 6
+    assert struct.unpack_from("<HHH", head, 116) == (4, 0, 0)
+    previous, empty = struct.unpack_from("<II", head, 84)
+    struct.pack_into("<II", head, 84, empty, previous)
+    struct.pack_into("<HH", head, 116, 0, 4)
+    head[176] = 1
+    struct.pack_into("<I", head, 136, total + 1)
+    journals = 2 * SUMMARY_JOURNAL_SIZE
+    first_count = (BLOCK_SIZE - 5 - journals) // 7
+    original = page(data, first)
+    second = bytearray(BLOCK_SIZE)
+    start = (BLOCKS_PER_SEGMENT - first_count) * 7
+    second[start:start + 28] = original[journals:journals + 28]
+    assert u32(second, start + 7) == sparse.ino
+    shifted = Image(data)
+    shifted.mutate(first * BLOCK_SIZE, original[:journals].ljust(BLOCK_SIZE, b"\0"))
+    shifted.mutate((first + 1) * BLOCK_SIZE, bytes(second))
+    for offset in range(1, 4):
+        shifted.mutate((first + 1 + offset) * BLOCK_SIZE, page(data, first + offset))
+    rewrite_checkpoint(shifted, cp, head)
+    with opened(dll, shifted) as volume:
+        assert volume.read(volume.inode(sparse.ino), 0, 4) == (OK, b"F2FS")
+    shifted.flip((first + 1) * BLOCK_SIZE + start + 7)
+    with opened(dll, shifted) as volume:
+        assert volume.read(volume.inode(sparse.ino), 0, 4) == (BAD, b"")
+    print("PASS compact summaries across two pages with SSR prefix and owner check.")
+
+
+def test_modern(dll):
+    data = fixture("modern")
+    manifest = json.loads((FIXTURES / "modern-expected.json").read_text(encoding="utf-8"))
+    with opened(dll, Image(data)) as volume:
+        info, _label = volume.volume_info()
+        assert info[1] == 0x968 and info[3] & 1
+        root = volume.inode(info[5])
+        entries = dict(walk(volume, root))
+        assert entries["folder"].inline_data and entries["tiny.txt"].inline_data
+        for path, file in manifest["files"].items():
+            assert entries[path].size == file["size"] and volume.digest(entries[path]) == file["sha256"], path
+        sparse = entries["sparse.bin"]
+        assert sparse.size == manifest["sparse.bin"]["size"]
+        for part in manifest["sparse.bin"]["parts"]:
+            contents = bytes.fromhex(part["hex"])
+            assert volume.read(sparse, part["offset"], len(contents)) == (OK, contents)
+        tail = manifest["sparse.bin"]["parts"][-1]["offset"]
+        for offset in (2055, 4 * 1024 * 1024, 204800003, tail - 16384):
+            assert volume.read(sparse, offset, 8193) == (OK, b"\0" * 8193)
+        assert volume.read(sparse, sparse.size - 1, 32) == (OK, b"\n")
+        assert volume.read(sparse, sparse.size + 1, 32) in ((OK, b""), (END, b""))
+    print("PASS modern.img: 5 SHA-256 matches, inline directory/data and 5 GiB sparse ranges.")
+    test_inode_validation(dll, data, root, sparse)
+    test_compact_sit(dll, data, root)
+    test_two_summary_pages(dll, data, sparse)
+    return data, root.block, info
+
+
+def test_journal(dll):
+    with opened(dll, Image(fixture("journal"))) as volume:
+        info, _label = volume.volume_info()
+        assert info[4] == 2
+        entries = dict(walk(volume, volume.inode(info[5])))
+        assert volume.digest(entries["journal-added.txt"]) == (
+            "b5cb382597b20477532991dd78e57c2f430b746c1e07f370ef2e77aa8febf54f"
+        )
+    print("PASS journal.img: two checkpoint overrides, including root and journal-added.txt.")
+
+
+def test_errors(dll, data, root_block, info):
+    all_failures = (BAD, UNSUPPORTED, IO, NOT_F2FS)
+    for capacity in (0, BLOCK_SIZE, 2 * BLOCK_SIZE, len(data) - 1):
+        with opened(dll, Image(data, capacity), *all_failures):
+            pass
+
+    fallback = Image(data)
+    fallback.flip(1024 + 150)
+    with opened(dll, fallback) as volume:
+        assert volume.volume_info()[0] == info
+
+    corrupt = Image(data)
+    corrupt.flip(1024 + 150)
+    corrupt.flip(BLOCK_SIZE + 1024 + 150)
+    with opened(dll, corrupt, *all_failures):
+        pass
+
+    corrupt = Image(data)
+    corrupt.flip(root_block * BLOCK_SIZE + 40)
+    with opened(dll, corrupt, *all_failures):
+        pass
+
+    cp_addr = struct.unpack_from("<I", data, 1024 + 76)[0]
+    pack_starts = (cp_addr, cp_addr + 512)
+    fallback = Image(data)
+    latest = next(
+        address for address in pack_starts
+        if struct.unpack_from("<Q", data, address * BLOCK_SIZE)[0] == info[2]
+    )
+    fallback.flip(latest * BLOCK_SIZE + 100)
+    with opened(dll, fallback) as volume:
+        assert volume.volume_info()[0][2] != info[2], "did not fall back to older checkpoint"
+
+    corrupt = Image(data)
+    dirty = Image(data)
+    for address in pack_starts:
+        offset = address * BLOCK_SIZE
+        count = struct.unpack_from("<I", data, offset + 136)[0]
+        corrupt.flip((address + count - 1) * BLOCK_SIZE + 100)
+        for block in (address, address + count - 1):
+            start = block * BLOCK_SIZE
+            copy = bytearray(data[start:start + BLOCK_SIZE])
+            flags = struct.unpack_from("<I", copy, 132)[0]
+            crc_offset = struct.unpack_from("<I", copy, 164)[0]
+            crc = zlib.crc32(copy[:crc_offset], MAGIC ^ 0xFFFFFFFF)
+            crc = zlib.crc32(copy[crc_offset + 4:], crc) ^ 0xFFFFFFFF
+            assert crc == struct.unpack_from("<I", copy, crc_offset)[0]
+            struct.pack_into("<I", copy, 132, flags & ~1)
+            crc = zlib.crc32(copy[:crc_offset], MAGIC ^ 0xFFFFFFFF)
+            crc = zlib.crc32(copy[crc_offset + 4:], crc) ^ 0xFFFFFFFF
+            struct.pack_into("<I", copy, crc_offset, crc)
+            dirty.mutate(start, bytes(copy))
+
+    with opened(dll, corrupt, *all_failures):
+        pass
+    with opened(dll, dirty, *all_failures):
+        pass
+
+    failed = Image(data)
+    failed.failed = {root_block}
+    with opened(dll, failed, *all_failures):
+        pass
+
+    rng = random.Random(0xF2F52010)
+    for index in range(32):
+        raw = bytearray(rng.randbytes(2 * BLOCK_SIZE))
+        if index % 2 == 0:
+            struct.pack_into("<I", raw, 1024, MAGIC)
+        with opened(dll, Image(bytes(raw)), *all_failures):
+            pass
+    print("PASS rejected truncated/random input, bad checkpoint/inode CRC, dirty volume and I/O failure.")
+
+
+def main():
+    dll = c.CDLL(str(Path(sys.argv[1]).resolve()))
+    bind(dll)
+    test_baseline(dll)
+    test_errors(dll, *test_modern(dll))
+    test_journal(dll)
+    print("PASS native C parser regression tests.")
+
+
+if __name__ == "__main__":
+    main()

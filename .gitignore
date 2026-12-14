@@ -1,0 +1,22 @@
+# Local builds and test runs
+/.lab/
+/artifacts/
+/native/tests/evidence/
+.vs/
+__pycache__/
+*.user
+*.dmp
+*.etl
+*.vhd
+*.vhdx
+*.avhdx
+*.img
+*.iso
+*.zip
+
+# Local signing material
+*.key
+*.pem
+*.pfx
+*.p12
+*.cer

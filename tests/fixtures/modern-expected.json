@@ -1,0 +1,37 @@
+{
+  "files": {
+    "tiny.txt": {
+      "size": 19,
+      "sha256": "01b6630a0c93fd1039893aa6454719ca64fd6bfd3453e32616d9c1accc07f422"
+    },
+    "empty.txt": {
+      "size": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "folder/nested.txt": {
+      "size": 35,
+      "sha256": "9c354541dfe740734dc7c6f04fd1af62a908b5886372ed182616783cd3ea285a"
+    },
+    "folder/한글.txt": {
+      "size": 23,
+      "sha256": "6edae18c205cd51535021795bb54f33fd42f1b0a9b24d11ea2ef8b6c6761a1ee"
+    },
+    "한글 폴더/한글 파일.txt": {
+      "size": 14,
+      "sha256": "ed07460a7a5d09b29700f84ec6ab6c5f8e377056f45a490eff0cf77053321426"
+    }
+  },
+  "sparse.bin": {
+    "size": 5368709274,
+    "parts": [
+      {
+        "offset": 0,
+        "hex": "46324653207370617273652073746172740a"
+      },
+      {
+        "offset": 5368709243,
+        "hex": "4632465320737061727365207461696c206265796f6e64203520476942210a"
+      }
+    ]
+  }
+}

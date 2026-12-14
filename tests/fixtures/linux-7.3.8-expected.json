@@ -1,0 +1,30 @@
+{
+  "tiny.txt": {
+    "size": 19,
+    "sha256": "01b6630a0c93fd1039893aa6454719ca64fd6bfd3453e32616d9c1accc07f422"
+  },
+  "empty.txt": {
+    "size": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "folder/nested.txt": {
+    "size": 35,
+    "sha256": "9c354541dfe740734dc7c6f04fd1af62a908b5886372ed182616783cd3ea285a"
+  },
+  "folder/한글.txt": {
+    "size": 23,
+    "sha256": "6edae18c205cd51535021795bb54f33fd42f1b0a9b24d11ea2ef8b6c6761a1ee"
+  },
+  "한글 폴더/한글 파일.txt": {
+    "size": 14,
+    "sha256": "ed07460a7a5d09b29700f84ec6ab6c5f8e377056f45a490eff0cf77053321426"
+  },
+  "linux738/linux-7.3.8.txt": {
+    "size": 33,
+    "sha256": "e97652cdfe5f39e36a8c7fd853532b28fc6f1513cd295d9305653bb603a00c7e"
+  },
+  "linux738/한글 파일.txt": {
+    "size": 38,
+    "sha256": "349afe77a5d1f73a3514e2737d98e4d7c7f888b27cf8fa1dbed126c0b1d26be2"
+  }
+}
