@@ -70,7 +70,7 @@ Linux `v7.3.8`의 `fs/f2fs/` 하위 31개 파일을 기준으로 정리했습니
 | `shrinker.c` | 볼륨 간 메모리 회수 목록, NAT/nid/extent 캐시 축소와 inode 캐시 기부를 담당합니다. [캐시 회수][shrinker] | Windows 커널 자원과 파서 캐시의 자체 한도를 사용합니다. |
 | `super.c` | 파일시스템 등록, mount/remount/unmount, 옵션·장치·슈퍼블록·체크포인트 검증, 오류 정책, 통계/쿼터·fscrypt·NFS export 연결입니다. [볼륨 마운트][mount] · [슈퍼블록 검증][super-check] | Windows FSD가 로컬 파티션을 등록·검증하고, 지원하지 않는 형식은 마운트를 거부합니다. |
 | `sysfs.c` | Linux 런타임 상태·정책을 proc/sysfs 객체에 연결하고 통계 출력과 등록/정리 수명을 관리합니다. [상태 등록][sysfs] | Windows 읽기 경로와 독립적입니다. |
-| `verity.c` | 데이터 EOF 뒤 Merkle 트리와 descriptor 위치, enable 수명과 오류 정리, 검증에 필요한 메타데이터 읽기·readahead를 제공합니다. [verity 접점][verity] | fs-verity가 적용된 파일은 열기·읽기를 거부합니다. |
+| `verity.c` | 데이터 EOF 뒤 Merkle 트리와 descriptor 위치, enable 수명과 오류 정리, 검증에 필요한 메타데이터 읽기·readahead를 제공합니다. [verity 접점][verity] | [서명 없는 v1 파일](../../native/README.md#fs-verity)의 설명자를 열 때 검사하고, 요청 범위의 해시가 일치한 블록만 전달합니다. |
 | `xattr.c` | namespace별 get/set/list 보안 확인, 인라인·별도 xattr 노드 경계 검사와 읽기/재할당, 보안 훅·캐시입니다. [xattr 읽기][xattr] · [xattr 쓰기][xattr-write] | 인라인과 외부 노드를 이어서 속성을 읽고 `user.*`만 [Windows EA](../../native/README.md#extended-attributes)로 제공합니다. |
 | `xattr.h` | xattr 헤더·엔트리 길이와 패딩, namespace 인덱스, 인라인/외부 레이아웃 도우미와 조건부 함수입니다. [xattr 자료형][xattr-header] | 헤더와 항목 길이, 4바이트 정렬 및 이름 공간별 중복을 검사합니다. |
 

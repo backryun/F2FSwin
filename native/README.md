@@ -115,6 +115,41 @@ of zero for that entry so other files remain visible.
 The [parser tests](tests/test_xattr.py) and [Windows guest tests](tests/Test-GuestXattr.ps1)
 share a [Linux 7.3.8 volume](../tests/fixtures/xattr-7.3.8.txt).
 
+## fs-verity
+
+F2FSwin reads unsigned, unencrypted and uncompressed regular files with
+a version 1 [fs-verity descriptor](https://docs.kernel.org/filesystems/fsverity.html#file-digest).
+It supports SHA-256 and SHA-512, optional salts up to 32 bytes and 1, 2 or
+4 KiB verification blocks on a 4 KiB F2FS volume. Unknown formats, nonzero
+reserved or unused hash and salt bytes, and built-in signatures prevent
+opening the file.
+
+On the first open of a stream, [f2verity.c](f2verity.c) reads the private
+`v` attribute in namespace 11. It checks the file size, tree geometry
+and descriptor position. The tree starts at the file size rounded up
+to 64 KiB. Metadata past EOF is accessible only to the verifier. All
+handles to the same open inode share the original root hash and salt.
+
+For each read, the driver walks from the root down to the requested
+block. It verifies full blocks in private memory, including zero-filled
+holes and padding at EOF. A hash mismatch returns `STATUS_CRC_ERROR`
+and zero bytes transferred. No bytes from a failed block are copied.
+Earlier verified blocks in a failed multi-block request may already be
+in the caller's buffer. Discard that buffer on error.
+
+The driver uses [Windows CNG](https://learn.microsoft.com/en-us/windows/win32/api/bcrypt/nf-bcrypt-bcryptcreatehash)
+and reuses verified tree blocks only within the current read. The
+protected path reads one 4 KiB page at a time. Ordinary files keep their
+batched reads. The stored root hash detects inconsistent blocks. A party
+that replaces the whole image can also replace that hash. F2FSwin does
+not authenticate the publisher or transfer fs-verity protection to an
+NTFS copy.
+
+The [parser tests](tests/test_verity.py) reconstruct the tree and file
+digest independently. The [guest tests](tests/Test-GuestVerity.ps1)
+exercise a [Linux 7.3.8 volume](../tests/fixtures/verity-7.3.8.txt) and
+a disposable copy with changes to data and tree blocks.
+
 ## Cancellation and dismount
 
 Requests on one volume are serialized. The parser checks for cancellation

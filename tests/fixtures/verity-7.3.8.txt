@@ -1,0 +1,93 @@
+SPDX-License-Identifier: GPL-3.0-only
+
+verity-7.3.8.img.gz
+
+Alpine Linux 7.3.8-0-virt in QEMU wrote this 128 MiB F2FS volume using
+f2fs-tools 1.16.0, with label F2FS-VERITY and the verity superblock feature.
+fsverity-utils 1.6 enabled verity on five files. All use unsigned version 1
+descriptors, 4096-byte verity blocks, and ordinary uncompressed data.
+
+Path        Bytes   Contents
+empty.bin        0  empty
+short.txt       18  ASCII "F2FS verity short" and a line feed
+sha256.bin  573563  block B filled with byte 65 + (B modulo 26)
+sha512.bin  286837  block B filled with byte 97 + (B modulo 26)
+sparse.bin   82011  block 0 filled with 'S', holes in blocks 1 through 19,
+                    and 91 bytes of 'Z' in block 20
+plain.txt       20  ASCII "F2FS verity control" and a line feed, unprotected
+
+Block numbering starts at 0. The listed size truncates the final block.
+sha256.bin uses SHA-256 with salt 00112233445566778899aabbccddeeff in hex.
+sha512.bin uses SHA-512 with salt 0123456789abcdeffedcba9876543210 in hex.
+empty.bin, short.txt and sparse.bin use SHA-256 with an empty salt.
+
+An independent boot attached the image read-only and mounted it with
+ro,norecovery. Linux verified the SHA-256 of all six files and compared
+fsverity measure with fsverity digest for the five protected files.
+fsverity dump_metadata independently supplied the descriptor and tree
+hashes checked against raw inode block pointers. The five measured digests
+were also the hashes of the corresponding 256-byte descriptors.
+
+Path        fs-verity measurement
+empty.bin   sha256:3d248ca542a24fc62d1c43b916eae5016878e2533c88238480b26128a1f1af95
+short.txt   sha256:f6cb47dfc409a2987bdc99b97318aec31cf898ede0fa96222062b60a4b54c9d0
+sha256.bin  sha256:59130760bf90b1930bb278d85b35bfd5e9be261f08d9e052d503010eaaa1caca
+sha512.bin  sha512:ffcbe9db0fe386e48e43c726dbe152fd558ee95f33d3795acf5454653c2d63a88c681378694fb55d115cd2c5641d5338a4e005c7740d4b6d49ec41649ad0520d
+sparse.bin  sha256:469b77af85e32f11161333011d9e73ec7243f2a2ae56af81453cf91cd4d0ab0b
+
+Path        NID  Inode     Data physical     Tree physical         Descriptor
+                 physical  blocks            blocks, root first    physical
+empty.bin   4    4608      none              none                  5633
+short.txt   5    4609      5634              none                  5635
+sha256.bin  6    4610      17920 through     18061, 18062, 18063   18064
+                           18060
+sha512.bin  7    4611      18065 through     18136, 18137, 18138   18139
+                           18135
+sparse.bin  8    4612      5636, holes,5637  5638                  5639
+
+Path        Tree logical   Descriptor logical   Xattr value offset
+            byte offset    byte offset          in raw image
+empty.bin             0                     0             18878249
+short.txt         65536                 65536             18882345
+sha256.bin       589824                602112             18886441
+sha512.bin       327680                339968             18890537
+sparse.bin       131072                135168             18894633
+
+The xattr has index 11 and name "v". Its 16-byte value contains the
+descriptor format version, size, and logical byte offset of the descriptor.
+Physical block offsets are relative to the start of the raw image.
+
+Independent read-only boots also checked two single-byte integrity tests
+on disposable copies. XOR 1 at raw byte 73478181 (block 17939 + 37)
+changed 0x54 to 0x55 and caused an I/O error for block 19 of sha256.bin.
+The preceding and following blocks, sha512.bin and plain.txt still read.
+XOR 1 at raw byte 74285069 (block 18136 + 13) changed 0x9c to 0x9d in the
+top hash block of sha512.bin. The first and last blocks of sha512.bin
+both returned I/O errors and sha256.bin and plain.txt still read.
+
+Raw image SHA-256 before and after the Linux read-only boot
+353d567878d6a84cb654d8ea8e5f23452cdfba415f1d21cf3cc4ab8a8f61a3d5
+
+Gzip archive SHA-256
+5eb16da051dfe4a0af3ba9e48cc8adbe7b78bc81c8663682b06155fd7be2f24a
+
+File SHA-256
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  empty.bin
+e9c5ea68c54311b256ff36261994433a3461addbe878ec9c2d3962cff1d1df4c  short.txt
+b287630477b6b6be4a9d8cce58f2b720671b20f91881fee86b933c8edb63817c  sha256.bin
+28a742734b7dc8d54a5c154288ffd5ed569ae5ef9887d219e5053eb8b03dcc69  sha512.bin
+7ff6406fcbda16bf3ccba197eaf98bbcdac854264c5871549785c361011ed3f6  sparse.bin
+87b123c011f252755f24e266fdb0f5046ce0cf301d4f1a24bac4d118c4e8ece3  plain.txt
+
+To regenerate from the repository root in PowerShell, set $runtime to
+the directory containing linux-virt-7.3.8-r0.apk, busybox-static.apk,
+and qemu/qemu-system-x86_64.exe. Set $tools to the directory containing
+the six Alpine APKs in TOOL_APKS in native/tests/make_lz4_fixture.py.
+Set $verity to a directory containing fsverity-utils-1.6-r0.apk from Alpine
+v3.23 community x86_64 and libcrypto3-3.5.10-r0.apk from v3.23 main x86_64.
+
+uv run --no-project -- python -I -B native/tests/make_verity_fixture.py --runtime $runtime --tools $tools --verity-tools $verity --workdir .lab/verity-rebuild
+
+The work directory contains the raw image, gzip archive, file hashes,
+logs from both boots and a JSON file with exact physical block mappings.
+The image UUID and timestamps can differ between runs.

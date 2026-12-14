@@ -137,7 +137,12 @@ static NTSTATUS ReadFileData(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION 
     uint32_t received = 0;
     /* Leave an outstanding lower-device read alone until its completion
      * routine releases our bounce buffer. Poll between logical blocks. */
-    int rc = f2_read_cancellable(&v->Fs, &c->Fcb->Node, (uint64_t)offset,
+    int rc;
+    if (c->Fcb->Node.verity)
+        rc = f2_read_verified(&v->Fs, &c->Fcb->Node, c->Fcb->Verity, (uint64_t)offset,
+                              out->Data, out->Length, &received, &irp->Cancel);
+    else
+        rc = f2_read_cancellable(&v->Fs, &c->Fcb->Node, (uint64_t)offset,
                                  out->Data, out->Length, &received, &irp->Cancel);
     if (rc != F2_OK) return F2Status(v, rc);
     if (irp->Cancel) return STATUS_CANCELLED;

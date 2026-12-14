@@ -13,6 +13,8 @@
 #define F2_NOT_F2FS 5
 #define F2_CANCELLED 6
 #define F2_NO_MEMORY 7
+#define F2_INTEGRITY 8
+#define F2_HASH_ERROR 9
 #define F2_MAX_READ_BLOCKS 32u
 #define F2_MAX_CLUSTER_PAGES 256u
 #define F2_XATTR_MAX 8192u
@@ -35,6 +37,9 @@ typedef uint8_t *(*F2_RESERVE)(void *context, uint32_t size);
 /* Kernel callers wrap the codec in a stack callout. Return 1 on success,
  * 0 for invalid frame data, or -1 if the callout could not be run. */
 typedef int (*F2_DECODE_ZSTD)(const uint8_t *, uint32_t, uint8_t *, uint32_t, void *, uint32_t);
+/* SHA-256 (32) or SHA-512 (64). Return F2_OK only after filling the digest. */
+typedef int (*F2_HASH)(void *context, uint32_t digest_bytes, const uint8_t *data,
+                       uint32_t length, uint8_t *digest);
 
 typedef struct {
     uint64_t size;
@@ -45,11 +50,12 @@ typedef struct {
     uint32_t cluster_pages; /* Zero or a power of two from 4 through 256. */
     uint32_t casefold; /* Only a directory can apply folding to its children. */
     uint32_t xattr_words, xattr_nid;
+    uint32_t verity;
 } F2_NODE;
 
 typedef struct {
     F2_READ_BLOCK read_block;
-    F2_RESERVE reserve; /* Install after each successful mount for compressed reads. */
+    F2_RESERVE reserve; /* Shared by decompression and verified reads. */
     F2_DECODE_ZSTD decode_zstd;
     void *context;
     uint64_t bytes, cp_version, main_end;
@@ -73,6 +79,7 @@ typedef struct {
     uint64_t decoded_first;
     uint32_t decoded_ino, decoded_block, decoded_pages, decoded_mode;
     F2_READ_BLOCKS read_blocks; /* Install after a successful mount. */
+    F2_HASH hash;
 } F2_VOLUME;
 
 typedef struct {

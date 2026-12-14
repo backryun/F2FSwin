@@ -1,10 +1,21 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 #include <stdlib.h>
 #include <string.h>
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <bcrypt.h>
 #include "../f2core.h"
 #include "../f2zstd.h"
 
 #define TEST_API __declspec(dllexport)
+
+static int hash_test(void *context, uint32_t digest_bytes, const uint8_t *data,
+                     uint32_t length, uint8_t *digest)
+{
+    (void)context;
+    BCRYPT_ALG_HANDLE algorithm = digest_bytes == 32 ? BCRYPT_SHA256_ALG_HANDLE : BCRYPT_SHA512_ALG_HANDLE;
+    return BCryptHash(algorithm, NULL, 0, (PUCHAR)data, length, digest, digest_bytes) == 0 ? F2_OK : F2_HASH_ERROR;
+}
 
 /* Keep the workspace owned by the harness just as the kernel VCB owns it. */
 typedef struct {
@@ -31,6 +42,7 @@ TEST_API void workspace_limit(F2_VOLUME *volume, uint32_t limit)
     v->limit = limit;
     v->fs.reserve = reserve_test;
     v->fs.decode_zstd = f2_zstd_decode;
+    v->fs.hash = hash_test;
 }
 
 TEST_API uint32_t workspace_bytes(F2_VOLUME *volume)

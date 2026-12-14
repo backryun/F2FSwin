@@ -7,6 +7,8 @@ param(
     [Parameter(ParameterSetName='Bulk')][switch]$Bulk,
     [Parameter(ParameterSetName='Casefold')][switch]$Casefold,
     [Parameter(ParameterSetName='Xattr')][switch]$Xattr,
+    [Parameter(ParameterSetName='Verity')][switch]$Verity,
+    [Parameter(ParameterSetName='VerityCorrupt')][switch]$VerityCorrupt,
     [Parameter(ParameterSetName='Links')][switch]$Links,
     [Parameter(ParameterSetName='Control')][switch]$WritableBacking,
     [Parameter(ParameterSetName='Clusters')][switch]$Clusters,
@@ -43,6 +45,15 @@ if ($Bulk) {
 } elseif ($Xattr) {
     $diskId = [guid]'075bc3e3-1080-4cfb-ab4e-cce035ab48ad'
     $partId = [guid]'cad72fb5-9165-4448-bb08-6e7ccaa725cc'
+    $writeProbe = 'plain.txt'
+} elseif ($Verity -or $VerityCorrupt) {
+    if ($Verity) {
+        $diskId = [guid]'db979857-0c11-4295-a807-078f4f004b74'
+        $partId = [guid]'49f5a50c-b763-4334-9018-33594409cd0d'
+    } else {
+        $diskId = [guid]'b07a74ad-9980-4ce2-b54d-453657271e7b'
+        $partId = [guid]'707a627d-c711-413e-a6ef-982332410543'
+    }
     $writeProbe = 'plain.txt'
 } elseif ($Links) {
     $diskId = [guid]'7bf6d25e-4808-4106-8d0c-7d2e61b95137'

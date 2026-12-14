@@ -5,6 +5,7 @@
 #include <ntddstor.h>
 #include "f2core.h"
 #include "f2unicode.h"
+#include "f2verity.h"
 
 #define F2_TAG 'oR2F'
 #define F2_NAME_MAX 255
@@ -24,6 +25,7 @@ typedef struct _F2_FCB {
     ULONG References;
     ULONG ActiveOpens;
     F2_NODE Node;
+    F2_VERITY *Verity; /* Optional trailing allocation, shared by hard links. */
 } F2_FCB;
 
 typedef struct _F2_CCB {
@@ -69,6 +71,7 @@ typedef struct _F2_VCB {
     ULONGLONG Capacity;
     BOOLEAN Verifying;
     BOOLEAN Retiring;
+    struct { PVOID Provider, Hash; } Sha[2]; /* Serialized by Gate. */
     UCHAR Xattrs[F2_XATTR_MAX]; /* Private to the operation holding Gate. */
     F2_VOLUME Fs;
 } F2_VCB;

@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 #include "f2core.h"
+#include "f2verity.h"
 #include "f2lz4.h"
 #include "f2lzo.h"
 #include "f2zstd.h"
@@ -69,6 +70,7 @@
 #define FEATURE_EXTRA_DEPENDENTS (0x0010u | 0x0020u | 0x0040u | 0x0100u | 0x2000u)
 #define FEATURE_FLEX_XATTR 0x0040u
 #define FEATURE_CASEFOLD 0x1000u
+#define FEATURE_VERITY 0x0400u
 #define ENCODING_UTF8_12_1 1u
 #define INODE_CASEFOLD 0x40000000u
 #define FEATURE_COMPRESSION 0x2000u
@@ -706,7 +708,7 @@ int f2_inode(F2_VOLUME *v, uint32_t ino, F2_NODE *out)
     node.links = le32(p + 12);
     if (node.links == 0 || (node.kind == F2_DIR && node.links == 1))
         return F2_BAD;
-    node.unsupported = (p[2] & (INODE_ADVICE_ENCRYPTED | INODE_ADVICE_VERITY)) != 0 ||
+    node.unsupported = (p[2] & INODE_ADVICE_ENCRYPTED) != 0 ||
         node.kind == F2_SPECIAL;
     if (((flags & 4) != 0 && node.kind != F2_DIR) || ((flags & 2) != 0 && node.kind == F2_DIR))
         return F2_BAD;
@@ -766,6 +768,10 @@ int f2_inode(F2_VOLUME *v, uint32_t ino, F2_NODE *out)
                 node.compression |= MODE_CHECKSUM;
         }
     }
+    node.verity = (p[2] & INODE_ADVICE_VERITY) != 0;
+    if (node.verity && (!(v->features & FEATURE_VERITY) || node.kind != F2_FILE ||
+                        node.inline_data || node.cluster_pages))
+        node.unsupported = 1;
     uint64_t max = (node.addresses + external_slots(direct_slots(&node))) * F2_BLOCK;
     if (node.size > max || (node.inline_data && node.kind != F2_DIR && node.size > node.addresses * 4u))
         return F2_BAD;
@@ -1060,6 +1066,29 @@ static int load_inode_page(F2_VOLUME *v, const F2_NODE *node, uint8_t *version)
     return address == node->block ? F2_OK : F2_BAD;
 }
 
+/* A verity descriptor and its tree follow EOF. Apply the same NAT, SIT and
+ * SSA checks as for data, with an independent upper bound on logical pages.
+ * Bypass the payload cache so verification always covers this read's bytes. */
+int f2_verity_page(F2_VOLUME *v, const F2_NODE *node, uint64_t page, uint8_t *out, int metadata)
+{
+    if (!node->verity || node->unsupported || node->kind != F2_FILE || node->inline_data ||
+        node->cluster_pages || page >= node->addresses + external_slots(POINTERS))
+        return F2_BAD;
+    uint8_t version;
+    int status = load_inode_page(v, node, &version);
+    if (status != F2_OK) return status;
+    F2_PATH_NODE path[3] = {0};
+    uint32_t block;
+    status = address_for_page(v, node, version, path, page, &block);
+    if (status != F2_OK) return status;
+    if (!block) {
+        if (metadata) return F2_BAD;
+        memset(out, 0, F2_BLOCK);
+        return F2_OK;
+    }
+    return v->read_block(v->context, block, out) == F2_OK ? F2_OK : F2_IO;
+}
+
 int f2_readlink(F2_VOLUME *v, const F2_NODE *node, uint8_t *out, uint32_t capacity, uint32_t *done)
 {
     *done = 0;
@@ -1114,6 +1143,12 @@ int f2_read_cancellable(F2_VOLUME *v, const F2_NODE *node, uint64_t offset, uint
         return F2_CANCELLED;
     if (node->kind != F2_FILE || node->unsupported)
         return F2_UNSUPPORTED;
+    if (node->verity) {
+        F2_VERITY proof;
+        int rc = f2_open_verity(v, node, &proof);
+        if (rc != F2_OK) return rc;
+        return f2_read_verified(v, node, &proof, offset, out, length, done, cancel);
+    }
     if (offset >= node->size || length == 0)
         return F2_OK;
 

@@ -2,6 +2,38 @@
 
 시험 결과의 SHA-256과 수치는 각 절에 명시된 당시 빌드를 기준으로 한다.
 
+## fs-verity 읽기 · 2026년 12월 15일
+
+Windows 11 x64 게스트에서 `f2fswin.sys`에만 Driver Verifier 표준 검사를 한 번의 부팅 동안 적용했다. SDK·WDK 10.0.28000.3231로 빌드한 서명 전 SYS의 SHA-256은 `e6772e1c5eda6919d6f7746bdade921813aeaa0e5f30660b7ce87e9514627410`이다.
+
+[Linux 7.3.8 표본](../../tests/fixtures/verity-7.3.8.txt)의 보호 파일 5개는 4 KiB 검증 블록을 쓴다. [파서 시험](test_verity.py)에서 Linux가 측정한 파일 다이제스트 5개를 대조하고 별도로 1 KiB와 2 KiB 블록을 검사했다. [게스트 시험](Test-GuestVerity.ps1)은 아래 두 디스크에서 각각 10회 통과했다.
+
+- 정상 디스크에서 매회 보호 파일 5개와 일반 파일 1개의 크기와 SHA-256을 대조했다. 빈 파일, 희소 파일, 블록 경계와 EOF를 포함한 구간 읽기 33건, NTFS 복사본의 내용과 쓰기 거부를 확인했다.
+- 손상 디스크에서는 `sha256.bin`의 데이터 블록 19와 `sha512.bin`의 최상위 해시 블록을 각각 한 바이트씩 바꿨다. 매회 읽기 5건이 `STATUS_CRC_ERROR`와 전송량 0바이트를 반환했다. 정상 블록과 손상 블록에 걸친 요청에서도 검증에 실패한 구간의 버퍼는 초기값을 유지했다. 정상 구간과 EOF는 계속 읽을 수 있었다.
+
+두 디스크 모두 Hyper-V 누적 오류 수는 연결 직후와 분리 직전 각각 3이었고 기록량은 0바이트였다. 분리 후 GPT, 파티션, 푸터와 VHD 전체의 SHA-256이 각각의 시험 전 원본과 일치했다.
+
+| 디스크 | VHD SHA-256 |
+| --- | --- |
+| 정상 | `8aae13273eb0fdaee0d16a8a33868fd7c86681c3131050b14217ac5ab8c2dae7` |
+| 손상 | `04e94ce55923ef5e85ca8a75c60ae31ecc64a41f53f617cd6bd37d7df05ba324` |
+
+호스트에서 새 디렉터리에 두 디스크와 시험용 복사본을 만든다.
+
+```powershell
+uv run --no-project -- python -I native/tests/New-TestDisk.py --verity --output-dir .lab/verity
+uv run --no-project -- python -I native/tests/New-TestDisk.py --verity-corrupt --output-dir .lab/verity
+Copy-Item -LiteralPath .lab/verity/verity-7.3.8.vhd -Destination .lab/verity/trial-verity-7.3.8.vhd
+Copy-Item -LiteralPath .lab/verity/verity-corrupt.vhd -Destination .lab/verity/trial-verity-corrupt.vhd
+```
+
+게스트에서 드라이버를 시작한 뒤 정상 복사본만 연결한다. `Test-GuestMount.ps1`과 같은 폴더에서 `.\Test-GuestVerity.ps1 -VMId $VMId -Letter T`를 실행한다. `$VMId`는 시험 VM의 GUID다. 정상 복사본을 분리하고 손상 복사본을 연결한 뒤 같은 명령에 `-Corrupt`를 추가한다. 마지막 복사본도 분리한 후 호스트에서 두 디스크를 검증한다.
+
+```powershell
+uv run --no-project -- python -I native/tests/New-TestDisk.py --verity --output-dir .lab/verity --verify-copy .lab/verity/trial-verity-7.3.8.vhd
+uv run --no-project -- python -I native/tests/New-TestDisk.py --verity-corrupt --output-dir .lab/verity --verify-copy .lab/verity/trial-verity-corrupt.vhd
+```
+
 ## 확장 속성 읽기 · 2026년 12월 14일
 
 Windows 11 x64 게스트에서 `f2fswin.sys`에만 Driver Verifier 표준 검사를 한 번의 부팅 동안 적용했다. SDK·WDK 10.0.28000.3231로 빌드한 서명 전 SYS의 SHA-256은 `501ea69a97c7db5d9af82bc6aa7979545da9a56c6c2c4bbaa65faa812ec121a9`이다.

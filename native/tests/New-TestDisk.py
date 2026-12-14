@@ -195,6 +195,26 @@ XATTR_READ_ONLY = DiskLayout(
     UUID("6fb79fe8-7606-4f7a-a8e5-67339c362df3"),
     GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
 )
+VERITY_READ_ONLY = DiskLayout(
+    "verity-7.3.8",
+    Fixture(FIXTURES / "verity-7.3.8.img.gz",
+            "353d567878d6a84cb654d8ea8e5f23452cdfba415f1d21cf3cc4ab8a8f61a3d5",
+            "F2FS Verity"),
+    UUID("db979857-0c11-4295-a807-078f4f004b74"),
+    UUID("49f5a50c-b763-4334-9018-33594409cd0d"),
+    UUID("eb59cd93-8575-47e9-842e-f79026297e7c"),
+    GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
+)
+VERITY_CORRUPT = DiskLayout(
+    "verity-corrupt",
+    Fixture(VERITY_READ_ONLY.fixture.path,
+            "8014c0af56f781dfa11799a07fb1db24bbd5655b37e4f4647057786e5fa97063",
+            "F2FS Verity Corrupt"),
+    UUID("b07a74ad-9980-4ce2-b54d-453657271e7b"),
+    UUID("707a627d-c711-413e-a6ef-982332410543"),
+    UUID("d1bd163f-782d-42c0-b7b9-57408db3843e"),
+    GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
+)
 LINKS_READ_ONLY = DiskLayout(
     "links-7.3.8",
     Fixture(FIXTURES / "links-7.3.8.img.gz",
@@ -304,6 +324,18 @@ def write_disk(path, layout=READ_ONLY):
                 validate(read_at(disk, position, len(expected)) == expected, "original LZ4 token bytes")
                 disk.seek(position)
                 disk.write(replacement)
+        if layout == VERITY_CORRUPT:
+            # Offsets come from the mapped Linux 7.3.8 fixture. Change only
+            # the two indicated payload bytes on the unpublished copy.
+            validate(original.hexdigest() == VERITY_READ_ONLY.fixture.sha256, "verity source SHA-256")
+            for offset, expected in (
+                (73478181, 0x54),  # sha256.bin data block 19, byte 37
+                (74285069, 0x9c),  # sha512.bin root hash block, byte 13
+            ):
+                position = PARTITION_OFFSET + offset
+                validate(read_at(disk, position, 1) == bytes([expected]), "original verity byte")
+                disk.seek(position)
+                disk.write(bytes([expected ^ 1]))
         disk.seek((LAST_LBA - TABLE_SECTORS) * SECTOR)
         disk.write(table)
         disk.write(gpt_header(LAST_LBA, 1, LAST_LBA - TABLE_SECTORS, crc, layout))
@@ -401,6 +433,10 @@ def main():
                          help="Create a read-only Linux 7.3.8 disk with casefold directories.")
     options.add_argument("--xattr", dest="layout", action="store_const", const=XATTR_READ_ONLY,
                          help="Create a read-only Linux 7.3.8 disk with extended attributes.")
+    options.add_argument("--verity", dest="layout", action="store_const", const=VERITY_READ_ONLY,
+                         help="Create a read-only Linux 7.3.8 fs-verity test disk.")
+    options.add_argument("--verity-corrupt", dest="layout", action="store_const", const=VERITY_CORRUPT,
+                         help="Corrupt one data byte and one tree byte on a distinct test disk.")
     options.add_argument("--links", dest="layout", action="store_const", const=LINKS_READ_ONLY,
                          help="Create a read-only Linux 7.3.8 disk with hard and symbolic links.")
     options.add_argument("--lz4", dest="layout", action="store_const", const=LZ4_READ_ONLY,

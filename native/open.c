@@ -16,13 +16,24 @@ static NTSTATUS GetStream(F2_VCB *v, const F2_NODE *node, F2_FCB **result)
     for (PLIST_ENTRY link = v->Files.Flink; link != &v->Files; link = link->Flink) {
         F2_FCB *current = CONTAINING_RECORD(link, F2_FCB, Link);
         if (current->Node.ino == node->ino) {
+            if (current->Node.block != node->block || current->Node.verity != node->verity ||
+                current->Node.size != node->size) return STATUS_FILE_CORRUPT_ERROR;
             *result = current;
             return STATUS_SUCCESS;
         }
     }
 
-    F2_FCB *f = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*f), F2_TAG);
+    SIZE_T bytes = sizeof(F2_FCB) + (node->verity ? sizeof(F2_VERITY) : 0);
+    F2_FCB *f = ExAllocatePool2(POOL_FLAG_NON_PAGED, bytes, F2_TAG);
     if (!f) return STATUS_INSUFFICIENT_RESOURCES;
+    if (node->verity) {
+        f->Verity = (F2_VERITY *)(f + 1);
+        int rc = f2_open_verity(&v->Fs, node, f->Verity);
+        if (rc != F2_OK) {
+            ExFreePoolWithTag(f, F2_TAG);
+            return F2Status(v, rc);
+        }
+    }
     NTSTATUS status = ExInitializeResourceLite(&f->Resource);
     if (!NT_SUCCESS(status)) {
         ExFreePoolWithTag(f, F2_TAG);
@@ -37,7 +48,7 @@ static NTSTATUS GetStream(F2_VCB *v, const F2_NODE *node, F2_FCB **result)
     ExInitializeFastMutex(&f->Mutex);
     FsRtlSetupAdvancedHeader(&f->Header, &f->Mutex);
     f->Header.NodeTypeCode = (CSHORT)0x4632;
-    f->Header.NodeByteSize = sizeof(*f);
+    f->Header.NodeByteSize = (CSHORT)bytes;
     f->Header.IsFastIoPossible = FastIoIsNotPossible;
     f->Header.Resource = &f->Resource;
     f->Header.PagingIoResource = &f->Paging;

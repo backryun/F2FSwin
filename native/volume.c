@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 #include "fsd.h"
 #include "f2zstd.h"
+#include <bcrypt.h>
 
 /* MountVolume supplies the storage stack below the file system. Never issue
  * reads through the file system's own device or via a user-provided path. */
@@ -13,6 +14,8 @@ NTSTATUS F2Status(F2_VCB *v, int code)
     case F2_UNSUPPORTED: return STATUS_NOT_SUPPORTED;
     case F2_CANCELLED: return STATUS_CANCELLED;
     case F2_NO_MEMORY: return STATUS_INSUFFICIENT_RESOURCES;
+    case F2_INTEGRITY: return STATUS_CRC_ERROR;
+    case F2_HASH_ERROR: return STATUS_UNSUCCESSFUL;
     case F2_IO: return NT_SUCCESS(v->IoStatus) ? STATUS_IO_DEVICE_ERROR : v->IoStatus;
     default: return STATUS_FILE_CORRUPT_ERROR;
     }
@@ -155,6 +158,40 @@ static IO_WORKITEM_ROUTINE RetireWorker;
 static KDEFERRED_ROUTINE RetireDpc;
 static volatile LONG MountSequence;
 
+/* The first descriptor hash is computed during CREATE at PASSIVE_LEVEL.
+ * Keep a reusable hash per algorithm on this volume. Paging reads can then
+ * use the nonpaged provider without opening a provider or allocating a hash. */
+static int HashBytes(void *context, uint32_t digestBytes, const uint8_t *data,
+                     uint32_t length, uint8_t *digest)
+{
+    F2_VCB *v = context;
+    if (digestBytes != 32 && digestBytes != 64) return F2_UNSUPPORTED;
+    ULONG i = digestBytes == 32 ? 0 : 1;
+    NTSTATUS status;
+    if (!v->Sha[i].Hash) {
+        if (!v->Sha[i].Provider) {
+            if (KeGetCurrentIrql() != PASSIVE_LEVEL) return F2_HASH_ERROR;
+            BCRYPT_ALG_HANDLE provider = NULL;
+            status = BCryptOpenAlgorithmProvider(&provider,
+                i ? BCRYPT_SHA512_ALGORITHM : BCRYPT_SHA256_ALGORITHM,
+                MS_PRIMITIVE_PROVIDER, BCRYPT_PROV_DISPATCH);
+            if (!NT_SUCCESS(status)) return F2_HASH_ERROR;
+            v->Sha[i].Provider = provider;
+        }
+        BCRYPT_HASH_HANDLE hash = NULL;
+        status = BCryptCreateHash(v->Sha[i].Provider, &hash, NULL, 0, NULL, 0, BCRYPT_HASH_REUSABLE_FLAG);
+        if (!NT_SUCCESS(status)) return status == STATUS_INSUFFICIENT_RESOURCES ? F2_NO_MEMORY : F2_HASH_ERROR;
+        v->Sha[i].Hash = hash;
+    }
+    status = BCryptHashData(v->Sha[i].Hash, (PUCHAR)data, length, 0);
+    if (NT_SUCCESS(status))
+        status = BCryptFinishHash(v->Sha[i].Hash, digest, digestBytes, 0);
+    if (NT_SUCCESS(status)) return F2_OK;
+    BCryptDestroyHash(v->Sha[i].Hash);
+    v->Sha[i].Hash = NULL;
+    return F2_HASH_ERROR;
+}
+
 /* The volume gate serializes these buffers even for paging reads. Keep
  * ownership out of the parser snapshot, which is replaced by F2Verify. */
 static VOID FreeWorkspace(F2_VCB *v)
@@ -193,6 +230,10 @@ static VOID FreeVolume(_In_ __drv_freesMem(Mem) PDEVICE_OBJECT device)
 {
     F2_VCB *v = device->DeviceExtension;
     FreeReadBuffers(v);
+    for (ULONG i = 0; i < RTL_NUMBER_OF(v->Sha); ++i) {
+        if (v->Sha[i].Hash) BCryptDestroyHash(v->Sha[i].Hash);
+        if (v->Sha[i].Provider) BCryptCloseAlgorithmProvider(v->Sha[i].Provider, 0);
+    }
     if (v->RetireWork) IoFreeWorkItem(v->RetireWork);
     if (v->Spare) ExFreePoolWithTag(v->Spare, F2_TAG);
     ExDeleteResourceLite(&v->Gate);
@@ -277,6 +318,7 @@ NTSTATUS F2Mount(PDRIVER_OBJECT driver, PIO_STACK_LOCATION stack)
 
     v->Fs.reserve = ReserveWorkspace;
     v->Fs.decode_zstd = DecodeZstd;
+    v->Fs.hash = HashBytes;
     EnableReadBatches(v);
     device->StackSize = (CCHAR)(target->StackSize + 1);
     device->AlignmentRequirement = max(device->AlignmentRequirement, target->AlignmentRequirement);
@@ -329,6 +371,7 @@ NTSTATUS F2Verify(F2_VCB *v, PVPB vpb)
         } else {
             check->reserve = ReserveWorkspace;
             check->decode_zstd = DecodeZstd;
+            check->hash = HashBytes;
             check->read_blocks = v->Fs.read_blocks;
             RtlCopyMemory(&v->Fs, check, sizeof(*check));
             KIRQL saved;

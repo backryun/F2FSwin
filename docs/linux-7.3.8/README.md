@@ -43,7 +43,7 @@
 | 02 | SB, 구역 경계, CRC와 대체 사본 | 이미지 통과. 섹터·블록 조합별 실기 검증 필요 |
 | 03 | CP 두 세대, CRC, 비트맵, compact/일반 요약 | 이미지 통과. 고아 및 미지 플래그 거부, 대형 NAT 비트맵과 CP payload는 메모리 합성으로 검사. 해당 레이아웃 실표본 필요 |
 | 04 | NAT 사본과 저널, 노드 소유자와 트리 위치 | 이미지 통과. 저널에만 있는 루트와 새 파일 확인 |
-| 05 | inode, 인라인 파일·폴더, 일반 디렉터리 | 이미지 통과. 추가 필드의 의존성·길이·링크 수·블록 수·CRC, verity 거부 확인 |
+| 05 | inode, 인라인 파일·폴더, 일반 디렉터리 | 이미지 통과. 추가 필드의 의존성·길이·링크 수·블록 수·CRC, 잘못된 verity 플래그 조합 거부 확인 |
 | 06 | 직접·간접·이중 간접, 희소 파일, EOF | 이미지 통과. 13 MiB 전체 해시와 5 GiB 너머의 끝부분 대조 |
 | 07 | SIT 버전과 저널, 유효 비트 검사 | 이미지 통과. 사본 선택과 저널 우선순위 확인. 미할당 블록, 세그먼트 종류 오류와 중복 저널 거부 |
 | 08 | Windows 이름 변환, 열거·재개, 파일·볼륨 정보 | 조회 코드 하네스에서 12개 디렉터리 형식과 짧은 버퍼를 확인했다. [Windows 탐색기](../../native/tests/HyperV.md)에서 한글 폴더를 열었고 게스트 검사에서 한 디렉터리의 240개 파일을 모두 열거했다. |
@@ -53,7 +53,7 @@
 | 12 | xattr·ACL·소유권, 하드 링크, 심볼릭 링크, casefold | 부분. [`user.*` 확장 속성 조회, 하드 링크의 파일 ID·공유 모드, 볼륨 내부 심볼릭 링크, `+F` 디렉터리의 Unicode 12.1 이름 조회](../../native/tests/HyperV.md)를 검증했다. 하드 링크 전체 이름 열거, Linux 권한 적용, 암호화된 이름 조회는 미지원 |
 | 13 | 특수 RO, packed SSA, 큰 페이지, 다중 장치·존 | 미지원. 각 형식의 실이미지·잘못된 장치 조합을 별도로 검증 |
 | 14 | LZO, LZ4, Zstd, LZO-RLE | 네 가지 형식의 읽기를 [Windows 게스트](../../native/tests/HyperV.md)에서 확인. [miniLZO 2.10과 RLE 확장](../../native/vendor/minilzo/README.md), [LZ4 v1.11.1](../../native/vendor/lz4/README.md), [Zstd v1.6.0](../../native/vendor/zstd/README.md)을 사용한다. LZ4HC와 일반 구간 혼합, 선택적 체크섬도 지원한다. Linux 표본으로 LZ4는 16 KiB~1 MiB의 7가지 크기, LZO·LZO-RLE는 16 KiB와 1 MiB를 검사했다. 압축 쓰기는 미지원 |
-| 15 | fs-verity, fscrypt | 미지원. 검증 실패 및 키 없음, 이름과 파일 내용 처리, 원본 불변을 각각 확인 |
+| 15 | fs-verity, fscrypt | 부분. 비압축·비암호화 파일의 [fs-verity v1 검증](../../native/README.md#fs-verity)을 구현했다. 내장 서명 확인, 압축과 verity를 함께 쓴 파일, fscrypt는 미지원 |
 | 16 | 비정상 종료의 읽기 전용 복구 뷰 | 미구현. 메모리 안에서만 복구하고 Linux 기준 결과와 대조 |
 | 별도 | 파일 생성·변경, 할당, 체크포인트 저장, GC, TRIM, 크기 변경, 원자 쓰기 | 읽기 전용 범위에서 실행하지 않는다. Linux 작동 원리는 모듈 문서에서 분류 |
 
@@ -94,7 +94,7 @@
 | [D29](disk.md#d29) | 미구현 | 축약 ACL 권한과 마스크 해석은 12단계 |
 | [D30](disk.md#d30) | 미구현 | ACL 버전 확인과 정책 적용은 12단계 |
 | [D31](disk.md#d31) | `read_cluster` · [LZO](../../native/f2lzo.c) · [LZ4](../../native/f2lz4.c) · [Zstd](../../native/f2zstd.c) | 24바이트 압축 헤더, 블록 수·길이·예약 필드·선택적 CRC 확인 및 LZO·LZO-RLE·LZ4·LZ4HC·Zstd 해제 |
-| [D32](disk.md#d32) | 미구현 | verity 파일은 열기 거부. 설명자와 Merkle 검증은 15단계 |
+| [D32](disk.md#d32) | [`f2_open_verity`, `f2_read_verified`](../../native/f2verity.c) | 확장 속성의 설명자 위치와 트리 크기를 대조한다. 열 때 보관한 루트 해시를 기준으로 읽는 범위를 검증한다. |
 
 ## 기준 소스 재현
 

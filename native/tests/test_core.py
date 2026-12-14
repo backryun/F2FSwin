@@ -20,7 +20,7 @@ SIT_PER_BLOCK = BLOCK_SIZE // SIT_RECORD_SIZE
 SUMMARY_JOURNAL = 7 * BLOCKS_PER_SEGMENT
 SUMMARY_JOURNAL_SIZE = BLOCK_SIZE - SUMMARY_JOURNAL - 5
 MAGIC = 0xF2F52010
-OK, END, BAD, UNSUPPORTED, IO, NOT_F2FS, CANCELLED, NO_MEMORY = range(8)
+OK, END, BAD, UNSUPPORTED, IO, NOT_F2FS, CANCELLED, NO_MEMORY, INTEGRITY = range(9)
 FILE, DIR = 1, 2
 FIXTURES = Path(__file__).resolve().parents[2] / "tests" / "fixtures"
 READ_BLOCK = c.CFUNCTYPE(c.c_int, c.c_void_p, c.c_uint32, c.POINTER(c.c_uint8))
@@ -47,6 +47,7 @@ class Node(c.Structure):
         ("casefold", c.c_uint32),
         ("xattr_words", c.c_uint32),
         ("xattr_nid", c.c_uint32),
+        ("verity", c.c_uint32),
     ]
 
 
@@ -512,13 +513,29 @@ def test_inode_validation(dll, data, root, file):
     with opened(dll, invalid, BAD):
         pass
 
-    verity = Image(data)
-    rewrite_super(verity, 2180, u32(data, 1024 + 2180) | 0x400)
-    rewrite_inode(verity, file, lambda raw: raw.__setitem__(2, raw[2] | 0x40))
-    with opened(dll, verity) as volume:
+    def mark_verity(raw):
+        raw[2] |= 0x40
+
+    unadvertised = Image(data)
+    rewrite_inode(unadvertised, file, mark_verity)
+    with opened(dll, unadvertised) as volume:
         inode = volume.inode(file.ino)
         assert inode.unsupported and volume.read(inode, 0, 16) == (UNSUPPORTED, b"")
-    print("PASS inode validation: attribute bounds and dependencies, link/block checks and fs-verity refusal.")
+
+    verity = Image(data)
+    rewrite_super(verity, 2180, u32(data, 1024 + 2180) | 0x400)
+    rewrite_inode(verity, file, mark_verity)
+    with opened(dll, verity) as volume:
+        inode = volume.inode(file.ino)
+        assert inode.verity and not inode.unsupported
+        assert volume.read(inode, 0, 16) == (BAD, b""), "Missing verity descriptor location"
+
+    invalid_dir = Image(data)
+    rewrite_super(invalid_dir, 2180, u32(data, 1024 + 2180) | 0x400)
+    rewrite_inode(invalid_dir, root, mark_verity)
+    with opened(dll, invalid_dir, UNSUPPORTED):
+        pass
+    print("PASS inode layout, link counts, feature dependencies and verity flag gating.")
 
 
 def test_data_owner(dll, data, large, other):
