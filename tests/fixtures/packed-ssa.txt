@@ -1,0 +1,56 @@
+SPDX-License-Identifier: GPL-3.0-only
+
+packed-ssa.img.gz
+
+Upstream f2fs-tools 1.17.0, commit d458300e8ec354403b3746dd36f673c731ad6b06,
+generated this volume using mkfs.f2fs -b 16384 -O packed_ssa and sload.f2fs.
+F2FS-PACKED is the volume label and 0x10000 (F2FS_FEATURE_PACKED_SSA)
+is the only enabled feature. The block device has 512-byte sectors,
+16 KiB filesystem blocks and 512 blocks per segment. Its size is 256 MiB.
+The tools rejected a 128 MiB device with the same geometry.
+
+Path               Bytes      Inode  Contents
+bulk.bin         35651721         4  2,176 full blocks and a 137-byte tail
+empty.bin               0         5  empty
+short.txt              20         6  ASCII "F2FS packed summary" plus LF
+sub/nested.txt         22         8  ASCII "Nested packed summary" plus LF
+
+Every byte of logical block i of bulk.bin is 65 + (i modulo 26).
+Logical block numbering starts at 0. The inode holds all data addresses.
+The 34 MiB + 137-byte file occupies four closed data segments and one
+current data segment. Closed segments use four 4 KiB positions within
+packed SSA blocks. The current segment uses a checkpoint summary.
+
+Logical blocks  Main segment  Summary source
+         0–511             7  SSA block 3585, byte offset 12288
+      512–1023             8  SSA block 3586, byte offset 0
+     1024–1535             9  SSA block 3586, byte offset 4096
+     1536–2047            10  SSA block 3586, byte offset 8192
+     2048–2176            12  checkpoint block 514, byte offset 0
+
+Checkpoint, SIT, NAT, SSA and main areas begin at 512, 1536, 2560, 3584
+and 4096 in filesystem blocks. The volume has 24 main segments. The
+active checkpoint is pack 1 with eight blocks, summary start index 1
+and flags 0x81. All regular data remains uncompressed and unencrypted.
+File contents are synthetic. Root and loaded inodes have UID and GID zero.
+
+An offline fsck.f2fs dry run reported matching SIT, NAT, block counts
+and directory tree. dump.f2fs restored all four files with matching
+hashes. The raw image was unchanged across these checks. An independent
+QEMU boot of Debian arm64 Linux 7.3.8+deb14-arm64-16k reported 16 KiB
+kernel pages, mounted the image with ro,norecovery, saw packed_ssa
+support and verified all four file hashes.
+
+SHA-256 of the files
+01951f373f912e97cddc6ba7fa7fb55148e4dbde89712da15c79b3d5fd45d721  bulk.bin
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  empty.bin
+f326c32d6d800983b85fb59427880b294f74866a9b87e84e545c3e9a5d0280a3  short.txt
+bb70ffd267283e2ec6f326f2e8f66da6b6e7e6f47c67e07feff8c571d65421c1  sub/nested.txt
+
+SHA-256 of the published image
+467f529270419d0204e7afa279a108dcd25253817e8e0f66a65b592e15699753  packed-ssa.img
+07348fa267581c7e2dbe3f269b6cd350185002661eb37c6b02658f3fce37c21e  packed-ssa.img.gz
+
+Run native/tests/make_packed_ssa_fixture.py with the f2fs-tools binaries
+to generate an equivalent image and reproduce the offline checks.
+mkfs.f2fs generates a new filesystem UUID and checkpoint version.

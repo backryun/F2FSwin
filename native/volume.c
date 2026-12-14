@@ -58,12 +58,11 @@ static NTSTATUS BlockComplete(PDEVICE_OBJECT device, PIRP irp, PVOID context)
  * Gate, or private to the mounting thread. The completion routine does not
  * need that lock. The storage class driver splits transfers that exceed
  * the hardware adapter's limits. */
-static int ReadBlocks(void *context, uint32_t block, uint32_t count, uint8_t *out)
+static int ReadBlocks(void *context, uint64_t block, uint32_t count, uint8_t *out)
 {
     F2_VCB *v = context;
-    const ULONGLONG end = (ULONGLONG)block + count;
-    if (!count || count > F2_MAX_READ_BLOCKS || end > (ULONGLONG)MAXULONG + 1u ||
-        end * F2_BLOCK > v->Capacity) {
+    const ULONGLONG units = v->Capacity / F2_BLOCK;
+    if (!count || count > F2_MAX_READ_BLOCKS || block >= units || count > units - block) {
         v->IoStatus = STATUS_DISK_CORRUPT_ERROR;
         return F2_IO;
     }
@@ -118,7 +117,7 @@ static int ReadBlocks(void *context, uint32_t block, uint32_t count, uint8_t *ou
     return F2_OK;
 }
 
-static int ReadBlock(void *context, uint32_t block, uint8_t *out)
+static int ReadBlock(void *context, uint64_t block, uint8_t *out)
 {
     return ReadBlocks(context, block, 1, out);
 }
@@ -223,6 +222,9 @@ static uint8_t *ReserveWorkspace(void *context, uint32_t bytes)
 static VOID FreeReadBuffers(F2_VCB *v)
 {
     FreeWorkspace(v);
+    if (v->Scratch) ExFreePoolWithTag(v->Scratch, F2_TAG);
+    v->Scratch = NULL;
+    v->Fs.scratch = NULL;
     if (v->Bounce) ExFreePoolWithTag(v->Bounce, F2_TAG);
     v->Bounce = NULL;
     v->BounceBlocks = 0;
@@ -248,9 +250,10 @@ static VOID FreeVolume(_In_ __drv_freesMem(Mem) PDEVICE_OBJECT device)
 static NTSTATUS AllocateBuffers(_Inout_ F2_VCB *v)
 {
     v->Bounce = ExAllocatePool2(POOL_FLAG_NON_PAGED, F2_BLOCK, F2_TAG);
+    v->Scratch = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*v->Scratch), F2_TAG);
     v->Spare = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(VPB), F2_TAG);
     if (v->Bounce) v->BounceBlocks = 1;
-    return v->Bounce && v->Spare ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
+    return v->Bounce && v->Scratch && v->Spare ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
 }
 
 static VOID EnableReadBatches(F2_VCB *v)
@@ -311,7 +314,7 @@ NTSTATUS F2Mount(PDRIVER_OBJECT driver, PIO_STACK_LOCATION stack)
     v->Vpb = vpb;
     v->Capacity = capacity;
     v->Verifying = TRUE;
-    int rc = f2_mount(&v->Fs, ReadBlock, v, capacity, ReserveWorkspace);
+    int rc = f2_mount(&v->Fs, ReadBlock, v, capacity, ReserveWorkspace, v->Scratch);
     v->Verifying = FALSE;
     FreeWorkspace(v); /* The mount-time allocation map is no longer needed. */
     if (rc != F2_OK) {
@@ -359,7 +362,10 @@ NTSTATUS F2Verify(F2_VCB *v, PVPB vpb)
     NTSTATUS status = LengthOfDevice(v->Target, &capacity);
     if (NT_SUCCESS(status)) {
         v->Verifying = TRUE;
-        int rc = f2_mount(check, ReadBlock, v, min(capacity, v->Capacity), ReserveWorkspace);
+        /* Verify owns Gate. Invalidate the old cache before reusing its
+         * backing pages, including when verification returns a retryable error. */
+        v->Fs.scratch_valid = 0;
+        int rc = f2_mount(check, ReadBlock, v, min(capacity, v->Capacity), ReserveWorkspace, v->Scratch);
         v->Verifying = FALSE;
         if (!v->Fs.decoded) FreeWorkspace(v);
         /* A failed read says nothing about media identity. Keep verification
@@ -368,7 +374,8 @@ NTSTATUS F2Verify(F2_VCB *v, PVPB vpb)
             status = F2Status(v, rc);
         } else if (rc != F2_OK || capacity != v->Capacity ||
             !RtlEqualMemory(check->uuid, v->Fs.uuid, sizeof(check->uuid)) ||
-            check->bytes != v->Fs.bytes || check->cp_version != v->Fs.cp_version ||
+            check->bytes != v->Fs.bytes || check->block_size != v->Fs.block_size ||
+            check->cp_version != v->Fs.cp_version ||
             check->root.block != v->Fs.root.block || check->features != v->Fs.features ||
             check->encoding_flags != v->Fs.encoding_flags || check->root.casefold != v->Fs.root.casefold) {
             status = STATUS_WRONG_VOLUME;

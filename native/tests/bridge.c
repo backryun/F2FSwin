@@ -20,6 +20,7 @@ static int hash_test(void *context, uint32_t digest_bytes, const uint8_t *data,
 /* Keep the workspace owned by the harness just as the kernel VCB owns it. */
 typedef struct {
     F2_VOLUME fs;
+    F2_SCRATCH scratch;
     uint8_t *buffer;
     uint32_t bytes, limit;
 } TEST_VOLUME;
@@ -45,7 +46,7 @@ TEST_API void workspace_limit(F2_VOLUME *volume, uint32_t limit)
 TEST_API int mount_image(F2_VOLUME *volume, F2_READ_BLOCK read_block, uint64_t bytes)
 {
     TEST_VOLUME *v = (TEST_VOLUME *)volume;
-    int status = f2_mount(volume, read_block, v, bytes, reserve_test);
+    int status = f2_mount(volume, read_block, v, bytes, reserve_test, &v->scratch);
     v->fs.decode_zstd = f2_zstd_decode;
     v->fs.hash = hash_test;
     return status;

@@ -10,6 +10,7 @@ param(
     [Parameter(ParameterSetName='Verity')][switch]$Verity,
     [Parameter(ParameterSetName='VerityCorrupt')][switch]$VerityCorrupt,
     [Parameter(ParameterSetName='ReadonlyLayout')][switch]$ReadonlyLayout,
+    [Parameter(ParameterSetName='PackedSsa')][switch]$PackedSsa,
     [Parameter(ParameterSetName='Links')][switch]$Links,
     [Parameter(ParameterSetName='Control')][switch]$WritableBacking,
     [Parameter(ParameterSetName='Clusters')][switch]$Clusters,
@@ -59,6 +60,12 @@ if ($Bulk) {
 } elseif ($ReadonlyLayout) {
     $diskId = [guid]'8a6c813b-a026-49ef-bd8e-1902e7429bf2'
     $partId = [guid]'e39d9700-09b4-4183-a558-40cd9012b0e9'
+    $writeProbe = 'short.txt'
+} elseif ($PackedSsa) {
+    $diskId = [guid]'e54b0896-217c-4cd3-9096-613e5445b9d5'
+    $partId = [guid]'bcd0a340-79cf-4226-ba40-f39dcc7263f2'
+    $diskBytes = 270950400L
+    $partitionBytes = 256MB
     $writeProbe = 'short.txt'
 } elseif ($Links) {
     $diskId = [guid]'7bf6d25e-4808-4106-8d0c-7d2e61b95137'

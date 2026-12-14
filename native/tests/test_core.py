@@ -23,8 +23,8 @@ MAGIC = 0xF2F52010
 OK, END, BAD, UNSUPPORTED, IO, NOT_F2FS, CANCELLED, NO_MEMORY, INTEGRITY = range(9)
 FILE, DIR = 1, 2
 FIXTURES = Path(__file__).resolve().parents[2] / "tests" / "fixtures"
-READ_BLOCK = c.CFUNCTYPE(c.c_int, c.c_void_p, c.c_uint32, c.POINTER(c.c_uint8))
-READ_BLOCKS = c.CFUNCTYPE(c.c_int, c.c_void_p, c.c_uint32, c.c_uint32, c.POINTER(c.c_uint8))
+READ_BLOCK = c.CFUNCTYPE(c.c_int, c.c_void_p, c.c_uint64, c.POINTER(c.c_uint8))
+READ_BLOCKS = c.CFUNCTYPE(c.c_int, c.c_void_p, c.c_uint64, c.c_uint32, c.POINTER(c.c_uint8))
 
 
 class Node(c.Structure):

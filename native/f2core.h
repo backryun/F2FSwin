@@ -1,10 +1,13 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 #pragma once
 /* This C ABI is shared by the kernel driver and its image test harness.
- * The owner serializes each F2_VOLUME. ReadBlock must synchronously fill 4096 bytes.
+ * The owner serializes each F2_VOLUME and its F2_SCRATCH. I/O callbacks
+ * address 4 KiB units, independent of the on-disk filesystem block size.
  * No heap, CRT, OS calls or large kernel stack allocations inside the parser. */
 #include <stdint.h>
 #define F2_BLOCK 4096u
+#define F2_MAX_BLOCK 16384u
+#define F2_CACHE_PAGES 11u
 #define F2_OK 0
 #define F2_END 1
 #define F2_BAD 2
@@ -17,7 +20,7 @@
 #define F2_HASH_ERROR 9
 #define F2_MAX_READ_BLOCKS 32u
 #define F2_MAX_CLUSTER_PAGES 256u
-#define F2_XATTR_MAX 8192u
+#define F2_XATTR_MAX (2u * F2_MAX_BLOCK)
 #define F2_WORKSPACE_LIMIT (2u * F2_MAX_CLUSTER_PAGES * F2_BLOCK + 256u * 1024u)
 #define F2_FILE 1u
 #define F2_DIR 2u
@@ -27,10 +30,10 @@
 #define F2_ENCODING_STRICT 1u
 #define F2_ENCODING_NO_COMPAT_FALLBACK 2u
 
-typedef int (*F2_READ_BLOCK)(void *context, uint32_t block, uint8_t *out);
+typedef int (*F2_READ_BLOCK)(void *context, uint64_t block, uint8_t *out);
 /* Optional synchronous read of 2..F2_MAX_READ_BLOCKS consecutive blocks.
  * Fill the entire (possibly unaligned) output or return an error. */
-typedef int (*F2_READ_BLOCKS)(void *context, uint32_t block, uint32_t count, uint8_t *out);
+typedef int (*F2_READ_BLOCKS)(void *context, uint64_t block, uint32_t count, uint8_t *out);
 /* Serialized, owned by the caller. Return an 8-byte-aligned buffer that
  * remains valid until the next reserve call, detach or volume teardown. */
 typedef uint8_t *(*F2_RESERVE)(void *context, uint32_t size);
@@ -53,13 +56,18 @@ typedef struct {
     uint32_t verity;
 } F2_NODE;
 
+/* Caller-owned, off the kernel stack and outside the device extension. */
+typedef struct {
+    uint8_t page[F2_CACHE_PAGES][F2_MAX_BLOCK];
+} F2_SCRATCH;
+
 typedef struct {
     F2_READ_BLOCK read_block;
     F2_RESERVE reserve; /* Shared by the RO mount check, decompression and verified reads. */
     F2_DECODE_ZSTD decode_zstd;
     void *context;
     uint64_t bytes, cp_version, main_end;
-    uint32_t features, cp_flags, journal_count, serial;
+    uint32_t features, cp_flags, journal_count, serial, block_size;
     uint16_t label[32]; /* NUL-terminated or 32 code units */
     uint16_t encoding_flags;
     F2_NODE root;
@@ -71,8 +79,8 @@ typedef struct {
     struct { uint32_t segment, first_entry, entry_count; } current_data[3];
     struct { uint32_t nid, owner, addr; uint8_t version; } journal[38];
     struct { uint32_t segment; uint8_t record[74]; } sit_journal[6];
-    uint32_t checkpoint_block, scratch_valid, scratch_address[11];
-    uint8_t scratch[11][F2_BLOCK];
+    uint32_t checkpoint_block, scratch_valid, scratch_address[F2_CACHE_PAGES];
+    uint8_t (*scratch)[F2_MAX_BLOCK];
     uint32_t cluster_blocks[F2_MAX_CLUSTER_PAGES - 1u];
     /* One immutable decoded cluster. A fresh mount/verify clears this key. */
     const uint8_t *decoded;
@@ -89,7 +97,7 @@ typedef struct {
 } F2_ENTRY;
 
 int f2_mount(F2_VOLUME *v, F2_READ_BLOCK read_block, void *context, uint64_t capacity,
-             F2_RESERVE reserve);
+             F2_RESERVE reserve, F2_SCRATCH *scratch);
 int f2_inode(F2_VOLUME *v, uint32_t ino, F2_NODE *out);
 /* Read raw, aligned xattr entries with no header or terminator. Supply
  * F2_XATTR_MAX bytes of caller-owned scratch and discard it on error. */

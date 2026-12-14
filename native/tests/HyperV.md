@@ -2,6 +2,16 @@
 
 시험 결과의 SHA-256과 수치는 각 절에 명시된 당시 빌드를 기준으로 한다.
 
+## 16 KiB Packed SSA · 2026년 12월 15일
+
+Windows 11 x64 게스트에서 `f2fswin.sys`에만 Driver Verifier 표준 검사를 적용했다. SDK·WDK 10.0.28000.3231로 빌드한 서명 전 SYS의 SHA-256은 `a87ae331b96a6b4faba8919978a0dd2cf7443444e70c2189c8fc4fcb9267fa9a`이다.
+
+[ARM64 Linux 7.3.8에서 읽은 256 MiB 표본](../../tests/fixtures/packed-ssa.txt)을 사용했다. 첫 실행에서 `sub/nested.txt`의 기대 해시를 잘못 옮긴 것을 확인해 원본 목록과 대조하고 수정했다. 드라이버와 디스크는 그대로 두고 [게스트 시험](Test-GuestPacked.ps1)을 다시 실행했다. Windows의 16 KiB 할당 단위, 읽기 전용 플래그, 쓰기 열기 거부, 파일 4개의 크기와 SHA-256, 구간 읽기 10건을 확인했다. `bulk.bin`의 32 MiB 지점은 닫힌 세그먼트의 SSA에서 현재 세그먼트의 체크포인트 요약으로 넘어가는 경계다.
+
+연결 직후와 분리 직전 Hyper-V의 가상 디스크 누적 오류 수는 모두 3이었고 기록량은 0바이트였다. 분리한 VHD의 SHA-256은 원본과 같은 `8eac04f4096705ffd1b145604e61841c7da3f6844f9e2f07d40f716c223b7f0c`이었다.
+
+호스트에서 `uv run --no-sync -- python -I native/tests/New-TestDisk.py --packed-ssa --output-dir .lab/packed`로 VHD를 만들어 `packed-ssa.vhd`의 복사본만 시험 VM에 연결한다. 게스트에서 `.\Test-GuestPacked.ps1 -VMId $VMId -Letter T`를 실행한다. 분리한 뒤 생성 명령에 `--verify-copy`와 복사본 경로를 추가해 검증한다.
+
 ## SSA가 없는 읽기 전용 이미지 · 2026년 12월 15일
 
 Windows 11 x64 게스트에서 `f2fswin.sys`에만 한 번의 부팅 동안 Driver Verifier 표준 검사를 적용했다. SDK·WDK 10.0.28000.3231로 빌드한 서명 전 SYS의 SHA-256은 `a5c5f867a8a3abcb7bcf29e6ab700b77e1bb601b9700f3e5ea9c43638cb91184`이다.

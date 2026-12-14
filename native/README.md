@@ -28,16 +28,35 @@ node at each depth of the block tree. A node ID and its logical offset must
 both match before the parser reuses that node. Each data block still gets
 its own allocation check.
 
-For an uncompressed file, the parser groups up to 32 consecutive full
-blocks into a single read of at most 128 KiB. Both the file offsets and
+For an uncompressed file, the parser groups up to 32 consecutive 4 KiB
+blocks or eight 16 KiB blocks into one 128 KiB read. Both the file offsets and
 the locations on disk must be contiguous. Partial pages, holes and
 compression-enabled files keep their existing paths. The driver tries to
 allocate a 128 KiB nonpaged buffer per mounted volume. If that fails, it
-keeps the initial 4 KiB buffer and reads one block at a time.
+keeps the initial buffer and reads in 4 KiB units.
 
 [driver.c](driver.c) dispatches I/O requests and rejects changes to the
 volume. The parser has no block write callback. It does not apply Linux
 UIDs, GIDs, POSIX ACLs or SELinux policies.
+
+## Packed SSA
+
+On [16 KiB volumes made with `-O packed_ssa`](../tests/fixtures/packed-ssa.txt),
+each block of the segment summary area holds four independent 4 KiB
+records. For closed segment `s` the parser reads block `ssa + s / 4` and
+checks the footer and owner entry in record `s % 4`. A 4 KiB volume with
+the same flag holds one record per block.
+
+Current segments use the checkpoint. Each normal summary starts at a
+block boundary. Compact summaries can use the full 16 KiB block after
+the journals. Windows reports a 16 KiB allocation unit on this layout.
+The parser uses eleven caller-owned cache pages outside the device
+extension and invalidates them before media verification.
+
+16 KiB support requires packed SSA and excludes the SSA-less `ro` layout.
+Compressed and fs-verity files on these volumes are unavailable.
+[Parser tests](tests/test_packed.py) cover all four slots, an artificial
+compact checkpoint, backup superblock recovery and failed reads.
 
 ## Read-only images
 

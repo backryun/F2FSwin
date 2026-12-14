@@ -100,9 +100,9 @@ FileSize(const F2_NODE *node)
 }
 
 static LONGLONG
-AllocationSize(const F2_NODE *node)
+AllocationSize(const F2_NODE *node, ULONG blockSize)
 {
-    return (FileSize(node) + F2_BLOCK - 1) & ~((LONGLONG)F2_BLOCK - 1);
+    return (FileSize(node) + blockSize - 1) & ~((LONGLONG)blockSize - 1);
 }
 
 static ULONG
@@ -166,10 +166,10 @@ CopyName(PVOID buffer, ULONG header, ULONG capacity, PCWCH name, ULONG length, P
     RtlZeroMemory(p, header)
 
 static void
-StandardInfo(FILE_STANDARD_INFORMATION *info, const F2_CCB *ccb, const F2_NODE *node, ULONGLONG volumeBytes)
+StandardInfo(FILE_STANDARD_INFORMATION *info, const F2_CCB *ccb, const F2_NODE *node, const F2_VOLUME *fs)
 {
-    info->AllocationSize.QuadPart = ccb->Volume ? (LONGLONG)volumeBytes : AllocationSize(node);
-    info->EndOfFile.QuadPart = ccb->Volume ? (LONGLONG)volumeBytes : FileSize(node);
+    info->AllocationSize.QuadPart = ccb->Volume ? (LONGLONG)fs->bytes : AllocationSize(node, fs->block_size);
+    info->EndOfFile.QuadPart = ccb->Volume ? (LONGLONG)fs->bytes : FileSize(node);
     info->NumberOfLinks = ccb->Volume ? 1 : node->links;
     info->Directory = (BOOLEAN)(!ccb->Volume && (node->kind == F2_DIR || ccb->LinkDirectory));
 }
@@ -196,7 +196,7 @@ F2QueryFile(F2_VCB *v, F2_CCB *ccb, PFILE_OBJECT file, FILE_INFORMATION_CLASS ty
     if (ccb->LinkDirectory) basic.FileAttributes |= FILE_ATTRIBUTE_DIRECTORY;
     if (ccb->Volume)
         basic.FileAttributes &= ~FILE_ATTRIBUTE_DIRECTORY;
-    StandardInfo(&standard, ccb, node, v->Fs.bytes);
+    StandardInfo(&standard, ccb, node, &v->Fs);
 
     switch (type) {
     case FileBasicInformation: {
@@ -369,8 +369,8 @@ F2QueryVolume(F2_VCB *v, FS_INFORMATION_CLASS type, PVOID buffer, ULONG size, PU
 {
     static const UNICODE_STRING fileSystemName = RTL_CONSTANT_STRING(L"F2FS");
     ULONG sector = SectorSize(v);
-    ULONG sectorsPerUnit = F2_BLOCK / sector;
-    ULONGLONG units = v->Fs.bytes / F2_BLOCK;
+    ULONG sectorsPerUnit = v->Fs.block_size / sector;
+    ULONGLONG units = v->Fs.bytes / v->Fs.block_size;
 
     *written = 0;
     if (buffer == NULL || size == 0)
@@ -475,7 +475,7 @@ static const F2_DIR_FORMAT DirectoryFormats[] = {
 #undef F2_FORMAT_BOTH
 
 static void
-DirectoryHeader(const F2_DIR_FORMAT *format, PUCHAR target, const F2_NODE *node, ULONG index,
+DirectoryHeader(const F2_DIR_FORMAT *format, PUCHAR target, const F2_NODE *node, ULONG blockSize, ULONG index,
                 ULONG nameBytes, BOOLEAN linkDirectory, ULONG eaSize)
 {
     RtlZeroMemory(target, format->NameOffset);
@@ -494,7 +494,7 @@ DirectoryHeader(const F2_DIR_FORMAT *format, PUCHAR target, const F2_NODE *node,
         row->LastWriteTime = basic.LastWriteTime;
         row->ChangeTime = basic.ChangeTime;
         row->EndOfFile.QuadPart = FileSize(node);
-        row->AllocationSize.QuadPart = AllocationSize(node);
+        row->AllocationSize.QuadPart = AllocationSize(node, blockSize);
         row->FileAttributes = basic.FileAttributes;
         if (linkDirectory) row->FileAttributes |= FILE_ATTRIBUTE_DIRECTORY;
         if (format->Type != FileDirectoryInformation)
@@ -737,7 +737,7 @@ F2QueryDirectory(F2_VCB *v, F2_CCB *ccb, PIO_STACK_LOCATION stack,
             RtlZeroMemory((PUCHAR)buffer + *written, current - *written);
             *(PULONG)((PUCHAR)buffer + previous) = (ULONG)(current - previous);
         }
-        DirectoryHeader(format, (PUCHAR)buffer + current, &node,
+        DirectoryHeader(format, (PUCHAR)buffer + current, &node, v->Fs.block_size,
                          candidate <= MAXULONG ? (ULONG)candidate : 0, name.Length, linkDirectory, eaSize);
         status = CopyName((PUCHAR)buffer + current, format->NameOffset, size - (ULONG)current,
                           name.Buffer, name.Length, &recordBytes);

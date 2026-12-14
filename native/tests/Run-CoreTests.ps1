@@ -23,27 +23,22 @@ Invoke-F2KitBuild -VisualStudioPath $VisualStudioPath -Action {
         Pop-Location
     }
 }
-& uv run --quiet --no-project -- python -I "$PSScriptRoot\test_core.py" $dll
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-& uv run --quiet --no-project -- python -I "$PSScriptRoot\test_linux738.py" $dll
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-& uv run --quiet --no-project -- python -I "$PSScriptRoot\test_readonly.py" $dll
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-& uv run --quiet --no-project -- python -I "$PSScriptRoot\test_links.py" $dll
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-& uv run --quiet --no-project -- python -I "$PSScriptRoot\test_casefold.py" $dll
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-& uv run --quiet --no-project -- python -I "$PSScriptRoot\test_xattr.py" $dll
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-& uv run --quiet --no-project -- python -I "$PSScriptRoot\test_verity.py" $dll
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-& uv run --quiet --no-project -- python -I "$PSScriptRoot\test_lz4.py" $dll
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-& uv run --quiet --no-project -- python -I "$PSScriptRoot\test_lzo.py" $dll
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-& uv run --quiet --no-project -- python -I "$PSScriptRoot\test_compression.py" $dll
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-& uv run --quiet --no-project -- python -I "$PSScriptRoot\test_zstd.py" $dll
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-& uv run --quiet --no-project -- python -I "$PSScriptRoot\test_clusters.py" $dll
-exit $LASTEXITCODE
+$tests = @(
+    'test_core.py'
+    'test_linux738.py'
+    'test_readonly.py'
+    'test_packed.py'
+    'test_links.py'
+    'test_casefold.py'
+    'test_xattr.py'
+    'test_verity.py'
+    'test_lz4.py'
+    'test_lzo.py'
+    'test_compression.py'
+    'test_zstd.py'
+    'test_clusters.py'
+)
+foreach ($test in $tests) {
+    & uv run --quiet --directory $PSScriptRoot --no-sync -- python -I $test $dll
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+}

@@ -10,8 +10,9 @@ not enforce Linux ownership, permissions or ACLs.
 
 ## Supported volumes
 
-F2FSwin supports single-device volumes with 4 KiB blocks and 512 blocks per
-segment. Unmount the volume cleanly on Linux first. The driver refuses to
+F2FSwin supports single-device volumes with 512 blocks per segment.
+It reads 4 KiB blocks and [16 KiB blocks with packed SSA](native/README.md#packed-ssa).
+Unmount the volume cleanly on Linux first. The driver refuses to
 mount a volume that needs roll-forward recovery or orphan cleanup.
 
 F2FSwin can also mount [images made with `mkfs.f2fs -O ro`](native/README.md#read-only-images)
@@ -19,7 +20,7 @@ that omit the segment summary area. It checks their allocation maps at
 mount time and supports up to 72 GiB of main area in this layout.
 
 The driver reads regular files, including inline data and sparse files.
-Compressed files can use LZO, LZO-RLE, LZ4, LZ4HC or Zstandard with
+On 4 KiB volumes, compressed files can use LZO, LZO-RLE, LZ4, LZ4HC or Zstandard with
 clusters from 16 KiB to 1 MiB.
 
 In directories marked for casefolding (`+F`), F2FSwin uses the volume's
@@ -33,7 +34,7 @@ of that volume. Link targets use exact spelling outside `+F` directories.
 Windows applications can read Linux `user.*` [extended attributes](native/README.md#extended-attributes)
 on files and directories. For example, `user.note` appears as `USER.NOTE`.
 
-For uncompressed files protected by [fs-verity](native/README.md#fs-verity),
+For uncompressed files protected by [fs-verity](native/README.md#fs-verity) on 4 KiB volumes,
 F2FSwin checks each requested block against the root hash recorded on
 the volume. Use a trusted image. The driver cannot authenticate the
 source of that hash. Files with built-in signatures, encrypted files

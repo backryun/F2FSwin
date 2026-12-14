@@ -72,6 +72,7 @@ typedef struct _F2_VCB {
     BOOLEAN Verifying;
     BOOLEAN Retiring;
     struct { PVOID Provider, Hash; } Sha[2]; /* Serialized by Gate. */
+    F2_SCRATCH *Scratch;
     UCHAR Xattrs[F2_XATTR_MAX]; /* Private to the operation holding Gate. */
     F2_VOLUME Fs;
 } F2_VCB;

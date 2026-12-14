@@ -19,7 +19,6 @@ FIXTURES = ROOT / "tests" / "fixtures"
 SECTOR = 512
 MIB = 1024**2
 PARTITION_OFFSET = MIB
-PARTITION_LENGTH = 128 * MIB
 COUNT = 128
 ENTRY_SIZE = 128
 TABLE_SECTORS = COUNT * ENTRY_SIZE // SECTOR
@@ -31,18 +30,28 @@ GPT_HEADER = struct.Struct("<8sIIIIQQQQ16sQIII")
 GPT_ENTRY = struct.Struct("<16s16sQQQ72s")
 VHD_FOOTER = struct.Struct(">8sIIQI4sI4sQQHBBII16sB")
 FIRST_PARTITION = PARTITION_OFFSET // SECTOR
-LAST_PARTITION = (PARTITION_OFFSET + PARTITION_LENGTH) // SECTOR - 1
-# The VHD geometry algorithm gives 16 heads and 17 sectors per track at this size.
-# Round up to a whole cylinder so geometry-based readers see the backup GPT too.
-HEADS, SECTORS_PER_TRACK = 16, 17
-CYLINDER_SECTORS = HEADS * SECTORS_PER_TRACK
-MIN_SECTORS = (PARTITION_OFFSET + PARTITION_LENGTH + MIB) // SECTOR
-CYLINDERS = (MIN_SECTORS + CYLINDER_SECTORS - 1) // CYLINDER_SECTORS
-TOTAL_SECTORS = CYLINDERS * CYLINDER_SECTORS
-DISK_LENGTH = TOTAL_SECTORS * SECTOR
-LAST_LBA = TOTAL_SECTORS - 1
 FIRST_USABLE = 2 + TABLE_SECTORS
-LAST_USABLE = LAST_LBA - TABLE_SECTORS - 1
+HEADS = 16
+
+
+def configure_geometry(partition_length, sectors_per_track):
+    global PARTITION_LENGTH, LAST_PARTITION, SECTORS_PER_TRACK
+    global CYLINDERS, TOTAL_SECTORS, DISK_LENGTH, LAST_LBA, LAST_USABLE
+    PARTITION_LENGTH = partition_length
+    LAST_PARTITION = (PARTITION_OFFSET + partition_length) // SECTOR - 1
+    SECTORS_PER_TRACK = sectors_per_track
+    # Round up to a whole cylinder so geometry-based readers see the backup GPT.
+    cylinder_sectors = HEADS * sectors_per_track
+    min_sectors = (PARTITION_OFFSET + partition_length + MIB) // SECTOR
+    CYLINDERS = (min_sectors + cylinder_sectors - 1) // cylinder_sectors
+    TOTAL_SECTORS = CYLINDERS * cylinder_sectors
+    DISK_LENGTH = TOTAL_SECTORS * SECTOR
+    LAST_LBA = TOTAL_SECTORS - 1
+    LAST_USABLE = LAST_LBA - TABLE_SECTORS - 1
+
+
+# Fixed VHD geometry uses 17 sectors per track for the original 128 MiB fixtures.
+configure_geometry(128 * MIB, 17)
 
 
 class Fixture(NamedTuple):
@@ -223,6 +232,16 @@ READONLY_LAYOUT = DiskLayout(
     UUID("8a6c813b-a026-49ef-bd8e-1902e7429bf2"),
     UUID("e39d9700-09b4-4183-a558-40cd9012b0e9"),
     UUID("45e37e25-8ea9-423f-b7a1-76d9a02edaf9"),
+    GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
+)
+PACKED_SSA = DiskLayout(
+    "packed-ssa",
+    Fixture(FIXTURES / "packed-ssa.img.gz",
+            "467f529270419d0204e7afa279a108dcd25253817e8e0f66a65b592e15699753",
+            "F2FS Packed SSA"),
+    UUID("e54b0896-217c-4cd3-9096-613e5445b9d5"),
+    UUID("bcd0a340-79cf-4226-ba40-f39dcc7263f2"),
+    UUID("f6a4eebe-28f0-4304-a22a-c483e31a4a8a"),
     GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
 )
 LINKS_READ_ONLY = DiskLayout(
@@ -449,6 +468,8 @@ def main():
                          help="Corrupt one data byte and one tree byte on a distinct test disk.")
     options.add_argument("--readonly-layout", dest="layout", action="store_const", const=READONLY_LAYOUT,
                          help="Create a Linux 7.3.8 test disk with the F2FS read-only layout.")
+    options.add_argument("--packed-ssa", dest="layout", action="store_const", const=PACKED_SSA,
+                         help="Create a 256 MiB F2FS packed SSA test partition with 16 KiB blocks.")
     options.add_argument("--links", dest="layout", action="store_const", const=LINKS_READ_ONLY,
                          help="Create a read-only Linux 7.3.8 disk with hard and symbolic links.")
     options.add_argument("--lz4", dest="layout", action="store_const", const=LZ4_READ_ONLY,
@@ -470,6 +491,11 @@ def main():
     parser.set_defaults(layout=READ_ONLY)
     args = parser.parse_args()
     layout = args.layout
+    if layout == PACKED_SSA:
+        # This larger fixture requires 63 sectors per track under the VHD CHS rules.
+        configure_geometry(256 * MIB, 63)
+    else:
+        configure_geometry(128 * MIB, 17)
     output = args.output_dir.resolve()
     vhd_path = output / f"{layout.stem}.vhd"
     manifest_path = output / f"{layout.stem}.json"

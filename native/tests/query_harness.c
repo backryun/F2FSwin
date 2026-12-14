@@ -410,6 +410,7 @@ static void Attributes(void)
     file.Flags = FO_SYNCHRONOUS_IO;
     volume.Fs.serial = 323432;
     volume.Fs.bytes = 128 * 1024 * 1024;
+    volume.Fs.block_size = 4096;
 
     Check(F2QueryFile(&volume, &ccb, &file, FileAllInformation, output, sizeof(output), &written) == STATUS_SUCCESS);
     CheckName(path.Buffer, all->NameInformation.FileName, all->NameInformation.FileNameLength);
@@ -445,6 +446,15 @@ static void Attributes(void)
     PFILE_FS_SIZE_INFORMATION size = (PFILE_FS_SIZE_INFORMATION)output;
     Check(size->BytesPerSector == 4096 && size->SectorsPerAllocationUnit == 1 &&
           size->AvailableAllocationUnits.QuadPart == 0 && size->TotalAllocationUnits.QuadPart == 32768);
+    volume.Fs.block_size = 16384;
+    Check(F2QueryVolume(&volume, FileFsSizeInformation, output, sizeof(output), &written) == STATUS_SUCCESS);
+    Check(size->BytesPerSector == 4096 && size->SectorsPerAllocationUnit == 4 &&
+          size->TotalAllocationUnits.QuadPart == 8192);
+    Check(F2QueryFile(&volume, &ccb, &file, FileStandardInformation, output, sizeof(output), &written) ==
+          STATUS_SUCCESS);
+    Check(((PFILE_STANDARD_INFORMATION)output)->AllocationSize.QuadPart ==
+          (LONGLONG)fcb.Node.size - 100 + 16384);
+    volume.Fs.block_size = 4096;
 }
 
 static NTSTATUS ResolvePath(PCWSTR path, PFILE_OBJECT relative, UCHAR flags, ULONG options,

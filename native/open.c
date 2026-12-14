@@ -55,7 +55,8 @@ static NTSTATUS GetStream(F2_VCB *v, const F2_NODE *node, F2_FCB **result)
     if (node->kind == F2_FILE) {
         f->Header.FileSize.QuadPart = (LONGLONG)node->size;
         f->Header.ValidDataLength = f->Header.FileSize;
-        f->Header.AllocationSize.QuadPart = (LONGLONG)((node->size + 4095) & ~UINT64_C(4095));
+        uint64_t mask = v->Fs.block_size - 1u;
+        f->Header.AllocationSize.QuadPart = (LONGLONG)((node->size + mask) & ~mask);
     }
     f->Node = *node;
     InsertTailList(&v->Files, &f->Link);
