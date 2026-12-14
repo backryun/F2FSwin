@@ -66,7 +66,9 @@ fixture was written on Linux and remounted there with `ro,norecovery` before
 the Windows tests.
 
 [Cluster tests](tests/test_clusters.py) read across cluster boundaries,
-exercise cache replacement and retry after a failed read.
+exercise cache replacement and retry after a failed read. Separate
+[LZ4](tests/test_lz4_reference.py) and [Zstandard](tests/test_zstd_reference.py)
+tests compare the output with independent user-mode libraries.
 
 The kernel tests used disposable virtual disks. Physical device removal,
 long-running concurrent workloads and installation through the INF still

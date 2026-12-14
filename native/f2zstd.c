@@ -1,4 +1,5 @@
 #include "f2zstd.h"
+#include "f2core.h"
 
 /* The decoder uses only the caller's workspace. Leave the upstream
  * allocation-backed entry points without an allocator. */
@@ -20,7 +21,12 @@
 #pragma warning(pop)
 #endif
 
-#define F2_ZSTD_MAX_CLUSTER (1024u * 1024u)
+_Static_assert(ZSTD_VERSION_NUMBER == 10600, "Review Zstd changes before updating");
+_Static_assert(ZSTD_DISABLE_ASM && !DYNAMIC_BMI2 && !ZSTD_LEGACY_SUPPORT && !ZSTD_TRACE,
+               "Check the kernel decoder build settings");
+#define F2_ZSTD_MAX_CLUSTER (F2_MAX_CLUSTER_PAGES * F2_BLOCK)
+_Static_assert(sizeof(ZSTD_DCtx) <= F2_WORKSPACE_LIMIT - 2u * F2_ZSTD_MAX_CLUSTER,
+               "Zstd context exceeds the reserved workspace budget");
 
 uint32_t f2_zstd_workspace_size(void)
 {

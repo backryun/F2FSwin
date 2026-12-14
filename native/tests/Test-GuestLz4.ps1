@@ -4,6 +4,7 @@ param(
     [Parameter(Mandatory)][guid]$VMId,
     [Parameter(Mandatory)][string]$Manifest,
     [Parameter(ParameterSetName='Clusters')][switch]$Clusters,
+    [Parameter(ParameterSetName='Zstd160')][switch]$Zstd160,
     [Parameter(ParameterSetName='ZeroSlots')][switch]$ZeroSlots,
     [string]$Letter = 'L'
 )
@@ -11,7 +12,8 @@ Set-StrictMode -Version 2
 $ErrorActionPreference = 'Stop'
 $names = @('deep.lz4', 'mixed.lz4', 'unchecked.lz4', 'tiny.txt')
 $label = 'F2FS-LZ4'
-if ($Clusters) {
+$fullSet = $Clusters -or $Zstd160
+if ($fullSet) {
     $label = 'F2FS-CLUSTER'
     $names = @('tiny.txt', 'deep.lz4', 'lz4hc-3.cmp', 'lz4hc-9.cmp', 'lz4hc-12.cmp', 'lz4hc-16.cmp',
                'zstd-2.cmp', 'zstd-5.cmp', 'zstd-8.cmp') + @(2..8 | ForEach-Object { "lz4-$_.cmp" })
@@ -25,7 +27,12 @@ foreach ($name in $names) {
     if ($expected.$name.sha256 -notmatch '^[0-9a-f]{64}$' -or $expected.$name.size -lt 1 -or
         $expected.$name.size -gt 13MB) { throw 'Unexpected test file.' }
 }
-$mode = if ($Clusters) { @{Clusters=$true} } elseif ($ZeroSlots) { @{ZeroSlots=$true} } else { @{Lz4=$true} }
+$mode = switch ($PSCmdlet.ParameterSetName) {
+    'Clusters' { @{Clusters=$true} }
+    'Zstd160' { @{Zstd160=$true} }
+    'ZeroSlots' { @{ZeroSlots=$true} }
+    default { @{Lz4=$true} }
+}
 $m = & "$PSScriptRoot\Test-GuestMount.ps1" -VMId $VMId -Letter $Letter @mode
 if (!$m.PartitionReadOnly -or $m.Label -cne $label) { throw 'Unexpected volume.' }
 "Mounted $($m.Root) $($m.Label), write open denied Win32 $($m.WriteOpenDeniedWin32)"
@@ -52,10 +59,10 @@ foreach ($name in $names) {
     $ranges = @([long]($size - 1), 0)
     if ($name -eq 'mixed.lz4') { $ranges += @(65523, 16371, 49139, 32755, 4091, 36861) }
     if ($name -eq 'deep.lz4') {
-        $edges = if ($Clusters) { @(2304, 768, 3072, 1536) } else { @(2896, 864, 1880) }
+        $edges = if ($fullSet) { @(2304, 768, 3072, 1536) } else { @(2896, 864, 1880) }
         $ranges += $edges | ForEach-Object { $_ * 4096 - 11 }
     }
-    if (($Clusters -or $ZeroSlots) -and $size -ge 16384) {
+    if (($fullSet -or $ZeroSlots) -and $size -ge 16384) {
         $ranges += @([long]($size / 2), 4095, 16373)
         if ($name -in 'lz4-5.cmp','lz4-8.cmp','zstd-8.cmp') {
             $cluster = if ($name -eq 'lz4-5.cmp') { 131072 } else { 1048576 }

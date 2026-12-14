@@ -5,6 +5,7 @@ param(
     [string]$Letter = 'R',
     [Parameter(ParameterSetName='Control')][switch]$WritableBacking,
     [Parameter(ParameterSetName='Clusters')][switch]$Clusters,
+    [Parameter(ParameterSetName='Zstd160')][switch]$Zstd160,
     [Parameter(ParameterSetName='ZeroSlots')][switch]$ZeroSlots,
     [Parameter(ParameterSetName='BadClusters')][switch]$BadClusters,
     [Parameter(ParameterSetName='BadLz4Tokens')][switch]$BadLz4Tokens,
@@ -28,6 +29,9 @@ if ($Sample) {
 } elseif ($Clusters) {
     $diskId = [guid]'9d3b15ab-d1a4-411b-92d7-679f209c9d3d'
     $partId = [guid]'983cb507-18e3-447a-a932-cfd00e0cccc4'
+} elseif ($Zstd160) {
+    $diskId = [guid]'63dec329-cfae-4e0e-a22b-3f0d32d81313'
+    $partId = [guid]'f90d51d5-a6a7-4d04-b953-97e84c51698f'
 } elseif ($ZeroSlots) {
     $diskId = [guid]'98eba1d4-c4fb-4e74-bf19-c2c916e52048'
     $partId = [guid]'281dcb18-4437-427d-8c02-c9c74e010c8c'

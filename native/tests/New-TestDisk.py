@@ -126,6 +126,16 @@ ZERO_SLOTS = DiskLayout(
     UUID("75022495-e852-405a-94f2-4fc28dcc4c98"),
     GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
 )
+ZSTD160 = DiskLayout(
+    "cluster-z160",
+    Fixture(CLUSTERS.fixture.path,
+            "cd6675e18b6930724efd2a2b8d99fdce43067973031d0e0cce6abcd6608defa8",
+            "F2FS Zstd 1.6.0"),
+    UUID("63dec329-cfae-4e0e-a22b-3f0d32d81313"),
+    UUID("f90d51d5-a6a7-4d04-b953-97e84c51698f"),
+    UUID("be9e5942-27a3-4039-a605-604dd2504d96"),
+    GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
+)
 BAD_CLUSTERS = DiskLayout(
     "bad-clusters",
     Fixture(CLUSTERS.fixture.path,
@@ -220,6 +230,17 @@ def write_disk(path, layout=READ_ONLY):
             disk.write(struct.pack("<I", 0xfaf8d9cc ^ 1))  # mixed.lz4 cluster 0 CRC
             disk.seek(PARTITION_OFFSET + 10757 * 4096)
             disk.write(struct.pack("<I", 8192))  # cluster 2 has only 8192 - 24 payload bytes
+        if layout == ZSTD160:
+            # make_zstd160_fixture.py re-encodes one 30-block cluster. Only
+            # the first and last physical blocks differ on this pinned image.
+            validate(original.hexdigest() == CLUSTERS.fixture.sha256, "cluster source SHA-256")
+            with gzip.open(FIXTURES / "zstd-1.6.0-blocks.gz", "rb") as patch:
+                for block_no in (6971, 7000):
+                    disk.seek(PARTITION_OFFSET + block_no * 4096)
+                    replacement = patch.read(4096)
+                    validate(len(replacement) == 4096, "Zstd 1.6.0 block size")
+                    disk.write(replacement)
+                validate(not patch.read(1), "Zstd 1.6.0 block count")
         if layout == BAD_CLUSTERS:
             # Payload locations and original values are pinned to this one
             # fixture. Only write to the newly created, unpublished copy.
@@ -343,6 +364,8 @@ def main():
                          help="Linux 7.3.8 LZ4, LZ4HC and Zstd at multiple cluster sizes.")
     options.add_argument("--zero-slots", dest="layout", action="store_const", const=ZERO_SLOTS,
                          help="The first cluster is mapped from a direct node instead of the inode.")
+    options.add_argument("--zstd160", dest="layout", action="store_const", const=ZSTD160,
+                         help="Linux cluster fixture with one frame recompressed using Zstd 1.6.0.")
     options.add_argument("--bad-clusters", dest="layout", action="store_const", const=BAD_CLUSTERS,
                          help="A separate test disk with a bad LZ4HC CRC, Zstd frame and Zstd length.")
     options.add_argument("--bad-lz4-tokens", dest="layout", action="store_const", const=BAD_LZ4_TOKENS,

@@ -1,8 +1,44 @@
 # F2FSwin의 Hyper-V 시험 기록
 
+## 공식 Zstandard v1.6.0 해제기 · 2026년 12월 14일
+
+WDK 빌드에서 생성한 미서명 `F2fsRo.sys`의 SHA-256은 `17b538417aded87aeeb1d372719b80e877f485066af55d3568c752689be5796d`이다. 게스트 복사본 서명 후 Driver Verifier 표준 검사를 한 번의 부팅에만 적용했다. 게스트에서 시작한 드라이버의 파일 해시는 서명한 복사본과 일치했다.
+
+| 시험 | 관측 결과 |
+|---|---|
+| Zstd 1.6.0으로 생성한 프레임 | 공식 Windows x64 라이브러리로 16 KiB부터 1 MiB까지 7개 크기, 수준 1·6·15·22, 원문 길이 및 프레임 체크섬 유무를 조합했다. 1.5.7과 1.6.0 코어 각각 112개 프레임의 원문이 일치했다. 잘린 입력, 뒤에 붙은 바이트, 연결된 프레임 및 잘못된 체크섬 392건을 각각 거부했다. 실패 직후 정상 프레임도 다시 해제했다. |
+| 코어 및 WDK 조회 | 정적 해제 문맥은 95,968바이트이고 시험 중 볼륨별 최대 압축 작업 버퍼는 2,090,720바이트였다. 링크 결과에서 단일 프레임 해제 함수를 확인했다. 커널 드라이버의 외부 의존성은 ntoskrnl.exe 하나다. |
+| N 드라이브 · U 드라이브 | N은 Linux 7.3.8 원본이다. U는 원본의 `zstd-5.cmp` 한 클러스터를 공식 1.6.0으로 다시 압축한 비교 표본이다. 원문은 128 KiB이며 프레임 자체의 체크섬을 켜고 원문 길이 필드를 생략했다. 두 디스크에서 각각 16개 파일 복사와 비순차 읽기 90건을 확인했다. |
+| O·L 드라이브 · 일반·희소 파일 · 복사와 쓰기 차단 | N의 16개, O·L의 6개, 일반 파일 254개로 기존 276개를 대조했다. U의 16개는 같은 파일 목록을 다시 사용한 별도 비교다. 5 GiB 희소 파일은 길이와 세 구간을 확인했다. 쓰기 가능한 대조군에서 변경 요청 5종을 차단했고 병렬 읽기 64건과 읽기 취소 12건이 통과했다. |
+| 손상 표본 | Zstd 프레임 시작 부분과 압축 길이를 바꾼 두 파일에서 각각 2회 거부했다. LZ4·LZ4HC를 합쳐 총 12회 모두 오류 1392였으며 직후 정상 파일 또는 다음 정상 구간의 해시가 일치했다. |
+| 분리 후 해시 | 정상 7개, 손상 3개의 VHD 전체 해시가 연결 전과 일치했다. GPT 양쪽 사본, F2FS 파티션 해시와 VHD 푸터도 확인했다. |
+
+마지막 디스크를 분리하고 3초 뒤 풀 할당 15건, 14,512바이트가 남아 있었다. 186초 시점에 누적 97,272회, 현재 0건·0바이트였다. 재부팅 전의 관측값이며 지연 원인은 확인하지 못했다. 시험 서명 설정 제거 후 보안 부팅을 복원하고 게스트 서비스·시험 파일과 검증기 정리를 확인했다.
+
+### Zstd 1.6.0 비교 디스크 재현
+
+[Linux 원본](../../tests/fixtures/cluster-7.3.8.img.gz)에서 변경된 물리 블록은 6971과 7000 두 개다. [두 블록](../../tests/fixtures/zstd-1.6.0-blocks.gz)을 포함했으므로 디스크 생성에 별도 Zstd DLL이 필요하지 않다. [원본 프레임을 다시 압축하는 절차](../vendor/zstd/README.md)는 선택 사항이다. 아래 1~2절에 따라 시험 VM을 준비한 뒤 호스트에 마운트하지 않고 별도의 시험 사본을 만든다.
+
+```powershell
+uv run --no-project -- python -I native/tests/New-TestDisk.py --zstd160 --output-dir .lab/hyperv/zstd160
+Copy-Item -LiteralPath .lab/hyperv/zstd160/cluster-z160.vhd -Destination .lab/hyperv/zstd160/z160-trial.vhd
+```
+
+사본을 게스트에 연결하고 게스트 안에서 실행한다. [검사 스크립트](Test-GuestLz4.ps1), [볼륨 확인 도구](Test-GuestMount.ps1)와 [기준 파일 목록](../../tests/fixtures/cluster-7.3.8-expected.json)을 같은 폴더에 둔다.
+
+```powershell
+.\Test-GuestLz4.ps1 -VMId $vmId -Manifest .\cluster-7.3.8-expected.json -Letter U -Zstd160
+```
+
+게스트에서 사본을 분리한 후 호스트에서 원본과 대조한다.
+
+```powershell
+uv run --no-project -- python -I native/tests/New-TestDisk.py --zstd160 --output-dir .lab/hyperv/zstd160 --verify-copy .lab/hyperv/zstd160/z160-trial.vhd
+```
+
 ## 공식 LZ4 v1.11.1 해제기 · 2026년 12월 14일
 
-WDK 빌드의 미서명 `F2fsRo.sys` SHA-256은 `f88f10ae6883ec832b67982b3de25c4bd7d91ccda870828098ef268fb65bc45c`이다. [공식 릴리스의 소스·라이선스](../vendor/lz4/README.md)를 사용했다. 링크 결과에서 해제 함수와 드라이버 검사 함수만 포함되고 압축 함수는 제외됐음을 확인했다. Hyper-V 게스트에서 복사본에만 서명한 후 Driver Verifier 표준 검사를 한 번의 부팅에 한정했다. 시작된 드라이버의 파일 해시는 서명한 복사본과 일치했다.
+Zstd 1.5.7 사용 당시 WDK 빌드의 미서명 `F2fsRo.sys` SHA-256은 `f88f10ae6883ec832b67982b3de25c4bd7d91ccda870828098ef268fb65bc45c`이다. [공식 릴리스의 소스·라이선스](../vendor/lz4/README.md)를 사용했다. 링크 결과에서 해제 함수와 드라이버 검사 함수만 포함되고 압축 함수는 제외됐음을 확인했다. Hyper-V 게스트에서 복사본에만 서명한 후 Driver Verifier 표준 검사를 한 번의 부팅에 한정했다. 시작된 드라이버의 파일 해시는 서명한 복사본과 일치했다.
 
 | 시험 | 결과 |
 |---|---|
