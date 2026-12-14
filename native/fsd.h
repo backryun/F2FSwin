@@ -16,6 +16,7 @@ typedef struct _F2_FCB {
     LIST_ENTRY Link;
     SHARE_ACCESS Share;
     ULONG References;
+    ULONG ActiveOpens;
     F2_NODE Node;
 } F2_FCB;
 
@@ -24,6 +25,7 @@ typedef struct _F2_CCB {
     BOOLEAN Volume;
     BOOLEAN Cleaned;
     BOOLEAN FirstQuery;
+    ULONG OpenId; /* mount-local trace identifier, never a pointer */
     UNICODE_STRING Name; /* owned full path with leading slash; empty for raw volume */
     UNICODE_STRING Pattern; /* owned, or empty for match-all */
     uint64_t Cursor;
@@ -38,7 +40,10 @@ typedef struct _F2_VCB {
     ULONG WorkspaceBytes;
     ERESOURCE Gate;
     LIST_ENTRY Files;
-    ULONG Handles;
+    ULONG ActiveOpens; /* CREATE through the first CLEANUP, or CLOSE if omitted */
+    ULONG FileObjects; /* CREATE through CLOSE, including outstanding mappings */
+    ULONG MountId;
+    ULONG NextOpenId;
     BOOLEAN DismountPending; /* logical dismount while the owner still holds VPB_LOCKED */
     BOOLEAN Dismounted;
     BOOLEAN Removing;
@@ -58,12 +63,13 @@ typedef struct _F2_VCB {
 /* Dispatch serializes file operations using Vcb->Gate. Mount is private,
  * teardown is deferred. Use only the supplied mapped buffers for output. */
 NTSTATUS F2Status(F2_VCB *v, int code);
+VOID F2Trace(F2_VCB *v, PCWSTR action, F2_CCB *c, ULONG detail);
 NTSTATUS F2Mount(PDRIVER_OBJECT driver, PIO_STACK_LOCATION stack);
 NTSTATUS F2Verify(F2_VCB *v, PVPB vpb);
 VOID F2Detach(F2_VCB *v);
 VOID F2ScheduleRetirement(F2_VCB *v);
 NTSTATUS F2Open(F2_VCB *v, PIO_STACK_LOCATION stack);
-VOID F2ReleaseFile(F2_VCB *v, PFILE_OBJECT file, BOOLEAN close);
+PSECTION_OBJECT_POINTERS F2ReleaseFile(F2_VCB *v, PFILE_OBJECT file, BOOLEAN close);
 VOID F2Unlock(F2_VCB *v);
 NTSTATUS F2DecodeName(const F2_ENTRY *entry, UNICODE_STRING *name); /* caller supplies buffer */
 NTSTATUS F2QueryFile(F2_VCB *v, F2_CCB *ccb, PFILE_OBJECT file, FILE_INFORMATION_CLASS type,

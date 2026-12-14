@@ -63,7 +63,7 @@ try {
         '/nodefaultlib','/dynamicbase','/nxcompat','/guard:cf','/release','/incremental:no',
         '/opt:ref','/opt:icf','/debug:full','/pdbaltpath:%_PDB%','/wx',"/map:$obj\F2fsRo.map",
         "/out:$package\F2fsRo.sys","/pdb:$symbols\F2fsRo.pdb",
-        "$lib\ntoskrnl.lib","$lib\hal.lib","$lib\bufferoverflowfastfailk.lib")
+        "$lib\ntoskrnl.lib","$lib\hal.lib","$lib\ntstrsafe.lib","$lib\bufferoverflowfastfailk.lib")
     Invoke-WdkStep link.exe ($link + $objects)
     $inf = "$package\F2fsRo.inf"
     [IO.File]::WriteAllText($inf, ([IO.File]::ReadAllText("$PSScriptRoot\F2fsRo.inf") -replace "\r?\n", [Environment]::NewLine), [Text.Encoding]::ASCII)

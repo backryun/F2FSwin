@@ -1,8 +1,35 @@
 #include "fsd.h"
+#define NTSTRSAFE_LIB
+#include <ntstrsafe.h>
 
 DRIVER_INITIALIZE DriverEntry;
 static DRIVER_DISPATCH Dispatch;
 static PDEVICE_OBJECT Control;
+static REGHANDLE LifetimeProvider;
+static const GUID LifetimeId = {0x5e875281, 0xc3cc, 0x48eb,
+    {0x9e, 0x98, 0xda, 0xe8, 0x3e, 0xda, 0xfa, 0x6d}};
+
+/* Optional ETW, keyword 1. No paths, raw pointers or disk contents.
+ * The caller owns Gate or has exclusive mount/retirement access. */
+VOID F2Trace(F2_VCB *v, PCWSTR action, F2_CCB *c, ULONG detail)
+{
+    if (!LifetimeProvider || !EtwProviderEnabled(LifetimeProvider, 4, 1)) return;
+    KIRQL saved;
+    IoAcquireVpbSpinLock(&saved);
+    ULONG refs = v->Vpb->ReferenceCount;
+    IoReleaseVpbSpinLock(saved);
+    WCHAR line[144];
+    WCHAR kind = !c ? L'-' : c->Volume ? L'V' :
+        c->Fcb->Node.kind == F2_DIR ? L'D' : L'F';
+    ULONG sections = c ? (c->Fcb->Sections.DataSectionObject ? 1u : 0u) |
+        (c->Fcb->Sections.ImageSectionObject ? 2u : 0u) : 0u;
+    if (NT_SUCCESS(RtlStringCchPrintfW(line, RTL_NUMBER_OF(line),
+        L"F2 %lu %ws %lu %wc %lu %lu %lu %lu %lu %lx %lu",
+        v->MountId, action, c ? c->OpenId : 0ul, kind, v->ActiveOpens,
+        v->FileObjects, refs, sections, detail, c ? c->Access : 0ul,
+        v->LockOwner ? 1ul : 0ul)))
+        (void)EtwWriteString(LifetimeProvider, 4, 1, NULL, line);
+}
 
 /* Directory requests can arrive as neither I/O. Lock and map their buffers
  * before taking the volume resource: a fault can itself cause file I/O. */
@@ -157,7 +184,11 @@ static NTSTATUS FileSystemControl(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCA
         return STATUS_SUCCESS;
     case FSCTL_LOCK_VOLUME:
         if (!CanLockVolume(irp)) return STATUS_PRIVILEGE_NOT_HELD;
-        if (v->Handles != 1 || v->LockOwner) return STATUS_ACCESS_DENIED;
+        F2Trace(v, L"lock", c, IoGetRequestorProcessId(irp));
+        /* A cleaned file object can still carry a mapped section. Never
+         * treat CLEANUP alone as permission for an exclusive lock. */
+        if (v->ActiveOpens != 1 || v->FileObjects != 1 || v->LockOwner)
+            return STATUS_ACCESS_DENIED;
         {
             KIRQL saved;
             IoAcquireVpbSpinLock(&saved);
@@ -171,7 +202,7 @@ static NTSTATUS FileSystemControl(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCA
         F2Unlock(v);
         return STATUS_SUCCESS;
     case FSCTL_DISMOUNT_VOLUME:
-        if (v->LockOwner != sp->FileObject || v->Handles != 1) return STATUS_ACCESS_DENIED;
+        if (v->LockOwner != sp->FileObject || v->FileObjects != 1) return STATUS_ACCESS_DENIED;
         /* The exclusive owner must be able to unlock after dismount.
          * Do not publish a replacement VPB while that lock is held. */
         v->DismountPending = TRUE;
@@ -203,8 +234,9 @@ static NTSTATUS DeviceControl(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION
 static NTSTATUS Pnp(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp, PULONG_PTR written)
 {
     UCHAR minor = sp->MinorFunction;
+    F2Trace(v, L"pnp", NULL, minor);
     if (minor == IRP_MN_QUERY_REMOVE_DEVICE) {
-        if (v->Handles) return STATUS_DEVICE_BUSY;
+        if (v->FileObjects) return STATUS_DEVICE_BUSY;
         v->Removing = TRUE;
     }
     if (minor == IRP_MN_CANCEL_REMOVE_DEVICE) v->Removing = FALSE;
@@ -228,10 +260,6 @@ static NTSTATUS VolumeRequest(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp,
 {
     UCHAR op = sp->MajorFunction;
     PFILE_OBJECT file = sp->FileObject;
-    if (op == IRP_MJ_CLOSE || op == IRP_MJ_CLEANUP) {
-        F2ReleaseFile(v, file, (BOOLEAN)(op == IRP_MJ_CLOSE));
-        return STATUS_SUCCESS;
-    }
     if (op == IRP_MJ_SHUTDOWN || op == IRP_MJ_FLUSH_BUFFERS) return STATUS_SUCCESS;
     if (op == IRP_MJ_PNP) return Pnp(v, irp, sp, written);
     if (v->Retiring) return STATUS_DELETE_PENDING;
@@ -257,7 +285,10 @@ static NTSTATUS VolumeRequest(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp,
     if (op == IRP_MJ_CREATE) {
         if (!file || !sp->Parameters.Create.SecurityContext) return STATUS_INVALID_PARAMETER;
         NTSTATUS status = F2Open(v, sp);
-        if (NT_SUCCESS(status)) *written = FILE_OPENED;
+        if (NT_SUCCESS(status)) {
+            *written = FILE_OPENED;
+            F2Trace(v, L"open", file->FsContext2, IoGetRequestorProcessId(irp));
+        }
         return status;
     }
     if (op == IRP_MJ_QUERY_VOLUME_INFORMATION)
@@ -314,15 +345,27 @@ static NTSTATUS DispatchVolume(PDEVICE_OBJECT device, PIRP irp, PIO_STACK_LOCATI
             (void)FsRtlNotifyVolumeEvent(sp->FileObject, event);
             ExAcquireResourceExclusiveLite(&v->Gate, TRUE);
         }
+        PSECTION_OBJECT_POINTERS sections = NULL;
         __try {
-            status = VolumeRequest(v, irp, sp, &out, written);
+            if (sp->MajorFunction == IRP_MJ_CLEANUP || sp->MajorFunction == IRP_MJ_CLOSE) {
+                sections = F2ReleaseFile(v, sp->FileObject, (BOOLEAN)(sp->MajorFunction == IRP_MJ_CLOSE));
+                status = STATUS_SUCCESS;
+            } else {
+                status = VolumeRequest(v, irp, sp, &out, written);
+            }
         } __except (FsRtlIsNtstatusExpected(GetExceptionCode()) ?
                     EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
             status = GetExceptionCode();
             *written = 0;
         }
-        if (v->Dismounted && !v->Retiring && !v->Handles) F2ScheduleRetirement(v);
+        if (v->Dismounted && !v->Retiring && !v->FileObjects) F2ScheduleRetirement(v);
         ExReleaseResourceLite(&v->Gate);
+        /* A mapped read can keep the last cleaned FILE_OBJECT referenced
+         * for minutes. Ask MM to discard unused sections, or mark them for
+         * deletion after the final mapping goes away. An in-use view stays
+         * valid. MM may issue CLOSE for a different open synchronously.
+         * The current CLEANUP IRP and its FCB stay live until completion. */
+        if (sections) (void)MmForceSectionClosed(sections, TRUE);
         if (event == FSRTL_VOLUME_UNLOCK && NT_SUCCESS(status))
             (void)FsRtlNotifyVolumeEvent(sp->FileObject, FSRTL_VOLUME_UNLOCK);
         else if (event == FSRTL_VOLUME_LOCK && !NT_SUCCESS(status))
@@ -384,6 +427,11 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING servicePath)
     /* Demand-start and low priority. No live unload while Windows may hold
      * file objects, mounted volumes or filter references to this filesystem. */
     SetFlag(Control->Flags, DO_LOW_PRIORITY_FILESYSTEM);
+    /* This driver has no unload path. Registration is optional and occurs
+     * only after the last fallible initialization step. */
+    REGHANDLE provider = 0;
+    if (NT_SUCCESS(EtwRegister(&LifetimeId, NULL, NULL, &provider)))
+        LifetimeProvider = provider;
     ClearFlag(Control->Flags, DO_DEVICE_INITIALIZING);
     IoRegisterFileSystem(Control);
     return STATUS_SUCCESS;

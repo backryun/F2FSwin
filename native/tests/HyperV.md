@@ -1,5 +1,36 @@
 # F2FSwin의 Hyper-V 시험 기록
 
+## 볼륨 잠금과 매핑 수명 · 2026년 12월 14일
+
+배포 ZIP의 미서명 파일 SHA-256은 `0d7a2b40ce58e35347b715d05fd32e6882778df563b920a9849b40eb2f0a1648`이다. Windows 11 게스트에서 한 번의 부팅에만 검증기 적용, 복사본 서명과 서비스 시작을 확인했다. 링크 결과의 외부 의존성은 ntoskrnl.exe 하나다.
+
+**재현과 원인.** 대조 빌드는 추적과 분리 시 읽기 버퍼 회수만 적용하고 기존 파일 객체 해제 방식을 유지했다. T: 잠금 시도는 파일 핸들을 닫고 30초간 재시도해도 오류 5가 났다. 추적 기록에 볼륨을 연 요청 1개와 이미 CLEANUP을 받은 일반 파일 객체 1개가 보인다. 이 파일은 데이터 섹션을 유지했고 마지막 잠금 시도 뒤에 CLOSE가 왔다. 이 결과만으로 매핑을 만든 프로그램이나 모든 과거 지연의 원인을 단정할 수 없다.
+
+[파일별 마지막 CLEANUP](../open.c)에서 일반 파일에 섹션이 남아 있으면 [볼륨 잠금을 놓고](../driver.c) [MmForceSectionClosed](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-mmforcesectionclosed)를 DelayClose=TRUE로 호출한다. 사용 중인 매핑은 마지막 참조가 사라질 때까지 유지한다. 잠금 요청은 볼륨 소유자 이외의 파일 객체가 CLOSE까지 끝나야 통과한다. [분리할 때](../volume.c)는 진행 중인 블록 읽기가 끝난 상태에서 압축 버퍼와 4 KiB 읽기 버퍼를 반환한다.
+
+| 시험 | 결과 |
+|---|---|
+| T: 기본, T: 매핑, 문자 제거 후 GUID 경로 매핑 | 각 시험에서 명시적 잠금 해제와 핸들 닫기를 한 번씩 수행했다. 실제 파일 또는 매핑 사용 중 잠금 거부, 뷰에서 13 MiB 전체 해시 일치, 사용 종료 후 재시도 없이 잠금·분리 및 재마운트 해시 일치. |
+| 사용 중 장치 제거와 추적 | 확인한 읽기 40건 이후 제거 시 오류 21. 기존 핸들에서 추가 3회도 같은 오류. 마지막 CLOSE 뒤 정리가 끝났고 추적 종료 시 남은 파일 객체는 0개였다. |
+| 시험 디스크 4개 분리 | 동일한 시험 디스크 4개를 연결해 일반·희소 파일을 읽고 분리했다. 대조 빌드는 3초와 45초 시점에 26건, 5,266바이트가 남았고 74초에는 0건이었다. 추적에서 데이터 섹션이 남은 8개가 함께 닫혔다. 수정 후에는 분리 시점에 각 볼륨의 파일 객체가 0개, 3초 시점에 풀 할당 0건이었다. 수치는 해당 실행에서 관측한 값이다. |
+| 일반·희소 파일, 복사와 변경 거부, 읽기 취소 | 일반 파일 254개, 5 GiB 희소 파일 길이와 세 범위, 변경 거부 5종, 병렬 읽기 64건과 취소 12건 통과. |
+| 압축 원본, 비교 표본, 손상 표본 | 기존 22개와 Zstd 1.6.0 비교 16개의 복사 해시 일치. 손상 읽기 12회 모두 오류 1392, 이어 읽은 정상 데이터 해시 일치. |
+| 10개 VHD의 전체 해시, 최종 검증기 | 모두 원본과 동일. 마지막 분리 3초 뒤 누적 할당 224,694회, 현재 0건·0바이트. 시험 서명 설정 제거 및 보안 부팅 복원과 게스트 정리 완료. |
+
+### 추적과 매핑 시험 방법
+
+아래 1~2절에 따라 격리된 시험 VM에 드라이버를 로드한다. 시험용 --sample 디스크를 연결하기 전에 게스트에서 [기록](Test-GuestLifetime.ps1)을 시작한다. 디스크를 연결하고 [매핑 시험](Test-GuestDismount.ps1)을 실행한 뒤 분리하고 기록을 종료한다. 문자 없는 볼륨은 -Letter T 대신 -WithoutLetter를 사용한다.
+
+```powershell
+.\Test-GuestLifetime.ps1 -VMId $vmId -Phase Start -Trial sample01
+# Attach the disposable sample disk to this VM.
+.\Test-GuestDismount.ps1 -VMId $vmId -Letter T -MappedView
+# Detach the disposable sample disk.
+.\Test-GuestLifetime.ps1 -VMId $vmId -Phase Stop -Trial sample01
+```
+
+ETW 공급자는 `{5e875281-c3cc-48eb-9e98-dae83edafa6d}`이며 키워드 1, 수준 4를 사용한다. 이름·내용·포인터는 기록하지 않는다. live는 CLEANUP 전 열기 수, obj는 CLOSE 전 객체 수, vpb는 볼륨 매개변수 블록 참조 수다. section은 데이터 1, 이미지 2 비트다. PID는 열기를 요청한 프로세스다. 임시 폴더의 ETL을 다시 읽으려면 -Phase Report를 사용한다. 순환 기록에서 앞부분이 사라질 수 있어 실제 잔여 할당은 Driver Verifier로 별도 확인한다.
+
 ## 공식 Zstandard v1.6.0 해제기 · 2026년 12월 14일
 
 WDK 빌드에서 생성한 미서명 `F2fsRo.sys`의 SHA-256은 `17b538417aded87aeeb1d372719b80e877f485066af55d3568c752689be5796d`이다. 게스트 복사본 서명 후 Driver Verifier 표준 검사를 한 번의 부팅에만 적용했다. 게스트에서 시작한 드라이버의 파일 해시는 서명한 복사본과 일치했다.
@@ -172,7 +203,7 @@ LZ4 추가 전 빌드의 미서명 SYS는 SHA-256 `a08938cd06282927f5fe5be10fffb
 
 [CancelSynchronousIo](https://learn.microsoft.com/en-us/windows/win32/api/ioapiset/nf-ioapiset-cancelsynchronousio)로 취소가 관찰되면 완료 길이는 0이고 동기 파일 위치를 진행시키지 않는다. 이미 하위 장치로 보낸 요청은 완료를 기다린다. 저장 장치 자체가 멈춘 경우의 응답 시간은 보장하지 않는다. VHD 분리 시 파일 핸들이 열려 있었지만 분리 순간에 특정 저장소 요청이 실행 중이었는지는 계측하지 않았다.
 
-**드라이브 문자 연결 시 주의** · 재연결 후 T:에서 13 MiB를 읽어 해시가 맞았지만 잠금은 거부됐다. 시험 파일을 닫고 약 30초 동안 다시 요청해도 Win32 오류 5가 반환됐다. 문자를 제거한 직후에도 같은 현상이 있었다. 시작부터 드라이브 문자를 할당하지 않은 새 연결에서만 위 두 가지 잠금 해제 방식을 확인했다. 잠금을 막은 참조의 소유자를 특정하지 못했다. [Windows 잠금 조건](https://learn.microsoft.com/en-us/windows/win32/api/winioctl/ni-winioctl-fsctl_lock_volume)을 유지하고 실패 시 강제로 분리하지 않는다.
+**이전 빌드에서 관측한 잠금 실패** · 재연결 후 T:에서 13 MiB를 읽어 해시가 맞았지만 잠금은 거부됐다. 시험 파일을 닫고 약 30초 동안 다시 요청해도 Win32 오류 5가 반환됐다. 문자를 제거한 직후에도 같은 현상이 있었다. 시작부터 드라이브 문자를 할당하지 않은 새 연결에서만 위 두 가지 잠금 해제 방식을 확인했다. 잠금을 막은 참조의 소유자를 특정하지 못했다. [Windows 잠금 조건](https://learn.microsoft.com/en-us/windows/win32/api/winioctl/ni-winioctl-fsctl_lock_volume)을 유지하고 실패 시 강제로 분리하지 않는다.
 
 ### 같은 빌드에서 다시 확인한 범위
 

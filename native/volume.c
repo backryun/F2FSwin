@@ -138,6 +138,7 @@ static int DecodeZstd(const uint8_t *source, uint32_t length, uint8_t *out,
 
 static IO_WORKITEM_ROUTINE RetireWorker;
 static KDEFERRED_ROUTINE RetireDpc;
+static volatile LONG MountSequence;
 
 /* The volume gate serializes these buffers even for paging reads. Keep
  * ownership out of the parser snapshot, which is replaced by F2Verify. */
@@ -162,12 +163,20 @@ static uint8_t *ReserveWorkspace(void *context, uint32_t bytes)
     return v->Workspace;
 }
 
+/* ReadBlock completes all lower I/O before returning. After detach the
+ * gate excludes further block reads even if a file object outlives the disk. */
+static VOID FreeReadBuffers(F2_VCB *v)
+{
+    FreeWorkspace(v);
+    if (v->Bounce) ExFreePoolWithTag(v->Bounce, F2_TAG);
+    v->Bounce = NULL;
+}
+
 static VOID FreeVolume(_In_ __drv_freesMem(Mem) PDEVICE_OBJECT device)
 {
     F2_VCB *v = device->DeviceExtension;
-    FreeWorkspace(v);
+    FreeReadBuffers(v);
     if (v->RetireWork) IoFreeWorkItem(v->RetireWork);
-    if (v->Bounce) ExFreePoolWithTag(v->Bounce, F2_TAG);
     if (v->Spare) ExFreePoolWithTag(v->Spare, F2_TAG);
     ExDeleteResourceLite(&v->Gate);
     IoDeleteDevice(device);
@@ -225,6 +234,7 @@ NTSTATUS F2Mount(PDRIVER_OBJECT driver, PIO_STACK_LOCATION stack)
         return STATUS_INSUFFICIENT_RESOURCES;
     }
     v->Target = target;
+    v->MountId = (ULONG)InterlockedIncrement(&MountSequence);
     v->Vpb = vpb;
     v->Capacity = capacity;
     v->Verifying = TRUE;
@@ -259,6 +269,7 @@ NTSTATUS F2Mount(PDRIVER_OBJECT driver, PIO_STACK_LOCATION stack)
     ClearFlag(vpb->RealDevice->Flags, DO_VERIFY_VOLUME);
     ClearFlag(device->Flags, DO_DEVICE_INITIALIZING);
     IoReleaseVpbSpinLock(saved);
+    F2Trace(v, L"mount", NULL, 0);
     /* The I/O manager sets VPB_MOUNTED and transfers the target device
      * reference to this file system after a successful mount. */
     return STATUS_SUCCESS;
@@ -319,9 +330,9 @@ VOID F2Unlock(F2_VCB *v)
 VOID F2Detach(F2_VCB *v)
 {
     if (v->Dismounted) return;
-    FreeWorkspace(v);
     v->DismountPending = FALSE;
     v->Dismounted = TRUE;
+    FreeReadBuffers(v);
     v->LockOwner = NULL;
     KIRQL saved;
     IoAcquireVpbSpinLock(&saved);
@@ -337,13 +348,16 @@ VOID F2Detach(F2_VCB *v)
         v->Spare = NULL;
     }
     IoReleaseVpbSpinLock(saved);
+    F2Trace(v, L"detach", NULL, 0);
 }
 
 /* Gate serializes the one-way transition. Only this work item can delete
  * an already mounted volume, including when the final CLOSE runs at APC. */
 VOID F2ScheduleRetirement(F2_VCB *v)
 {
+    NT_ASSERT(!v->ActiveOpens && !v->FileObjects && v->Dismounted);
     v->Retiring = TRUE;
+    F2Trace(v, L"retire", NULL, 0);
     IoQueueWorkItem(v->RetireWork, RetireWorker, DelayedWorkQueue, NULL);
 }
 
@@ -378,6 +392,7 @@ static VOID RetireWorker(PDEVICE_OBJECT device, PVOID context)
         return;
     }
     ExWaitForRundownProtectionRelease(&v->Lifetime);
+    F2Trace(v, L"release", NULL, 0);
     IoAcquireVpbSpinLock(&saved);
     --old->ReferenceCount;
     BOOLEAN freeOld = (old->ReferenceCount == 0 && old->RealDevice->Vpb != old &&

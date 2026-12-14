@@ -1,6 +1,7 @@
 # Test dismount only on the disposable --sample GPT disk in the specified VM.
 [CmdletBinding()]
-param([Parameter(Mandatory)][guid]$VMId, [string]$Letter = 'T', [switch]$WithoutLetter)
+param([Parameter(Mandatory)][guid]$VMId, [string]$Letter = 'T', [switch]$WithoutLetter,
+    [switch]$MappedView)
 
 Set-StrictMode -Version 2
 $ErrorActionPreference = 'Stop'
@@ -52,6 +53,9 @@ public sealed class F2fsGuestDismount : IDisposable
     private const uint ShareReadWrite = 3;
     private const uint OpenExisting = 3;
     private const uint StorageGetDeviceNumber = 0x002D1080;
+    private const uint PageReadOnly = 0x02;
+    private const uint FileMapRead = 0x04;
+    private const int SampleLength = 13 * 1024 * 1024;
     public const uint Lock = 0x00090018;
     public const uint Unlock = 0x0009001C;
     public const uint Dismount = 0x00090020;
@@ -74,6 +78,17 @@ public sealed class F2fsGuestDismount : IDisposable
     [DllImport("kernel32.dll", ExactSpelling = true, CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern SafeFileHandle CreateFileW(string path, uint access, uint share, IntPtr attributes,
         uint disposition, uint flags, IntPtr template);
+
+    [DllImport("kernel32.dll", ExactSpelling = true, CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern SafeFileHandle CreateFileMappingW(SafeFileHandle file, IntPtr attributes,
+        uint protection, uint sizeHigh, uint sizeLow, string name);
+
+    [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+    private static extern IntPtr MapViewOfFile(SafeFileHandle section, uint access, uint offsetHigh,
+        uint offsetLow, UIntPtr length);
+
+    [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+    private static extern bool UnmapViewOfFile(IntPtr view);
 
     [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
     private static extern bool DeviceIoControl(SafeFileHandle handle, uint code, IntPtr input, uint inputLength,
@@ -190,6 +205,37 @@ public sealed class F2fsGuestDismount : IDisposable
             return BitConverter.ToString(sha.ComputeHash(stream)).Replace("-", "");
     }
 
+    public static IntPtr MapSample(string path)
+    {
+        // Leave just the view in use, with both the file and section handles closed.
+        using (SafeFileHandle file = OpenVolume(path))
+        using (SafeFileHandle section = CreateFileMappingW(file, IntPtr.Zero, PageReadOnly, 0, 0, null))
+        {
+            if (section.IsInvalid)
+                throw Failed("CreateFileMappingW", Marshal.GetLastWin32Error());
+            IntPtr view = MapViewOfFile(section, FileMapRead, 0, 0, new UIntPtr((uint)SampleLength));
+            if (view == IntPtr.Zero)
+                throw Failed("MapViewOfFile", Marshal.GetLastWin32Error());
+            return view;
+        }
+    }
+
+    public static string HashMappedSample(IntPtr view)
+    {
+        // The first byte was read before locking. Reading the full view now also
+        // touches the later pages that were not faulted in by that first read.
+        byte[] bytes = new byte[SampleLength];
+        Marshal.Copy(view, bytes, 0, bytes.Length);
+        using (var sha = System.Security.Cryptography.SHA256.Create())
+            return BitConverter.ToString(sha.ComputeHash(bytes)).Replace("-", "");
+    }
+
+    public static void UnmapSample(IntPtr view)
+    {
+        if (!UnmapViewOfFile(view))
+            throw Failed("UnmapViewOfFile", Marshal.GetLastWin32Error());
+    }
+
     public static void Control(SafeFileHandle handle, uint code, string name)
     {
         uint returned;
@@ -255,6 +301,27 @@ try {
                 }
             } finally {
                 $busy.Dispose()
+            }
+            if ($MappedView) {
+                $view = [F2fsGuestDismount]::MapSample($filePath)
+                try {
+                    $null = [Runtime.InteropServices.Marshal]::ReadByte($view, 0)
+                    try {
+                        [F2fsGuestDismount]::Control($handle, [F2fsGuestDismount]::Lock, 'FSCTL_LOCK_VOLUME')
+                        throw 'Volume lock granted with a live read-only mapped view.'
+                    } catch {
+                        $reason = $_.Exception.GetBaseException()
+                        if ($reason -isnot [ComponentModel.Win32Exception] -or
+                            $reason.NativeErrorCode -notin 5,32,170) { throw }
+                        "Mapped view lock refused with Win32 $($reason.NativeErrorCode)"
+                    }
+                    $viewHash = [F2fsGuestDismount]::HashMappedSample($view)
+                    if ($viewHash -cne $initialHash) { throw 'Wrong SHA256 through the read-only mapped view.' }
+                    "Read-only mapped view SHA256=$viewHash after lock attempt"
+                } finally {
+                    [F2fsGuestDismount]::UnmapSample($view)
+                }
+                'Read-only view unmapped'
             }
             # Allow transient readers to finish. Only retry contention on
             # this verified volume handle, never force a dismount.

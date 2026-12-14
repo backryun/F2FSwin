@@ -58,27 +58,40 @@ static VOID FreeOpen(_In_ __drv_freesMem(Mem) F2_CCB *c)
     ExFreePoolWithTag(c, F2_TAG);
 }
 
-VOID F2ReleaseFile(F2_VCB *v, PFILE_OBJECT file, BOOLEAN close)
+PSECTION_OBJECT_POINTERS F2ReleaseFile(F2_VCB *v, PFILE_OBJECT file, BOOLEAN close)
 {
     F2_CCB *c = file ? file->FsContext2 : NULL;
-    if (!c) return;
+    if (!c) return NULL;
     F2_FCB *f = c->Fcb;
     if (!c->Cleaned) {
         if (v->LockOwner == file) F2Unlock(v);
         IoRemoveShareAccess(file, &f->Share);
         c->Cleaned = TRUE;
+        NT_ASSERT(v->ActiveOpens != 0 && f->ActiveOpens != 0);
+        --v->ActiveOpens;
+        --f->ActiveOpens;
+        F2Trace(v, L"cleanup", c, 0);
         SetFlag(file->Flags, FO_CLEANUP_COMPLETE);
+        /* Only the pending CLEANUP can keep this open alive for an
+         * out-of-gate MM call. Never pass a pointer out on final CLOSE. */
+        if (!close && !c->Volume && f->Node.kind == F2_FILE && !f->ActiveOpens &&
+            (f->Sections.DataSectionObject || f->Sections.ImageSectionObject))
+            return &f->Sections;
     }
-    if (!close) return;
+    if (!close) return NULL;
     file->FsContext2 = NULL;
     file->FsContext = NULL;
     file->SectionObjectPointer = NULL;
+    NT_ASSERT(v->FileObjects > v->ActiveOpens);
+    --v->FileObjects;
+    F2Trace(v, L"close", c, 0);
     FreeOpen(c);
-    v->Handles--;
     if (--f->References == 0) {
+        NT_ASSERT(!f->ActiveOpens);
         RemoveEntryList(&f->Link);
         DestroyFcb(f);
     }
+    return NULL;
 }
 
 /* Exact matches take precedence. Do not pick a file arbitrarily if multiple
@@ -232,7 +245,10 @@ NTSTATUS F2Open(F2_VCB *v, PIO_STACK_LOCATION sp)
         IoSetShareAccess(access, sp->Parameters.Create.ShareAccess, file, &f->Share);
     }
     ++f->References;
-    ++v->Handles;
+    ++f->ActiveOpens;
+    ++v->FileObjects;
+    ++v->ActiveOpens;
+    c->OpenId = ++v->NextOpenId;
     c->Fcb = f;
     c->Access = access;
     c->FirstQuery = TRUE;

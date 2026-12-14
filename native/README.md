@@ -34,6 +34,13 @@ Requests on one volume are serialized. A read checks for cancellation
 between block reads. If the storage device is still servicing a request,
 the driver waits for that request to finish before it can return.
 
+Closing the last user handle can leave a file mapped. The driver keeps
+the volume alive until the final close and rejects lock requests while
+the file is mapped.
+[Test-GuestDismount.ps1](tests/Test-GuestDismount.ps1) checks that a mapped
+view stays readable after a failed lock, then releases it and retries the
+lock. It exercises both drive letters and volume GUID paths.
+
 ## Compressed files
 
 An F2FS file can mix compressed clusters, ordinary data blocks and holes.
