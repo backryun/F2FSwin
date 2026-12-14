@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-only
 """Exercise the kernel decoder through the user-mode native test DLL."""
 import ctypes
 import sys

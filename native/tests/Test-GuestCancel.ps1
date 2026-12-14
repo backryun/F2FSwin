@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-only
 # Exercise the driver with canceled single-request reads of the dedicated sample fixture.
 [CmdletBinding()]
 param(

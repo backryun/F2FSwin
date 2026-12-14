@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-only
 # Test dismount only on the disposable --sample GPT disk in the specified VM.
 [CmdletBinding()]
 param([Parameter(Mandatory)][guid]$VMId, [string]$Letter = 'T', [switch]$WithoutLetter,

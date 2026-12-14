@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-only
 """Exercise Linux-written LZ4 files and isolated in-memory metadata changes."""
 import ctypes as c
 import hashlib

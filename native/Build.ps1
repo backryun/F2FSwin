@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-only
 [CmdletBinding()]
 param([switch]$Analyze, [switch]$CompileOnly)
 $ErrorActionPreference = 'Stop'
@@ -35,6 +36,10 @@ Invoke-F2KitBuild -DriverKit -Action {
     [IO.File]::WriteAllText($inf, ([IO.File]::ReadAllText("$native\f2fswin.inf") -replace "\r?\n", [Environment]::NewLine), [Text.Encoding]::ASCII)
     Invoke-F2BuildTool $tools.InfVerif @('/w',$inf)
     Invoke-F2BuildTool $tools.Inf2Cat @("/driver:$package",'/os:10_GE_X64','/uselocaltime')
+    $licenses = (New-Item -ItemType Directory -Force -Path "$package\licenses").FullName
+    Copy-Item -LiteralPath "$project\LICENSE" -Destination "$licenses\F2FSwin-GPL-3.0-only.txt"
+    Copy-Item -LiteralPath "$native\vendor\lz4\LICENSE" -Destination "$licenses\LZ4.txt"
+    Copy-Item -LiteralPath "$native\vendor\zstd\LICENSE" -Destination "$licenses\Zstandard.txt"
     Get-FileHash -LiteralPath "$package\f2fswin.sys",$inf,"$package\f2fswin.cat" | Format-Table Hash,Path -AutoSize
     Write-Output 'Development package only. No signing, installation or change to the boot configuration.'
 }

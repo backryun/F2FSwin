@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
 #include "fsd.h"
 
 /* All opens share one stream header per inode. CCBs contain only handle-local

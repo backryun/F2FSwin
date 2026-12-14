@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-only
 """Generate the 4-KiB Linux 7.3.8 F2FS on-disk inventory from the pinned upstream archive."""
 from pathlib import Path
 import hashlib, re, subprocess, urllib.request

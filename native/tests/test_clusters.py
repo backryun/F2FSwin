@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-only
 """Read Linux 7.3.8 clusters via the real parser, exercising cache and failures."""
 import ctypes as c
 import hashlib

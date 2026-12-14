@@ -1,3 +1,4 @@
-# Preserve the upstream source and license checksums on Windows.
+# Preserve source and license checksums on Windows.
+/LICENSE -text
 native/vendor/** -text
 tests/fixtures/*.gz binary

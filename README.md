@@ -56,3 +56,17 @@ and volume information to Windows. Both run in user mode.
 See [Driver notes](native/README.md) for the read path and test coverage.
 The [Hyper-V guide](native/tests/HyperV.md) (Korean) covers test signing and
 mounting a disposable virtual disk.
+
+## License
+
+F2FSwin is licensed under the [GNU General Public License, version 3 only](LICENSE)
+(`GPL-3.0-only`).
+
+The driver includes [LZ4](native/vendor/lz4/LICENSE) under BSD-2-Clause and
+[Zstandard](native/vendor/zstd/LICENSE) under BSD-3-Clause. The build copies
+all three license texts to `artifacts/native/licenses/`. When distributing
+the driver, include these notices and provide the corresponding source for
+that build as required by GPLv3.
+
+Linux material in the [F2FS reference](docs/linux-7.3.8/README.md) retains
+its upstream license terms.

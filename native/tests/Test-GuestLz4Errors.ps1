@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-only
 # Only run against the disposable, separately identified --lz4-bad-headers copy.
 [CmdletBinding()]
 param([Parameter(Mandatory)][guid]$VMId, [string]$Letter = 'M')

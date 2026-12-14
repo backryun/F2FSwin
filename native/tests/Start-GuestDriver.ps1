@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-only
 # Guest-only smoke test. Use a disposable VM with a known checkpoint, never the host.
 # A test-signed binary is loaded as an on-demand, non-PnP filesystem service.
 # No trust roots or automatic start entries are added.

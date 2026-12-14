@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-only
 """Index explicit function and type definitions under fs/f2fs at a Linux release.
 
 Use uv to supply the pinned C grammar and parse all conditional branches.

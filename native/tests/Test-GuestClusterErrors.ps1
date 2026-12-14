@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-only
 # Dedicated, read-only --bad-clusters disk. Never write or change a source file.
 [CmdletBinding()]
 param([Parameter(Mandatory)][guid]$VMId, [Parameter(Mandatory)][string]$Manifest, [string]$Letter = 'P')

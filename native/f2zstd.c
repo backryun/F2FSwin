@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
 #include "f2zstd.h"
 #include "f2core.h"
 

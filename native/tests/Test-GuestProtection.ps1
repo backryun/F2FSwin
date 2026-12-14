@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-only
 # Only for a disposable copy of the dedicated --writable-backing VHD.
 # These operations could modify that copy if write protection is broken.
 [CmdletBinding()]

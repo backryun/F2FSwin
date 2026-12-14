@@ -1,3 +1,4 @@
+; SPDX-License-Identifier: GPL-3.0-only
 ; F2FS local disk file system, x64 development package.
 [Version]
 Signature = "$WINDOWS NT$"

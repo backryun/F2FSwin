@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-only
 """Test the same C translation unit linked into the F2FS kernel driver."""
 
 import ctypes as c

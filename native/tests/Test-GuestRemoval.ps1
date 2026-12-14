@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-only
 # Hold one file handle open while the host detaches the disposable --sample
 # VHD. Run Reattach after reconnecting that VHD to the same test guest.
 [CmdletBinding()]

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-only
 """Create a fixed GPT VHD for Hyper-V or check a detached test copy."""
 
 import argparse

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
 #include "fsd.h"
 #define NTSTRSAFE_LIB
 #include <ntstrsafe.h>

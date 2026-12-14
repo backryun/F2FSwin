@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-only
 # One x64 toolchain for the driver and both test harnesses. Servicing
 # updates may have different revisions under the same kit directory.
 function Invoke-F2KitBuild {

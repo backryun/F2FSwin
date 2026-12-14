@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-only
 """Exercise the kernel-linked decoder with Python's independent call path."""
 
 import ctypes as c

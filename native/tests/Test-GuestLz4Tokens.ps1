@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-only
 # Read only from the dedicated --bad-lz4-tokens volume.
 [CmdletBinding()]
 param(

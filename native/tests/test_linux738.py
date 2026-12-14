@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-only
 """Cross-check the native parser against a volume updated by Alpine 7.3.8."""
 import ctypes
 import hashlib

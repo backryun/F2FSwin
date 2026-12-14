@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-only
 # Read-only ETW collector for the F2FSwin test VM. Start before attaching a test disk.
 [CmdletBinding()]
 param(

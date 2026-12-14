@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
 #pragma once
 /* This C ABI is shared by the kernel driver and its image test harness.
  * The owner serializes each F2_VOLUME. ReadBlock must synchronously fill 4096 bytes.

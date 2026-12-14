@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-only
 """Create and verify a 128 MiB F2FS compression fixture with Alpine Linux 7.3.8.
 
 Use the same QEMU, Alpine kernel and tool packages as make_lz4_fixture.py.

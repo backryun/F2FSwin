@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-only
 """Compare the F2FS wrapper against a separate user-mode build of liblz4."""
 import argparse
 import ctypes as c

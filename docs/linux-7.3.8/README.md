@@ -98,6 +98,8 @@
 
 ## 기준 소스 재현
 
+구조체 표, 인터페이스 목록과 정의 색인은 [Linux 7.3.8 소스](https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/?h=v7.3.8)에서 추출했다. Linux 원본에서 가져온 부분에는 각 파일의 라이선스가 그대로 적용된다. [원본 파일 목록](sources.sha256)과 [Linux 커널 라이선스 규칙](https://docs.kernel.org/process/license-rules.html)을 참고한다.
+
 [공식 원본](https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.3.8.tar.xz)의 SHA-256은 [공식 체크섬 목록](https://cdn.kernel.org/pub/linux/kernel/v7.x/sha256sums.asc)의 `92e118f37ec9971bb20f91144cc5907fac4af7899f60109681ce2462e0e22eec`와 일치했다. [파일별 해시](sources.sha256)도 보관했다. 태그가 같은 커널이라도 제조사 하위 트리의 추가 기능까지 이 목록에서 보장하지 않는다.
 
 루트에서 아래 명령을 실행한다. 첫 명령은 고정한 원본의 SHA-256을 확인하고 관련 소스만 `.lab/linux`에 풀어 필드 표와 파일 해시를 다시 만든다. 이어서 인터페이스 대조, 정의 색인 갱신, 기능 비트와 로컬 링크 검사를 수행한다. 드라이버를 설치하지 않는다.

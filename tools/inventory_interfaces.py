@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-only
 """Linux 7.3.8 F2FS 공개 인터페이스를 소스에서 추출한다."""
 
 from argparse import ArgumentParser

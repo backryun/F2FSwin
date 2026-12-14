@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-only
 """Compare the documented feature flags, definitions and links to Linux 7.3.8."""
 import csv
 import hashlib

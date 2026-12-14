@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-only
 """Build and independently remount a 128 MiB Linux 7.3.8 LZ4 F2FS fixture.
 
 Supply the existing Alpine kernel/BusyBox APKs and QEMU via --runtime. The

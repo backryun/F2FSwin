@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-only
 # Run only in the test VM. The fixture is selected by its GPT identity, never by disk number alone.
 [CmdletBinding(DefaultParameterSetName='Standard')]
 param(

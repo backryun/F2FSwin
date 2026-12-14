@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-only
 # Test only known read-only Linux 7.3.8 compression fixtures in a Hyper-V guest.
 [CmdletBinding(DefaultParameterSetName='Standard')]
 param(

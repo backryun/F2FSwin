@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-only
 # Read and copy the separate --sample fixture. Copy targets are new files in
 # a fresh directory under the VM lab, never paths supplied by the manifest.
 [CmdletBinding()]

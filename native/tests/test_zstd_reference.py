@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-only
 """Optional release-to-release compatibility checks with Zstd v1.6.0 x64."""
 import argparse
 import ctypes as c
