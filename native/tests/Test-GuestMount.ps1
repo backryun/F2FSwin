@@ -4,6 +4,7 @@
 param(
     [Parameter(Mandatory)][guid]$VMId,
     [string]$Letter = 'R',
+    [Parameter(ParameterSetName='Bulk')][switch]$Bulk,
     [Parameter(ParameterSetName='Control')][switch]$WritableBacking,
     [Parameter(ParameterSetName='Clusters')][switch]$Clusters,
     [Parameter(ParameterSetName='Zstd160')][switch]$Zstd160,
@@ -23,7 +24,15 @@ if ((Get-CimInstance Win32_SystemDriver -Filter "Name='F2FSwin'").State -ne 'Run
 $diskId = [guid]'28b3f4d5-fc78-4d7a-8a5f-7c4283f90de5'
 $partId = [guid]'cb075c11-9f57-44bb-8f53-c0aa7f6c204c'
 $writeProbe = 'tiny.txt'
-if ($Sample) {
+$diskBytes = 136339456
+$partitionBytes = 128MB
+if ($Bulk) {
+    $diskId = [guid]'2473b92b-c350-4f76-a370-5c505382fecb'
+    $partId = [guid]'79747e59-ef95-4a63-9329-39e0aff0135b'
+    $diskBytes = 5371011072L
+    $partitionBytes = 5GB
+    $writeProbe = 'sidecar.bin'
+} elseif ($Sample) {
     $diskId = [guid]'3efb2aea-86ba-4dfa-8d96-79820e817e64'
     $partId = [guid]'f71410c5-68c4-4ef2-b301-d3334604176c'
     $writeProbe = 'hello.txt'
@@ -54,13 +63,13 @@ if ($Sample) {
 }
 $disk = @(Get-Disk | Where-Object { $_.PartitionStyle -eq 'GPT' -and $_.Guid -and
     [guid]$_.Guid -eq $diskId })
-if ($disk.Count -ne 1 -or $disk[0].IsBoot -or $disk[0].IsSystem -or $disk[0].Size -ne 136339456) {
+if ($disk.Count -ne 1 -or $disk[0].IsBoot -or $disk[0].IsSystem -or $disk[0].Size -ne $diskBytes) {
     throw 'The expected disposable GPT test disk was not found.'
 }
 $part = @(Get-Partition -DiskNumber $disk[0].Number | Where-Object {
     $_.Guid -and [guid]$_.Guid -eq $partId
 })
-if ($part.Count -ne 1 -or $part[0].Offset -ne 1048576 -or $part[0].Size -ne 134217728 -or
+if ($part.Count -ne 1 -or $part[0].Offset -ne 1048576 -or $part[0].Size -ne $partitionBytes -or
     $part[0].IsReadOnly -ne (!$WritableBacking) -or ($WritableBacking -and $disk[0].IsReadOnly) -or
     $part[0].IsSystem -or $part[0].IsBoot) {
     throw 'Wrong partition identity, offset, length or read-only status.'

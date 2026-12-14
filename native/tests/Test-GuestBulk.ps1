@@ -1,0 +1,306 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Verify a dense 4 GiB+ F2FS file through the normal Windows file APIs.
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][guid]$VMId,
+    [Parameter(Mandatory)][string]$Manifest,
+    [Parameter(Mandatory)][ValidateSet('Copy','Concurrent')][string]$Phase,
+    [string]$Letter = 'T',
+    [ValidateRange(2,16)][int]$Workers = 8,
+    [ValidateRange(4,128)][int]$ReadsPerWorker = 16
+)
+Set-StrictMode -Version 2
+$ErrorActionPreference = 'Stop'
+$expectedSizes = @{ 'bulk.bin' = 4GB + 12345L; 'sidecar.bin' = 16MB }
+$expected = Get-Content -LiteralPath $Manifest -Raw -Encoding UTF8 | ConvertFrom-Json
+$chunkBytes = 1MB
+if ($expected.chunk_bytes -ne $chunkBytes -or @($expected.files.PSObject.Properties).Count -ne 2) {
+    throw 'Unexpected bulk fixture manifest.'
+}
+foreach ($name in $expectedSizes.Keys) {
+    $file = $expected.files.$name
+    $chunkCount = [math]::Ceiling($expectedSizes[$name] / $chunkBytes)
+    if ($file.size -ne $expectedSizes[$name] -or $file.sha256 -cnotmatch '^[0-9a-f]{64}$' -or
+        @($file.chunks).Count -ne $chunkCount -or @($file.chunks -cnotmatch '^[0-9a-f]{64}$').Count) {
+        throw "Unexpected fixture metadata for $name."
+    }
+}
+
+$mount = & "$PSScriptRoot\Test-GuestMount.ps1" -VMId $VMId -Letter $Letter -Bulk
+if ($mount.FileSystem -cne 'F2FS' -or $mount.Label -cne 'F2FS-BULK' -or !$mount.PartitionReadOnly) {
+    throw 'Expected the read-only F2FS bulk fixture.'
+}
+$bulkPath = $mount.Root + 'bulk.bin'
+$sidecarPath = $mount.Root + 'sidecar.bin'
+if ([IO.FileInfo]::new($bulkPath).Length -ne $expectedSizes['bulk.bin'] -or
+    [IO.FileInfo]::new($sidecarPath).Length -ne $expectedSizes['sidecar.bin']) {
+    throw 'Unexpected fixture file size.'
+}
+
+if (-not ('F2FSwinTests.Bulk' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.Security.Cryptography;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace F2FSwinTests
+{
+    public static class Bulk
+    {
+        public static Task<double> Copy(string source, string destination)
+        {
+            return Task.Run(() =>
+            {
+                Stopwatch clock = Stopwatch.StartNew();
+                File.Copy(source, destination, false);
+                return clock.Elapsed.TotalSeconds;
+            });
+        }
+
+        public sealed class ReadReport
+        {
+            public int Workers { get; internal set; }
+            public int Ranges { get; internal set; }
+            public int BoundaryRanges { get; internal set; }
+            public long VerifiedBytes { get; internal set; }
+            public double ElapsedSeconds { get; internal set; }
+            public double MiBPerSecond { get { return VerifiedBytes / (1048576.0 * ElapsedSeconds); } }
+        }
+
+        private sealed class Range
+        {
+            internal int FileIndex;
+            internal int FirstChunk;
+            internal bool CheckTail;
+        }
+
+        private static Range[] CreateRanges(int bulkChunks, int sidecarChunks, int workers, int rangesPerWorker)
+        {
+            Random random = new Random(0xF2F5);
+            Range[] ranges = new Range[workers * rangesPerWorker];
+            for (int worker = 0; worker < workers; ++worker)
+            {
+                for (int i = 0; i < rangesPerWorker; ++i)
+                {
+                    Range range = new Range();
+                    if (i == 0)
+                    {
+                        // Read from the final full chunk through the partial chunk above 4 GiB.
+                        range.FirstChunk = bulkChunks - 2;
+                        range.CheckTail = true;
+                    }
+                    else if (i % 3 == 1)
+                    {
+                        range.FileIndex = 1;
+                        range.FirstChunk = random.Next(sidecarChunks);
+                    }
+                    else
+                    {
+                        range.FirstChunk = random.Next(bulkChunks);
+                    }
+                    ranges[worker * rangesPerWorker + i] = range;
+                }
+            }
+            return ranges;
+        }
+
+        private static int ChunkLength(long length, int chunkBytes, int index)
+        {
+            return (int)Math.Min(chunkBytes, length - (long)index * chunkBytes);
+        }
+
+        private static void VerifyChunk(SHA256 sha, byte[] buffer, int start, int size, string expected,
+            string path, long offset)
+        {
+            string digest = BitConverter.ToString(sha.ComputeHash(buffer, start, size)).Replace("-", "");
+            if (!String.Equals(digest, expected, StringComparison.OrdinalIgnoreCase))
+                throw new IOException("SHA-256 mismatch in " + path + " at byte " + offset + ".");
+        }
+
+        private static long CheckRange(Range range, FileStream stream, long size, string[] hashes,
+            int chunkBytes, SHA256 sha, byte[] buffer)
+        {
+            int first = range.FirstChunk;
+            long offset = (long)first * chunkBytes;
+            int chunkLength = ChunkLength(size, chunkBytes, first);
+            int tailLength = range.CheckTail ? ChunkLength(size, chunkBytes, first + 1) : 0;
+            int requested = chunkLength + tailLength;
+            if (stream.Seek(offset, SeekOrigin.Begin) != offset)
+                throw new IOException("Incorrect seek position for " + stream.Name + " at byte " + offset + ".");
+
+            int received = 0;
+            while (received < requested)
+            {
+                int count = stream.Read(buffer, received, requested - received);
+                if (count == 0)
+                    throw new EndOfStreamException(stream.Name + " ended at byte " + (offset + received) + ".");
+                received += count;
+            }
+            VerifyChunk(sha, buffer, 0, chunkLength, hashes[first], stream.Name, offset);
+            if (range.CheckTail)
+            {
+                VerifyChunk(sha, buffer, chunkLength, tailLength, hashes[first + 1], stream.Name,
+                    offset + chunkLength);
+                if (stream.ReadByte() != -1)
+                    throw new IOException("Unexpected data past EOF in " + stream.Name + ".");
+            }
+            return received;
+        }
+
+        private static FileStream Open(string path, long expectedSize)
+        {
+            FileStream file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 4096,
+                FileOptions.RandomAccess);
+            try
+            {
+                if (file.Length != expectedSize)
+                    throw new IOException("Incorrect length for " + path + ".");
+                return file;
+            }
+            catch
+            {
+                file.Dispose();
+                throw;
+            }
+        }
+
+        public static ReadReport Run(string bulkPath, string sidecarPath, long bulkSize, long sidecarSize,
+            string[] bulkHashes, string[] sidecarHashes, int chunkBytes, int workers, int rangesPerWorker,
+            bool concurrent)
+        {
+            int threadCount = concurrent ? workers : 1;
+            Range[] ranges = CreateRanges(bulkHashes.Length, sidecarHashes.Length, workers, rangesPerWorker);
+            long[] lengths = new long[] { bulkSize, sidecarSize };
+            string[][] hashes = new string[][] { bulkHashes, sidecarHashes };
+            long[] verified = new long[threadCount];
+            Exception[] failures = new Exception[threadCount];
+            Thread[] threads = new Thread[threadCount];
+            using (CountdownEvent ready = new CountdownEvent(threadCount))
+            using (ManualResetEventSlim start = new ManualResetEventSlim(false))
+            {
+                for (int i = 0; i < threadCount; ++i)
+                {
+                    int index = i;
+                    threads[i] = new Thread(() =>
+                    {
+                        ready.Signal();
+                        start.Wait();
+                        try
+                        {
+                            using (FileStream bulk = Open(bulkPath, bulkSize))
+                            using (FileStream sidecar = Open(sidecarPath, sidecarSize))
+                            using (SHA256 sha = SHA256.Create())
+                            {
+                                FileStream[] files = new FileStream[] { bulk, sidecar };
+                                byte[] buffer = new byte[chunkBytes * 2];
+                                int perThread = ranges.Length / threadCount;
+                                int first = index * perThread;
+                                for (int r = first; r < first + perThread; ++r)
+                                {
+                                    Range range = ranges[r];
+                                    int file = range.FileIndex;
+                                    verified[index] += CheckRange(range, files[file], lengths[file], hashes[file],
+                                        chunkBytes, sha, buffer);
+                                }
+                            }
+                        }
+                        catch (Exception error)
+                        {
+                            failures[index] = error;
+                        }
+                    });
+                    threads[i].IsBackground = true;
+                    threads[i].Start();
+                }
+                ready.Wait();
+                Stopwatch clock = Stopwatch.StartNew();
+                start.Set();
+                foreach (Thread thread in threads)
+                    thread.Join();
+                clock.Stop();
+
+                long total = 0;
+                for (int i = 0; i < threadCount; ++i)
+                {
+                    if (failures[i] != null)
+                        throw new IOException("Reader " + (i + 1) + " failed.", failures[i]);
+                    total += verified[i];
+                }
+                return new ReadReport
+                {
+                    Workers = threadCount,
+                    Ranges = ranges.Length,
+                    BoundaryRanges = workers,
+                    VerifiedBytes = total,
+                    ElapsedSeconds = clock.Elapsed.TotalSeconds
+                };
+            }
+        }
+    }
+}
+'@
+}
+
+if ($Phase -eq 'Copy') {
+    $lab = Get-Item -LiteralPath (Join-Path $env:ProgramFiles 'F2FSwinLab')
+    if (!$lab.PSIsContainer -or ($lab.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw 'Unexpected lab directory.'
+    }
+    $drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($lab.FullName))
+    if ($drive.DriveType -ne [IO.DriveType]::Fixed -or $drive.DriveFormat -cne 'NTFS') {
+        throw 'Use a local NTFS destination for the copy.'
+    }
+    if ($drive.AvailableFreeSpace -lt ($expectedSizes['bulk.bin'] + 256MB)) {
+        throw 'Not enough free space for the bulk copy.'
+    }
+
+    $dst = Join-Path $lab.FullName ('bulk-' + [guid]::NewGuid().ToString('N'))
+    $null = New-Item -ItemType Directory -Path $dst
+    $target = Join-Path $dst 'bulk.bin'
+    try {
+        Write-Host ('Copying {0:N0} bytes from {1} to NTFS.' -f $expectedSizes['bulk.bin'], $bulkPath)
+        $copy = [F2FSwinTests.Bulk]::Copy($bulkPath, $target)
+        $wait = [Diagnostics.Stopwatch]::StartNew()
+        while (!$copy.Wait(10000)) {
+            Write-Host ('Copy in progress, {0:N0} seconds elapsed.' -f $wait.Elapsed.TotalSeconds)
+        }
+        $copySeconds = $copy.GetAwaiter().GetResult()
+        $length = [IO.FileInfo]::new($target).Length
+        if ($length -ne $expectedSizes['bulk.bin']) { throw "Copied length mismatch ($length bytes)." }
+        Write-Host ('Copy finished in {0:N2}s. Checking destination SHA-256.' -f $copySeconds)
+        $hash = (Get-FileHash -LiteralPath $target).Hash.ToLowerInvariant()
+        if ($hash -cne $expected.files.'bulk.bin'.sha256) { throw "Copied SHA-256 mismatch ($hash)." }
+
+        [pscustomobject]@{
+            Bytes = $length
+            CopySeconds = [math]::Round($copySeconds, 3)
+            CopyMiBPerSecond = [math]::Round($length / (1MB * $copySeconds), 2)
+            Sha256 = $hash
+        } | Format-List
+        'PASS full NTFS copy, matching length and SHA-256'
+    } finally {
+        # File.Copy may preserve the read-only attribute on the NTFS copy.
+        if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Force }
+        Remove-Item -LiteralPath $dst
+    }
+    return
+}
+
+$bulkHashes = [string[]]$expected.files.'bulk.bin'.chunks
+$sidecarHashes = [string[]]$expected.files.'sidecar.bin'.chunks
+Write-Host 'Reading a fixed set of ranges in one thread.'
+$serial = [F2FSwinTests.Bulk]::Run($bulkPath, $sidecarPath, $expectedSizes['bulk.bin'],
+    $expectedSizes['sidecar.bin'], $bulkHashes, $sidecarHashes, $chunkBytes, $Workers, $ReadsPerWorker, $false)
+Write-Host "Reading the same ranges in $Workers concurrent threads with separate handles."
+$parallel = [F2FSwinTests.Bulk]::Run($bulkPath, $sidecarPath, $expectedSizes['bulk.bin'],
+    $expectedSizes['sidecar.bin'], $bulkHashes, $sidecarHashes, $chunkBytes, $Workers, $ReadsPerWorker, $true)
+if ($serial.VerifiedBytes -ne $parallel.VerifiedBytes -or $serial.Ranges -ne $parallel.Ranges) {
+    throw 'Serial and parallel runs verified different workloads.'
+}
+@($serial,$parallel) | Select-Object Workers,Ranges,BoundaryRanges,VerifiedBytes,
+    @{Name='Seconds'; Expression={[math]::Round($_.ElapsedSeconds, 3)}},
+    @{Name='MiB/s'; Expression={[math]::Round($_.MiBPerSecond, 2)}} | Format-Table -AutoSize
+'PASS all reads matched across both files, the 4 GiB boundary and EOF'
