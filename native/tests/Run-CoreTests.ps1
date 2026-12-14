@@ -25,7 +25,7 @@ $buildCommands = @(
     'if errorlevel 1 exit /b %errorlevel%'
     "cd /d `"$($output.FullName)`""
     'if errorlevel 1 exit /b %errorlevel%'
-    "cl.exe /nologo /std:c17 /utf-8 /O2 /W4 /WX /LD `"$native\f2core.c`" `"$native\f2lz4.c`" `"$PSScriptRoot\bridge.c`" /Fe:`"$dll`" /link /EXPORT:f2_mount /EXPORT:f2_inode /EXPORT:f2_read /EXPORT:f2_read_cancellable /EXPORT:f2_next /EXPORT:f2_lz4_decode"
+    "cl.exe /nologo /std:c17 /utf-8 /O2 /W4 /WX /LD `"$native\f2core.c`" `"$native\f2lz4.c`" `"$native\f2zstd.c`" `"$PSScriptRoot\bridge.c`" /Fe:`"$dll`" /link /EXPORT:f2_mount /EXPORT:f2_inode /EXPORT:f2_read /EXPORT:f2_read_cancellable /EXPORT:f2_next /EXPORT:f2_lz4_decode /EXPORT:f2_zstd_workspace_size /EXPORT:f2_zstd_decode"
 )
 $buildCommands | Set-Content -Encoding OEM -LiteralPath $batch
 & $env:ComSpec /d /c $batch
@@ -37,4 +37,8 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & uv run --quiet --no-project -- python -I "$PSScriptRoot\test_lz4.py" $dll
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & uv run --quiet --no-project -- python -I "$PSScriptRoot\test_compression.py" $dll
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+& uv run --quiet --no-project -- python -I "$PSScriptRoot\test_zstd.py" $dll
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+& uv run --quiet --no-project -- python -I "$PSScriptRoot\test_clusters.py" $dll
 exit $LASTEXITCODE

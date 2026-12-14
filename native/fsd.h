@@ -34,6 +34,8 @@ typedef struct _F2_VCB {
     PDEVICE_OBJECT Target;
     PVPB Vpb;
     PVOID Bounce;
+    PUCHAR Workspace;
+    ULONG WorkspaceBytes;
     ERESOURCE Gate;
     LIST_ENTRY Files;
     ULONG Handles;

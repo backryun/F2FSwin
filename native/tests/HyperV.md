@@ -1,8 +1,57 @@
 # F2FSwin의 Hyper-V 시험 기록
 
+## LZ4HC·Zstd와 가변 클러스터 읽기 · 2026년 12월 14일
+
+패키지의 WDK 빌드에서 생성한 미서명 `F2fsRo.sys`의 SHA-256은 `d4f18abf1f2c7f305f398b019f01f85940cf21e392d7564b83c9916ab233564a`이다. 게스트의 복사본에만 서명하고 일회용 키를 삭제했다. 한 번의 부팅에만 Driver Verifier 표준 검사를 적용했다. 실행 중인 드라이버의 파일 해시는 시험 서명한 복사본과 일치했다.
+
+| 시험 | 결과 |
+|---|---|
+| Linux 7.3.8에서 기록·재부팅·읽기 전용 재검사 | LZ4는 16 KiB부터 1 MiB까지 7가지 크기, LZ4HC는 수준 3·9·12·16, Zstd는 1·6·9를 검사했다. LZ4HC와 Zstd의 실제 표본 크기는 16 KiB·128 KiB·1 MiB다. 압축·일반 구간이 섞인 파일과 13 MiB 파일의 직접·간접 노드 경계도 포함한다. |
+| N 드라이브 | 파일 16개에서 원본·복사본 SHA-256 일치, 비순차 읽기 90회 통과. |
+| O 및 L 드라이브 | 인라인 확장 속성에 900워드를 배정한 디스크의 파일 2개에서 7개 구간 통과. 1 MiB 클러스터로 정렬하면 inode의 데이터 주소 슬롯이 0개여서 첫 클러스터부터 직접 노드를 사용한다. 기존 LZ4 표본 4개와 17개 구간도 통과. |
+| 일반 파일과 희소 파일 · 복사와 쓰기 차단 | 한글 경로를 포함한 파일 7개와 기존 표본 247개를 복사하고 해시를 확인했다. 전체 복사 대조는 276개다. 별도 5 GiB 희소 파일은 길이와 3곳만 비교했다. 쓰기 가능한 대조 디스크에서 변경 요청 5종은 모두 오류 19로 거부됐고 병렬 읽기 64회는 성공했다. |
+| 취소 | 13 MiB 비압축 파일의 읽기 요청 12건이 취소됐고 전후 해시가 같았다. 압축 읽기 중 취소와 할당 실패는 사용자 모드 코어 시험에서 확인했다. |
+| 손상된 파일 4개의 클러스터 5개 | P 드라이브에서 LZ4HC 체크섬, 체크섬이 없는 Zstd 프레임의 시작 부분, Zstd 압축 길이를 각각 손상시켰다. 각 파일의 오프셋 0과 8,192에서 오류 1392를 확인하고 매번 정상 Zstd 파일을 읽었다. M 드라이브는 종전 LZ4 오류 2개를 거부한 뒤 각각 같은 핸들에서 다음 정상 구간의 해시가 일치했다. |
+| 분리 후 디스크 대조 | 정상 6개와 손상 2개의 전체 VHD 해시가 연결 전후 일치했다. GPT 양쪽 사본, VHD 푸터, F2FS 파티션 해시도 확인했다. 손상 표본은 의도한 부분을 바꾼 뒤 연결 전에 기준값을 계산했다. |
+
+마지막 시험 디스크 분리 후 3초와 189초에 풀 할당 845건, 207,936바이트가 남아 있었다. 231초 시점에 누적 80,184회, 현재 0건·0바이트였다. 마지막 수치는 재부팅 전의 관측값이다. 참조 해제 지연의 원인은 확인하지 못했다. 게스트 시험 서명 설정 제거 후 재부팅하여 보안 부팅 복원과 서비스·시험 파일·검증기 정리를 확인했다.
+
+### 확장 압축 시험 재현
+
+[기본 이미지](../../tests/fixtures/cluster-7.3.8.img.gz)와 [직접 노드 표본](../../tests/fixtures/zero-slots.img.gz)에서 호스트에 연결하지 않고 시험용 VHD를 만든다. 각 출력 경로는 새 디렉터리여야 한다.
+
+```powershell
+uv run --no-project -- python -I native/tests/New-TestDisk.py --clusters --output-dir .lab/hyperv/clusters
+uv run --no-project -- python -I native/tests/New-TestDisk.py --zero-slots --output-dir .lab/hyperv/zero-slots
+uv run --no-project -- python -I native/tests/New-TestDisk.py --bad-clusters --output-dir .lab/hyperv/bad-clusters
+```
+
+아래 1~2절을 따라 격리된 시험 VM에 드라이버를 준비한다. [일반 시험](Test-GuestLz4.ps1)과 [손상 시험](Test-GuestClusterErrors.ps1), [볼륨 확인 도구](Test-GuestMount.ps1), [기본 해시 목록](../../tests/fixtures/cluster-7.3.8-expected.json)과 [직접 노드 해시 목록](../../tests/fixtures/zero-slots-expected.json)을 게스트의 같은 폴더에 둔다. 정상 디스크 두 개의 복사본으로 첫 두 명령을 수행하고 분리한 뒤, 손상 디스크 복사본만 연결해서 마지막 명령을 실행한다. 아래 명령은 모두 시험 게스트 안에서 실행한다.
+
+```powershell
+.\Test-GuestLz4.ps1 -VMId $vmId -Manifest .\cluster-7.3.8-expected.json -Letter N -Clusters
+.\Test-GuestLz4.ps1 -VMId $vmId -Manifest .\zero-slots-expected.json -Letter O -ZeroSlots
+.\Test-GuestClusterErrors.ps1 -VMId $vmId -Manifest .\cluster-7.3.8-expected.json -Letter P
+```
+
+게스트에서 시험 디스크를 분리한 뒤 호스트에서 사본을 대조한다. 아래는 사본 이름이 `clusters-trial.vhd`일 때의 예다. `--verify-copy`는 읽기 전용으로 원본·사본을 각각 검사하고 생성 당시 JSON의 해시와 비교한다. 각 디스크 유형과 출력 경로는 생성할 때와 같게 지정한다. 원본 자신이나 같은 파일의 하드 링크는 사본으로 인정하지 않는다.
+
+```powershell
+uv run --no-project -- python -I native/tests/New-TestDisk.py --clusters --output-dir .lab/hyperv/clusters --verify-copy .lab/hyperv/clusters/clusters-trial.vhd
+uv run --no-project -- python -I native/tests/New-TestDisk.py --zero-slots --output-dir .lab/hyperv/zero-slots --verify-copy .lab/hyperv/zero-slots/clusters-trial.vhd
+uv run --no-project -- python -I native/tests/New-TestDisk.py --bad-clusters --output-dir .lab/hyperv/bad-clusters --verify-copy .lab/hyperv/bad-clusters/clusters-trial.vhd
+```
+
+이미지를 새로 만들려면 아래 LZ4 시험의 QEMU 환경과 [클러스터 생성기](make_cluster_fixture.py)를 사용한다. 매번 별도의 새 작업 폴더가 필요하다.
+
+```powershell
+uv run --no-project -- python -I native/tests/make_cluster_fixture.py --runtime .lab/linux738vm --tools .lab/lz4_fixture --workdir .lab/cluster-fresh
+uv run --no-project -- python -I native/tests/make_cluster_fixture.py --runtime .lab/linux738vm --tools .lab/lz4_fixture --workdir .lab/zero-fresh --zero-slots
+```
+
 ## LZ4 압축 파일 읽기 · 2026년 12월 14일
 
-패키지의 미서명 `F2fsRo.sys`는 SHA-256 `facecba88109dea750fd76530544c1fa138c60a0cba19a6a0d18510b5bb1648d`이다. 게스트에서 복사본에 서명하고 표준 Driver Verifier를 한 번의 부팅에만 적용했다. 시작한 드라이버의 해시는 게스트에서 서명한 복사본과 일치했다.
+이전 LZ4 전용 빌드의 미서명 `F2fsRo.sys`는 SHA-256 `facecba88109dea750fd76530544c1fa138c60a0cba19a6a0d18510b5bb1648d`이다. 게스트에서 복사본에 서명하고 표준 Driver Verifier를 한 번의 부팅에만 적용했다. 시작한 드라이버의 해시는 게스트에서 서명한 복사본과 일치했다.
 
 | 범위 | 결과 |
 |---|---|

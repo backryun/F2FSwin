@@ -1,0 +1,66 @@
+{
+  "tiny.txt": {
+    "size": 57,
+    "sha256": "af6139230d9708a7ec2a15284a1d0d853602e83c764a7cb82363f9abe3e5ecbf"
+  },
+  "lz4-2.cmp": {
+    "size": 16384,
+    "sha256": "45f5b670a65581eca18b6e968d77179343944850c523c456cfc500ac1742f071"
+  },
+  "lz4-3.cmp": {
+    "size": 32768,
+    "sha256": "e7557a962bec33f1c3446d3728ed5239fed53648eaccf1d5edde90c860acfebd"
+  },
+  "lz4-4.cmp": {
+    "size": 65536,
+    "sha256": "151f3747229bc3b0fa24bf5367af8ca59025d72510382f696583fba6cad22edf"
+  },
+  "lz4-5.cmp": {
+    "size": 394019,
+    "sha256": "b3373602c99c192805ce38a617b22f0b0a5f1e69e264e4495784b7f30bdf2a37"
+  },
+  "lz4-6.cmp": {
+    "size": 262144,
+    "sha256": "b0e9cb7a72eb3951297fc4b05a4094f08dfb5c6b2ab823783907a7ffa3e52e9d"
+  },
+  "lz4-7.cmp": {
+    "size": 524288,
+    "sha256": "99c62ea5a1eecddd689a000969e2361385b5aec3ce3c63223a36593481350fde"
+  },
+  "lz4-8.cmp": {
+    "size": 3146531,
+    "sha256": "598b7a6869280b0ddc17425683e7143c02d008cef985202510cab4042b352bab"
+  },
+  "lz4hc-3.cmp": {
+    "size": 16384,
+    "sha256": "3ba842cf69505e60ce990f118bb0d6edf5f1577ed5af45fe7dbf03219b3261a6"
+  },
+  "lz4hc-9.cmp": {
+    "size": 131072,
+    "sha256": "f1cf8925debe1b2b0d0b6caf097fe1c3b407531a0a56ea9a134d58f0b6cf5621"
+  },
+  "lz4hc-12.cmp": {
+    "size": 1048576,
+    "sha256": "5d664436528a2501b0ba54e28234a9567170b2624fecbd63ca65ac3d3f9a0462"
+  },
+  "lz4hc-16.cmp": {
+    "size": 1048576,
+    "sha256": "f52af8f55e9631fc75ec1724338ed33fb6c2aff1d7434dde82e5b65881711111"
+  },
+  "deep.lz4": {
+    "size": 13631488,
+    "sha256": "5d004b3e82215d7fd06ae96a824cc494ca249cc8b8ccb9eed32cb3e58bc75ff6"
+  },
+  "zstd-2.cmp": {
+    "size": 16384,
+    "sha256": "d05fb825ac0b1e04adce31917d866aa2e9ac620e25a37f0d67a4b2308dbe85e6"
+  },
+  "zstd-5.cmp": {
+    "size": 131072,
+    "sha256": "c0206613fd7f83438263d3556109c9871afa5f7da582530fb2d042d5f79a79cf"
+  },
+  "zstd-8.cmp": {
+    "size": 3146531,
+    "sha256": "75c56c3f91ae1175dff0997d1664a10761fb5b75f7e64395d2f525199b5b60c2"
+  }
+}

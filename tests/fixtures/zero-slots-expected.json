@@ -1,0 +1,10 @@
+{
+  "tiny.txt": {
+    "size": 57,
+    "sha256": "af6139230d9708a7ec2a15284a1d0d853602e83c764a7cb82363f9abe3e5ecbf"
+  },
+  "zero-slots.cmp": {
+    "size": 1048576,
+    "sha256": "2698ef7ac1a353f8383ed9d56cc70a2da91a1072a17f443dc175a98f082c9b1e"
+  }
+}

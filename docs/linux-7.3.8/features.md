@@ -23,7 +23,7 @@
 | S11 | 00400 | VERITY | 파일 끝 너머의 Merkle 트리 및 검증 설명자 | 볼륨 허용. 적용된 inode는 거부하며 CRC가 유효한 변조 표본으로 차단 확인. Merkle 검증 미구현 |
 | S12 | 00800 | SB_CHKSUM | 슈퍼블록 CRC | 처리. 정상 복사본을 선택하며 두 사본 손상 시 거부 |
 | S13 | 01000 | CASEFOLD | 디렉터리별 Unicode 정규화·대소문자 무시 | 부분. Windows 비교와 원래 표기 우선 탐색. Linux 정규화 동등성 미구현 |
-| S14 | 02000 | COMPRESSION | 클러스터 단위 압축 | 부분 지원. 기본 LZ4, 4페이지 클러스터, 압축 체크섬 사용·미사용. 그 외 압축 파일은 열기 거부 |
+| S14 | 02000 | COMPRESSION | 클러스터 단위 압축 | 부분 지원. LZ4·LZ4HC·Zstd의 4~256페이지 클러스터와 선택적 CRC32. LZO·LZO-RLE 미지원 |
 | S15 | 04000 | RO | 읽기 전용으로 제작한 특수 레이아웃 | 현재 볼륨 거부. 일반 볼륨을 Windows에서 읽기 전용으로 여는 동작과 구별 |
 | S16 | 08000 | DEVICE_ALIAS | 하나의 inode에 별도 장치를 연결 | 볼륨 거부. 장치별 주소·경계·동일성 검증 필요 |
 | S17 | 10000 | PACKED_SSA | 한 블록에 여러 4 KiB 요약을 배치 가능 | 현재 볼륨 거부. 4 KiB 동등 배치와 큰 페이지 배치를 따로 검증할 것 |
@@ -84,10 +84,10 @@ S04·S06·S07·S09·S12 조합은 테스트 이미지의 0x968이다. 모르는 
 | 40000000 | CASEFOLD | 유니코드 이름 비교 정책 |
 | 80000000 | DEVICE_ALIAS | 장치 별칭 파일 |
 
-- 일반 데이터 주소 0과 0xFFFFFFFF는 각각 구멍과 미기록 예약이며 읽으면 0을 반환한다. 0xFFFFFFFE는 압축 클러스터의 첫 슬롯에만 허용한다. 뒤에는 1~3개 데이터 주소가 이어지고 나머지는 빈 슬롯이나 예약으로 채울 수 있다. 각 물리 주소는 SIT와 SSA 또는 현재 요약으로 검증한다.
+- 일반 데이터 주소 0과 0xFFFFFFFF는 각각 구멍과 미기록 예약이며 읽으면 0을 반환한다. 0xFFFFFFFE는 압축 클러스터의 첫 슬롯에만 허용한다. 뒤에는 최소 1개, 최대 클러스터 페이지 수보다 하나 적은 수의 물리 주소가 연속한 슬롯에 들어가며 나머지는 빈 슬롯이나 예약으로 채울 수 있다. 각 물리 주소는 SIT와 SSA 또는 현재 요약으로 검증한다.
 - 노드 푸터 flag 하위 3비트는 cold, fsync, dentry 순서다. 나머지는 노드 트리 내 오프셋이다. 읽을 때 노드 번호·소유 inode·트리 위치를 대조한다.
 - SIT의 vblocks는 하위 10비트가 유효 블록 수, 상위 6비트가 종류다. NAT/SIT 버전 비트맵은 높은 비트부터, 디렉터리 할당 비트맵은 낮은 비트부터 해석한다.
 - 확장 속성 이름 공간은 [xattr.h](https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/fs/f2fs/xattr.h?h=v7.3.8#n26)의 USER(1), POSIX_ACL_ACCESS(2), POSIX_ACL_DEFAULT(3), TRUSTED(4), LUSTRE(5), SECURITY(6), ADVISE(7), ENCRYPTION(9), VERITY(11)다. 이름 공간이 존재해도 Windows 보안 설명자로 자동 변환되지는 않는다.
 - [압축 알고리즘](https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/fs/f2fs/f2fs.h?h=v7.3.8#n1641)은 LZO(0), LZ4(1), ZSTD(2), LZORLE(3)다. 클러스터의 페이지 수는 2의 i_log_cluster_size승이며 i_compress_flag의 비트 0은 체크섬, 상위 8비트는 수준이다.
-- [읽기 구현](../../native/f2core.c)은 알고리즘 1, 로그 크기 2, 수준 0으로 제한한다. [Linux의 저장 형식](https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/fs/f2fs/compress.c?h=v7.3.8#n675)에 맞춰 24바이트 헤더와 실제 페이지 수를 대조한다. 체크섬이 있으면 압축 바이트에만 초기값 0xF2F52010의 CRC32를 계산한다. [독립 LZ4 블록 해제기](../../native/f2lz4.c)는 입력을 전부 소비하고 정확히 16,384바이트를 생성해야 성공한다.
-- 압축 가능한 inode에서 데이터 주소 수는 4의 배수로 내린다. 직접 노드의 데이터 주소는 1,016개, 간접 노드의 NID는 1,018개다. 검증 표본은 혼합 클러스터와 첫 간접 노드까지 포함한다. 압축 파일의 이중 간접 노드는 실제 표본 검증이 남았다.
+- [읽기 구현](../../native/f2core.c)은 로그 크기 2~8에서 LZ4 수준 0, LZ4HC 3~16, Zstd 0~22를 허용한다. [Linux의 저장 형식](https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/fs/f2fs/compress.c?h=v7.3.8#n675)에 맞춰 24바이트 헤더와 실제 페이지 수를 대조한다. 체크섬이 있으면 압축 바이트에만 초기값 0xF2F52010의 CRC32를 계산한다. [LZ4 블록](../../native/f2lz4.c)과 [사전을 쓰지 않는 단일 Zstd 프레임](../../native/f2zstd.c)은 입력 전체를 소비하고 정확히 한 클러스터 크기로 해제돼야 한다.
+- 압축 일반 파일의 inode와 직접 노드가 담을 수 있는 데이터 주소 수는 각각 클러스터 페이지 수의 배수로 내린다. 256페이지라면 직접 노드의 1,018개 중 768개를 쓴다. 간접 노드의 NID는 1,018개를 유지한다. 압축 정책을 상속하는 디렉터리는 주소 수를 줄이지 않는다. [혼합·간접 노드 표본](../../tests/fixtures/cluster-7.3.8-expected.json)과 [inode에 주소가 하나도 남지 않는 표본](../../tests/fixtures/zero-slots-expected.json)을 검사했다. 압축 파일의 이중 간접 노드는 실제 표본 검증이 남았다.

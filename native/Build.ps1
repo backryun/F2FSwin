@@ -50,7 +50,7 @@ try {
         '/external:W0',"/external:I$inc\km","/external:I$inc\shared",
         "/external:I$env:WindowsSdkDir\Include\$kit\shared", "/Fd$obj\F2fsRo-compile.pdb")
     if ($Analyze) { $opts += @('/analyze','/analyze:external-') }
-    $sources = @('f2core','f2lz4','open','query','volume','driver')
+    $sources = @('f2core','f2lz4','f2zstd','open','query','volume','driver')
     $objects = @()
     foreach ($source in $sources) {
         $inputFile = "$PSScriptRoot\$source.c"

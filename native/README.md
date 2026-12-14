@@ -36,9 +36,17 @@ the driver waits for that request to finish before it can return.
 
 ## Compressed files
 
-The [LZ4 decoder](f2lz4.c) handles four-page clusters. The parser checks
-the header and optional checksum before decoding a cluster. The
-[compression tests](tests/test_compression.py) also cover malformed data.
+An F2FS file can mix compressed clusters, ordinary data blocks and holes.
+The parser handles clusters of 4, 8, 16, 32, 64, 128 or 256 pages. A page
+is 4 KiB. The volume caches the last decoded cluster so that short reads
+within it do not repeat the decompression work.
+
+[f2lz4.c](f2lz4.c) decodes LZ4 and LZ4HC blocks.
+
+[f2zstd.c](f2zstd.c) accepts a single [Zstandard](vendor/zstd/README.md)
+frame without a dictionary. The window must fit the cluster. Both decoders
+must produce exactly one cluster. The driver checks the compressed payload
+checksum when the file supplies one.
 
 ## Testing
 
@@ -54,6 +62,9 @@ against their [expected sizes and hashes](../tests/fixtures/linux-7.3.8-expected
 It also checks the length and three ranges of a 5 GiB sparse file. The
 fixture was written on Linux and remounted there with `ro,norecovery` before
 the Windows tests.
+
+[Cluster tests](tests/test_clusters.py) read across cluster boundaries,
+exercise cache replacement and retry after a failed read.
 
 The kernel tests used disposable virtual disks. Physical device removal,
 long-running concurrent workloads and installation through the INF still

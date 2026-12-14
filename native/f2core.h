@@ -11,11 +11,20 @@
 #define F2_IO 4
 #define F2_NOT_F2FS 5
 #define F2_CANCELLED 6
+#define F2_NO_MEMORY 7
+#define F2_MAX_CLUSTER_PAGES 256u
+#define F2_WORKSPACE_LIMIT (2u * F2_MAX_CLUSTER_PAGES * F2_BLOCK + 256u * 1024u)
 #define F2_FILE 1u
 #define F2_DIR 2u
 #define F2_SPECIAL 3u
 
 typedef int (*F2_READ_BLOCK)(void *context, uint32_t block, uint8_t *out);
+/* Serialized, owned by the caller. Return an 8-byte-aligned buffer that
+ * remains valid until the next reserve call, detach or volume teardown. */
+typedef uint8_t *(*F2_RESERVE)(void *context, uint32_t size);
+/* Kernel callers wrap the codec in a stack callout. Return 1 on success,
+ * 0 for invalid frame data, or -1 if the callout could not be run. */
+typedef int (*F2_DECODE_ZSTD)(const uint8_t *, uint32_t, uint8_t *, uint32_t, void *, uint32_t);
 
 typedef struct {
     uint64_t size;
@@ -23,10 +32,13 @@ typedef struct {
     uint32_t ino, block, kind, unsupported;
     uint32_t inline_data, data_start, addresses, links;
     uint32_t compression; /* Parser-private mode. Zero for ordinary files. */
+    uint32_t cluster_pages; /* Zero or a power of two from 4 through 256. */
 } F2_NODE;
 
 typedef struct {
     F2_READ_BLOCK read_block;
+    F2_RESERVE reserve; /* Install after each successful mount for compressed reads. */
+    F2_DECODE_ZSTD decode_zstd;
     void *context;
     uint64_t bytes, cp_version, main_end;
     uint32_t features, cp_flags, journal_count, serial;
@@ -42,6 +54,11 @@ typedef struct {
     struct { uint32_t segment; uint8_t record[74]; } sit_journal[6];
     uint32_t checkpoint_block, scratch_valid, scratch_address[11];
     uint8_t scratch[11][F2_BLOCK];
+    uint32_t cluster_blocks[F2_MAX_CLUSTER_PAGES - 1u];
+    /* One immutable decoded cluster. A fresh mount/verify clears this key. */
+    const uint8_t *decoded;
+    uint64_t decoded_first;
+    uint32_t decoded_ino, decoded_block, decoded_pages, decoded_mode;
 } F2_VOLUME;
 
 typedef struct {

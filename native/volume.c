@@ -1,4 +1,5 @@
 #include "fsd.h"
+#include "f2zstd.h"
 
 /* MountVolume supplies the storage stack below the file system. Never issue
  * reads through the file system's own device or via a user-provided path. */
@@ -10,6 +11,7 @@ NTSTATUS F2Status(F2_VCB *v, int code)
     case F2_NOT_F2FS: return STATUS_UNRECOGNIZED_VOLUME;
     case F2_UNSUPPORTED: return STATUS_NOT_SUPPORTED;
     case F2_CANCELLED: return STATUS_CANCELLED;
+    case F2_NO_MEMORY: return STATUS_INSUFFICIENT_RESOURCES;
     case F2_IO: return NT_SUCCESS(v->IoStatus) ? STATUS_IO_DEVICE_ERROR : v->IoStatus;
     default: return STATUS_FILE_CORRUPT_ERROR;
     }
@@ -103,12 +105,67 @@ static int ReadBlock(void *context, uint32_t block, uint8_t *out)
     return F2_OK;
 }
 
+typedef struct {
+    const uint8_t *Source;
+    uint32_t Length;
+    uint8_t *Output;
+    uint32_t OutputSize;
+    void *Workspace;
+    uint32_t WorkspaceSize;
+    int Result;
+} F2_ZSTD_CALL;
+
+static EXPAND_STACK_CALLOUT DecodeOnStack;
+
+_Use_decl_annotations_
+static VOID NTAPI DecodeOnStack(PVOID parameter)
+{
+    F2_ZSTD_CALL *call = parameter;
+    if (call)
+        call->Result = f2_zstd_decode(call->Source, call->Length, call->Output,
+            call->OutputSize, call->Workspace, call->WorkspaceSize);
+}
+
+/* Limit the stack callout to the synchronous codec. Disk I/O and allocation
+ * remain outside it. Low memory must not be reported as file corruption. */
+static int DecodeZstd(const uint8_t *source, uint32_t length, uint8_t *out,
+    uint32_t size, void *workspace, uint32_t workspace_size)
+{
+    F2_ZSTD_CALL call = {source, length, out, size, workspace, workspace_size, -1};
+    NTSTATUS status = KeExpandKernelStackAndCalloutEx(DecodeOnStack, &call, 12u * 1024u, FALSE, NULL);
+    return NT_SUCCESS(status) ? call.Result : -1;
+}
+
 static IO_WORKITEM_ROUTINE RetireWorker;
 static KDEFERRED_ROUTINE RetireDpc;
+
+/* The volume gate serializes these buffers even for paging reads. Keep
+ * ownership out of the parser snapshot, which is replaced by F2Verify. */
+static VOID FreeWorkspace(F2_VCB *v)
+{
+    v->Fs.decoded = NULL;
+    if (v->Workspace) ExFreePoolWithTag(v->Workspace, F2_TAG);
+    v->Workspace = NULL;
+    v->WorkspaceBytes = 0;
+}
+
+static uint8_t *ReserveWorkspace(void *context, uint32_t bytes)
+{
+    F2_VCB *v = context;
+    if (!bytes || bytes > F2_WORKSPACE_LIMIT) return NULL;
+    if (v->WorkspaceBytes < bytes) {
+        /* Do not transiently double the per-volume pool budget on growth. */
+        FreeWorkspace(v);
+        v->Workspace = ExAllocatePool2(POOL_FLAG_NON_PAGED, bytes, F2_TAG);
+        if (v->Workspace) v->WorkspaceBytes = bytes;
+    }
+    return v->Workspace;
+}
 
 static VOID FreeVolume(_In_ __drv_freesMem(Mem) PDEVICE_OBJECT device)
 {
     F2_VCB *v = device->DeviceExtension;
+    FreeWorkspace(v);
     if (v->RetireWork) IoFreeWorkItem(v->RetireWork);
     if (v->Bounce) ExFreePoolWithTag(v->Bounce, F2_TAG);
     if (v->Spare) ExFreePoolWithTag(v->Spare, F2_TAG);
@@ -179,6 +236,8 @@ NTSTATUS F2Mount(PDRIVER_OBJECT driver, PIO_STACK_LOCATION stack)
         return rc == F2_BAD ? STATUS_DISK_CORRUPT_ERROR : status;
     }
 
+    v->Fs.reserve = ReserveWorkspace;
+    v->Fs.decode_zstd = DecodeZstd;
     device->StackSize = (CCHAR)(target->StackSize + 1);
     device->AlignmentRequirement = max(device->AlignmentRequirement, target->AlignmentRequirement);
     device->SectorSize = target->SectorSize ? target->SectorSize : 512;
@@ -226,6 +285,8 @@ NTSTATUS F2Verify(F2_VCB *v, PVPB vpb)
             check->root.block != v->Fs.root.block || check->features != v->Fs.features) {
             status = STATUS_WRONG_VOLUME;
         } else {
+            check->reserve = ReserveWorkspace;
+            check->decode_zstd = DecodeZstd;
             RtlCopyMemory(&v->Fs, check, sizeof(*check));
             KIRQL saved;
             IoAcquireVpbSpinLock(&saved);
@@ -258,6 +319,7 @@ VOID F2Unlock(F2_VCB *v)
 VOID F2Detach(F2_VCB *v)
 {
     if (v->Dismounted) return;
+    FreeWorkspace(v);
     v->DismountPending = FALSE;
     v->Dismounted = TRUE;
     v->LockOwner = NULL;

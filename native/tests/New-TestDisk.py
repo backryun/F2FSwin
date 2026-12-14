@@ -1,4 +1,4 @@
-"""Wrap a verified F2FS fixture in a fixed GPT VHD for Hyper-V."""
+"""Create a fixed GPT VHD for Hyper-V or check a detached test copy."""
 
 import argparse
 import gzip
@@ -106,6 +106,36 @@ LZ4_BAD_HEADERS = DiskLayout(
     UUID("c5024176-928f-4f57-aba3-675f5f707166"),
     GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
 )
+CLUSTERS = DiskLayout(
+    "cluster-7.3.8",
+    Fixture(FIXTURES / "cluster-7.3.8.img.gz",
+            "529fb6d624fb28e7b162aa42cb3a93a90d12593b9b35fecb96b5a17b9c3c0297",
+            "F2FS Clusters"),
+    UUID("9d3b15ab-d1a4-411b-92d7-679f209c9d3d"),
+    UUID("983cb507-18e3-447a-a932-cfd00e0cccc4"),
+    UUID("e92e3f8c-61a3-40ed-9ac3-f06ff0b41969"),
+    GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
+)
+ZERO_SLOTS = DiskLayout(
+    "zero-slots",
+    Fixture(FIXTURES / "zero-slots.img.gz",
+            "17dfcf3c585b8fe41f151ed925adf662cccd4bb9fa54077308a61bd690b26d81",
+            "F2FS Zero Slots"),
+    UUID("98eba1d4-c4fb-4e74-bf19-c2c916e52048"),
+    UUID("281dcb18-4437-427d-8c02-c9c74e010c8c"),
+    UUID("75022495-e852-405a-94f2-4fc28dcc4c98"),
+    GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
+)
+BAD_CLUSTERS = DiskLayout(
+    "bad-clusters",
+    Fixture(CLUSTERS.fixture.path,
+            "5b6167c48d5894a580079505e714d1adaef45f0cb79e4ab3dfa0691070b338a9",
+            "F2FS Cluster Errors"),
+    UUID("f10144aa-0674-49f0-83c9-c7dcc09995e5"),
+    UUID("ca90fa1f-0fe7-4a31-bc6c-c2f13ad9c099"),
+    UUID("0d368cb5-6d86-4d2d-b5cf-fbb2f572d201"),
+    GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
+)
 SAMPLE_READ_ONLY = DiskLayout(
     "sample",
     SAMPLE,
@@ -180,6 +210,16 @@ def write_disk(path, layout=READ_ONLY):
             disk.write(struct.pack("<I", 0xfaf8d9cc ^ 1))  # mixed.lz4 cluster 0 CRC
             disk.seek(PARTITION_OFFSET + 10757 * 4096)
             disk.write(struct.pack("<I", 8192))  # cluster 2 has only 8192 - 24 payload bytes
+        if layout == BAD_CLUSTERS:
+            # Payload locations and original values are pinned to this one
+            # fixture. Only write to the newly created, unpublished copy.
+            validate(original.hexdigest() == CLUSTERS.fixture.sha256, "cluster source SHA-256")
+            disk.seek(PARTITION_OFFSET + 6479 * 4096 + 4)
+            disk.write(struct.pack("<I", 3582174409 ^ 1))  # LZ4HC level 12 CRC
+            disk.seek(PARTITION_OFFSET + 6971 * 4096 + 24)
+            disk.write(bytes([0x28 ^ 1]))  # Zstd frame magic, no cluster checksum
+            disk.seek(PARTITION_OFFSET + 7001 * 4096)
+            disk.write(struct.pack("<I", 0xffffffff))  # Zstd stored length
         disk.seek((LAST_LBA - TABLE_SECTORS) * SECTOR)
         disk.write(table)
         disk.write(gpt_header(LAST_LBA, 1, LAST_LBA - TABLE_SECTORS, crc, layout))
@@ -247,9 +287,27 @@ def validate_disk(path, layout=READ_ONLY):
         return hashlib.file_digest(disk, "sha256").hexdigest()
 
 
+def verify_copy(original, manifest_path, copy, layout):
+    """Check both files against the creation-time digest without mounting either."""
+    validate(original.is_file() and copy.is_file(), "original or test copy")
+    validate(not original.samefile(copy), "test copy (same file as original)")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    validate(isinstance(manifest, dict) and manifest.get("vhd") == original.name
+             and manifest.get("partition_sha256") == layout.fixture.sha256
+             and manifest.get("partition_guid") == str(layout.partition_id)
+             and manifest.get("disk_guid") == str(layout.disk_id), "fixture manifest")
+    before = validate_disk(original, layout)
+    validate(before == manifest.get("vhd_sha256"), "original VHD SHA-256")
+    after = validate_disk(copy, layout)
+    validate(after == before, "test copy VHD SHA-256")
+    print(f"PASS {layout.stem} GPT, partition, footer and full VHD SHA-256 {after}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output-dir", type=Path, default=ROOT / ".lab" / "hyperv" / "disks")
+    parser.add_argument("--verify-copy", type=Path, metavar="VHD",
+                        help="Read-only check of a detached copy against the original in --output-dir.")
     options = parser.add_mutually_exclusive_group()
     options.add_argument("--writable-backing", dest="layout", action="store_const", const=WRITABLE_BACKING,
                          help="Create a separate Linux 7.3.8 test image without the GPT read-only attribute.")
@@ -259,13 +317,25 @@ def main():
                          help="Create a read-only Linux 7.3.8 LZ4 test disk.")
     options.add_argument("--lz4-bad-headers", dest="layout", action="store_const", const=LZ4_BAD_HEADERS,
                          help="Dedicated negative test with bad cluster CRC and length on a new disk.")
+    options.add_argument("--clusters", dest="layout", action="store_const", const=CLUSTERS,
+                         help="Linux 7.3.8 LZ4, LZ4HC and Zstd at multiple cluster sizes.")
+    options.add_argument("--zero-slots", dest="layout", action="store_const", const=ZERO_SLOTS,
+                         help="The first cluster is mapped from a direct node instead of the inode.")
+    options.add_argument("--bad-clusters", dest="layout", action="store_const", const=BAD_CLUSTERS,
+                         help="A separate test disk with a bad LZ4HC CRC, Zstd frame and Zstd length.")
     parser.set_defaults(layout=READ_ONLY)
     args = parser.parse_args()
     layout = args.layout
     output = args.output_dir.resolve()
-    output.mkdir(parents=True, exist_ok=True)
     vhd_path = output / f"{layout.stem}.vhd"
     manifest_path = output / f"{layout.stem}.json"
+    if args.verify_copy is not None:
+        try:
+            verify_copy(vhd_path, manifest_path, args.verify_copy, layout)
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
+        return
+    output.mkdir(parents=True, exist_ok=True)
     if any(os.path.lexists(path) for path in (vhd_path, manifest_path)):
         parser.error("the VHD or manifest already exists")
     # Publish only complete files. Hard links hold the no-overwrite guarantee if

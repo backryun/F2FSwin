@@ -136,8 +136,9 @@ def check_clusters(dll, raw, node, unchecked, expected):
 
 
 def check_inode(dll, raw, node):
-    for offset, fmt, value in ((392, "B", 0), (392, "B", 2), (392, "B", 3), (392, "B", 255),
-                               (393, "B", 3), (394, "B", 3), (395, "B", 9), (2, "B", 4), (2, "B", 64)):
+    for offset, fmt, value in ((392, "B", 0), (392, "B", 3), (392, "B", 255),
+                               (395, "B", 1), (395, "B", 2), (395, "B", 17),
+                               (394, "B", 3), (395, "B", 255), (2, "B", 4), (2, "B", 64)):
         image = Image(raw)
         rewrite_inode(image, node, lambda p: struct.pack_into("<" + fmt, p, offset, value))
         with opened(dll, image) as vol:

@@ -4,6 +4,9 @@ param(
     [Parameter(Mandatory)][guid]$VMId,
     [string]$Letter = 'R',
     [Parameter(ParameterSetName='Control')][switch]$WritableBacking,
+    [Parameter(ParameterSetName='Clusters')][switch]$Clusters,
+    [Parameter(ParameterSetName='ZeroSlots')][switch]$ZeroSlots,
+    [Parameter(ParameterSetName='BadClusters')][switch]$BadClusters,
     [Parameter(ParameterSetName='Lz4BadHeaders')][switch]$Lz4BadHeaders,
     [Parameter(ParameterSetName='Lz4')][switch]$Lz4,
     [Parameter(ParameterSetName='Sample')][switch]$Sample
@@ -21,6 +24,15 @@ if ($Sample) {
     $diskId = [guid]'3efb2aea-86ba-4dfa-8d96-79820e817e64'
     $partId = [guid]'f71410c5-68c4-4ef2-b301-d3334604176c'
     $writeProbe = 'hello.txt'
+} elseif ($Clusters) {
+    $diskId = [guid]'9d3b15ab-d1a4-411b-92d7-679f209c9d3d'
+    $partId = [guid]'983cb507-18e3-447a-a932-cfd00e0cccc4'
+} elseif ($ZeroSlots) {
+    $diskId = [guid]'98eba1d4-c4fb-4e74-bf19-c2c916e52048'
+    $partId = [guid]'281dcb18-4437-427d-8c02-c9c74e010c8c'
+} elseif ($BadClusters) {
+    $diskId = [guid]'f10144aa-0674-49f0-83c9-c7dcc09995e5'
+    $partId = [guid]'ca90fa1f-0fe7-4a31-bc6c-c2f13ad9c099'
 } elseif ($Lz4BadHeaders) {
     $diskId = [guid]'7922b212-8a72-4fba-8562-025d9a705997'
     $partId = [guid]'3ef882da-55da-4dc5-9ccc-c05565ea30f5'

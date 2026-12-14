@@ -1,17 +1,50 @@
 #include <stdlib.h>
 #include <string.h>
 #include "../f2core.h"
+#include "../f2zstd.h"
 
 #define TEST_API __declspec(dllexport)
 
-/* Keep implementation-private F2_VOLUME layout entirely on the C side. */
+/* Keep the workspace owned by the harness just as the kernel VCB owns it. */
+typedef struct {
+    F2_VOLUME fs;
+    uint8_t *buffer;
+    uint32_t bytes, limit;
+} TEST_VOLUME;
+
+static uint8_t *reserve_test(void *context, uint32_t size)
+{
+    TEST_VOLUME *v = context;
+    if (!size || size > v->limit || size > F2_WORKSPACE_LIMIT) return NULL;
+    if (size > v->bytes) {
+        free(v->buffer);
+        v->buffer = malloc(size);
+        v->bytes = v->buffer ? size : 0;
+    }
+    return v->buffer;
+}
+
+TEST_API void workspace_limit(F2_VOLUME *volume, uint32_t limit)
+{
+    TEST_VOLUME *v = (TEST_VOLUME *)volume;
+    v->limit = limit;
+    v->fs.reserve = reserve_test;
+    v->fs.decode_zstd = f2_zstd_decode;
+}
+
+TEST_API uint32_t workspace_bytes(F2_VOLUME *volume)
+{
+    return ((TEST_VOLUME *)volume)->bytes;
+}
+
 TEST_API F2_VOLUME *new_volume(void)
 {
-    return calloc(1, sizeof(F2_VOLUME));
+    return calloc(1, sizeof(TEST_VOLUME));
 }
 
 TEST_API void delete_volume(F2_VOLUME *volume)
 {
+    if (volume) free(((TEST_VOLUME *)volume)->buffer);
     free(volume);
 }
 

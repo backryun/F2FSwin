@@ -18,7 +18,7 @@ SIT_PER_BLOCK = BLOCK_SIZE // SIT_RECORD_SIZE
 SUMMARY_JOURNAL = 7 * BLOCKS_PER_SEGMENT
 SUMMARY_JOURNAL_SIZE = BLOCK_SIZE - SUMMARY_JOURNAL - 5
 MAGIC = 0xF2F52010
-OK, END, BAD, UNSUPPORTED, IO, NOT_F2FS, CANCELLED = range(7)
+OK, END, BAD, UNSUPPORTED, IO, NOT_F2FS, CANCELLED, NO_MEMORY = range(8)
 FILE, DIR = 1, 2
 FIXTURES = Path(__file__).resolve().parents[2] / "tests" / "fixtures"
 READ_BLOCK = c.CFUNCTYPE(c.c_int, c.c_void_p, c.c_uint32, c.POINTER(c.c_uint8))
@@ -40,6 +40,7 @@ class Node(c.Structure):
         ("addresses", c.c_uint32),
         ("links", c.c_uint32),
         ("compression", c.c_uint32),
+        ("cluster_pages", c.c_uint32),
     ]
 
 
@@ -54,6 +55,10 @@ class Entry(c.Structure):
 def bind(dll):
     dll.new_volume.argtypes = []
     dll.new_volume.restype = c.c_void_p
+    dll.workspace_limit.argtypes = [c.c_void_p, c.c_uint32]
+    dll.workspace_limit.restype = None
+    dll.workspace_bytes.argtypes = [c.c_void_p]
+    dll.workspace_bytes.restype = c.c_uint32
     dll.delete_volume.argtypes = [c.c_void_p]
     dll.delete_volume.restype = None
     dll.inspect_volume.argtypes = [c.c_void_p, c.POINTER(c.c_uint64), c.POINTER(c.c_uint16)]
@@ -120,7 +125,8 @@ class Volume:
         self.image = image
         self.handle = dll.new_volume()
         assert self.handle
-        self.mount_status = dll.f2_mount(self.handle, image.callback, None, image.capacity)
+        self.mount_status = dll.f2_mount(self.handle, image.callback, self.handle, image.capacity)
+        dll.workspace_limit(self.handle, 0xffffffff)
 
     def volume_info(self):
         info = (c.c_uint64 * 6)()
