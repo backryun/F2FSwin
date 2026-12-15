@@ -44,7 +44,7 @@ enum { F2_WORK_MAIN, F2_WORK_PROOF, F2_WORK_COUNT };
 typedef uint8_t *(*F2_RESERVE)(void *context, unsigned slot, uint32_t size);
 /* Grow an independent mount allocation, preserving used bytes. On
  * failure the old pointer remains owned by the candidate. The caller
- * releases both orphans and log on failure, replacement or detach. */
+ * releases orphans, log and runs on failure, replacement or detach. */
 typedef void *(*F2_GROW)(void *context, void *old, uint32_t used, uint32_t bytes);
 /* Kernel callers wrap the codec in a stack callout. Return 1 on success,
  * 0 for invalid frame data, or -1 if the callout could not be run. */
@@ -75,17 +75,20 @@ typedef struct {
  * A record identifies a pinned page on the read-only device, not a buffer
  * in the scratch cache shared with a candidate mount. */
 #define F2_LOG_MAX UINT16_MAX /* One-based record number in the high half of a claim. */
-#define F2_LOG_DATA_SEGMENTS 10u
 typedef struct {
     uint32_t block, nid, ino, flags, crc, parent, replaced;
     uint8_t version, selected, created, new_roots;
 } F2_LOG_NODE;
 
+/* A contiguous range in one logged node. The high half identifies the
+ * record (one-based) and the low half its first address slot. */
+typedef struct {
+    uint32_t first, last, owner;
+} F2_DATA_RUN;
+
 typedef struct {
     uint32_t count, selected, names, orphan_count;
-    /* One 1-based log index and one slot number per new data block. */
-    uint32_t node_segment[3], data_count, data_segment[F2_LOG_DATA_SEGMENTS];
-    uint32_t owner[F2_LOG_DATA_SEGMENTS][512];
+    uint32_t node_segment[3], run_count;
 } F2_RECOVERY;
 
 typedef struct {
@@ -119,6 +122,8 @@ typedef struct {
     uint32_t *orphans; /* Sorted inode numbers, separate from reusable workspace. */
     F2_LOG_NODE *log; /* One allocation with three trailing arrays of log indices. */
     uint32_t *by_nid, *by_path, *by_name;
+    F2_DATA_RUN *runs;
+    uint32_t *by_block; /* Trailing index into runs, ordered by physical block. */
     F2_RECOVERY recovery;
 } F2_VOLUME;
 

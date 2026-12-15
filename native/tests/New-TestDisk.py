@@ -352,6 +352,36 @@ RECOVERY = DiskLayout(
     UUID("01a276df-ca6c-74b9-89b0-2bc6323681a7"),
     GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
 )
+CLAIMS4 = DiskLayout(
+    "claims-4096-7.3.8",
+    Fixture(FIXTURES / "claims-4096-7.3.8.img.xz",
+            "225f556364ca3905401c52b435ebbb74d03e370545a03c4583535a3e875c04e4",
+            "F2FS Data Claims 4K"),
+    UUID("385f5b90-e7b4-44dc-9be9-87fd10a6f253"),
+    UUID("96ef478f-9076-40a3-bd4a-f70b33a5bf36"),
+    UUID("68c1493d-3e27-433c-b102-6dca05b40029"),
+    GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
+)
+CLAIMS16 = DiskLayout(
+    "claims-16384-7.3.8",
+    Fixture(FIXTURES / "claims-16384-7.3.8.img.xz",
+            "1a46554b49f4a70a4b5011982f86e8c8211c3f84da5b785e03a1a6c694c270de",
+            "F2FS Data Claims 16K"),
+    UUID("a2f7161a-c419-4c45-bb13-e79d8e115c7e"),
+    UUID("72df46f5-6401-4e39-bad0-fde52fe75c3e"),
+    UUID("f7f2d3da-ccb6-4411-9916-26603cec5bd0"),
+    GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
+)
+CLAIMS_CONFLICT = DiskLayout(
+    "claims-conflict",
+    Fixture(CLAIMS4.fixture.path,
+            "00851cf7a051b107de6599f105fdece2fa461357fe167889bf27cfec992fbee7",
+            "F2FS Data Claims Conflict"),
+    UUID("6b9d0395-50f3-447a-aa18-269891f92c64"),
+    UUID("099545ef-61ef-4726-a2eb-b002e2aa3cfc"),
+    UUID("2a594f9e-2305-47fb-bc5a-cfd8abef278f"),
+    GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
+)
 FSYNC4 = DiskLayout(
     "fsync-4096-7.3.8",
     Fixture(FIXTURES / "fsync-4096-7.3.8.img.xz",
@@ -481,6 +511,13 @@ def write_disk(path, layout=READ_ONLY):
                 disk.write(block)
                 remaining -= len(block)
             validate(not source.read(1), "fixture length")
+        if layout == CLAIMS_CONFLICT:
+            # The last direct leaf now claims the first block of bulk.bin again.
+            validate(original.hexdigest() == CLAIMS4.fixture.sha256, "claims source SHA-256")
+            location = PARTITION_OFFSET + 4616 * 4096 + 190 * 4
+            validate(read_at(disk, location, 4) == struct.pack("<I", 11776), "last data block")
+            disk.seek(location)
+            disk.write(struct.pack("<I", 34304))
         if layout == FSYNC_BAD:
             # Corrupt only the last inode checksum, beyond the old 768-record limit.
             validate(original.hexdigest() == FSYNC4.fixture.sha256, "fsync source SHA-256")
@@ -679,6 +716,12 @@ def main():
                          help="16K multi-block orphan checkpoint")
     options.add_argument("--orphans-conflict", dest="layout", action="store_const", const=ORPHANS_CONFLICT,
                          help="duplicate orphan across checkpoint blocks")
+    options.add_argument("--claims4", dest="layout", action="store_const", const=CLAIMS4,
+                         help="4K fsync data across fourteen segments")
+    options.add_argument("--claims16", dest="layout", action="store_const", const=CLAIMS16,
+                         help="16K fsync data across fourteen segments")
+    options.add_argument("--claims-conflict", dest="layout", action="store_const", const=CLAIMS_CONFLICT,
+                         help="duplicate data block at the end of a replayed file")
     options.add_argument("--fsync4", dest="layout", action="store_const", const=FSYNC4,
                          help="4K multi-segment fsync log with 1052 records")
     options.add_argument("--fsync16", dest="layout", action="store_const", const=FSYNC16,
@@ -722,8 +765,11 @@ def main():
     parser.set_defaults(layout=READ_ONLY)
     args = parser.parse_args()
     layout = args.layout
-    if layout in (PACKED_SSA, PLAIN_SSA, WIDE, COMBINED, READONLY16, READONLY16_PACKED,
-                  READONLY16_CONFLICT, ORPHANS4, ORPHANS16, ORPHANS_CONFLICT, FSYNC4, FSYNC16, FSYNC_BAD):
+    if layout == CLAIMS16:
+        configure_geometry(512 * MIB, 63)
+    elif layout in (PACKED_SSA, PLAIN_SSA, WIDE, COMBINED, READONLY16, READONLY16_PACKED,
+                    READONLY16_CONFLICT, ORPHANS4, ORPHANS16, ORPHANS_CONFLICT, FSYNC4, FSYNC16, FSYNC_BAD,
+                    CLAIMS4, CLAIMS_CONFLICT):
         # The larger fixtures require 63 sectors per track under the VHD CHS rules.
         configure_geometry(256 * MIB, 63)
     else:

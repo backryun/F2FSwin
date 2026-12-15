@@ -8,11 +8,12 @@
 
 /* Heap sort keeps stack use constant. Chronological indices break ties
  * so records for one inode or nid stay in their original log order. */
-enum order { ORPHAN_ID, LOG_INODE, LOG_NID, LOG_POSITION };
+enum order { ORPHAN_ID, LOG_INODE, LOG_NID, LOG_POSITION, DATA_BLOCK };
 
 static int before(const F2_VOLUME *v, enum order key, uint32_t a, uint32_t b)
 {
     if (key == ORPHAN_ID) return a < b;
+    if (key == DATA_BLOCK) return v->runs[a].first < v->runs[b].first;
     const F2_LOG_NODE *x = &v->log[a], *y = &v->log[b];
     if (key == LOG_NID) {
         if (x->nid != y->nid) return x->nid < y->nid;
@@ -336,9 +337,19 @@ static int select_log(F2_VOLUME *v)
     return F2_OK;
 }
 
-/* Accept a new segment only if the checkpoint treated it as entirely
- * free. Never let a data claim overlap a node segment, even its tail. */
-static int claim_log_data(F2_VOLUME *v, const F2_LOG_NODE *r, uint32_t block, uint32_t slot)
+/* Bound the nonpaged allocation for a maximally fragmented log. One
+ * entry covers consecutive physical blocks in consecutive slots of a
+ * single node. A hole, a checkpoint block or a new node ends the run. */
+#define RUN_BYTES_LIMIT (4u * 1024u * 1024u)
+#define RUN_BYTES ((uint32_t)(sizeof(F2_DATA_RUN) + sizeof(uint32_t)))
+
+typedef struct {
+    F2_GROW grow;
+    uint32_t count, capacity;
+} RUN_BUILDER;
+
+static int claim_log_data(F2_VOLUME *v, const F2_LOG_NODE *r, uint32_t block,
+                          uint32_t slot, RUN_BUILDER *builder)
 {
     if (!block || block == UINT32_MAX) return F2_OK;
     if (!is_main(v, block)) return F2_BAD;
@@ -353,33 +364,71 @@ static int claim_log_data(F2_VOLUME *v, const F2_LOG_NODE *r, uint32_t block, ui
         if (r->created || type >= DATA_SUMMARIES) return F2_BAD;
         return check_data_owner(v, block, r->nid, slot, r->version);
     }
-    F2_RECOVERY *view = &v->recovery;
-    uint32_t *claim = recovery_owner(v, block);
-    if (!claim) {
-        int active = 0;
-        for (unsigned i = 0; i < DATA_SUMMARIES; ++i) {
-            if (view->node_segment[i] == segment) return F2_BAD;
-            if (v->current_data[i].segment == segment) {
-                if (type != i) return F2_BAD;
-                active = 1;
-            }
+    int active = 0;
+    for (unsigned i = 0; i < DATA_SUMMARIES; ++i) {
+        if (v->recovery.node_segment[i] == segment) return F2_BAD;
+        if (v->current_data[i].segment == segment) {
+            if (type != i || bit < v->current_data[i].entry_count) return F2_BAD;
+            active = 1;
         }
-        if (!active) {
-            if (le16(sit) & SIT_COUNT_MASK) return F2_UNSUPPORTED;
-            for (uint32_t j = 0; j < view->count; ++j)
-                if ((v->log[j].block - v->main_blk) / BLOCKS_PER_SEGMENT == segment)
-                    return F2_BAD;
-        }
-        if (view->data_count == F2_LOG_DATA_SEGMENTS) return F2_UNSUPPORTED;
-        view->data_segment[view->data_count] = segment;
-        claim = &view->owner[view->data_count++][bit];
     }
-    for (unsigned i = 0; i < DATA_SUMMARIES; ++i)
-        if (v->current_data[i].segment == segment && bit < v->current_data[i].entry_count)
-            return F2_BAD;
-    if (*claim) return F2_BAD;
+    if (!active && (le16(sit) & SIT_COUNT_MASK)) return F2_UNSUPPORTED;
+
     uint32_t index = (uint32_t)(r - v->log);
-    *claim = ((index + 1) << 16) | slot;
+    uint32_t owner = ((index + 1) << 16) | slot;
+    if (builder->count) {
+        F2_DATA_RUN *prev = &v->runs[builder->count - 1];
+        if (prev->last + 1 == block && (prev->owner >> 16) == index + 1 &&
+            (prev->owner & 0xffffu) + (prev->last - prev->first) + 1 == slot) {
+            prev->last = block;
+            return F2_OK;
+        }
+    }
+    if (builder->count == builder->capacity) {
+        if (builder->capacity == RUN_BYTES_LIMIT / RUN_BYTES) return F2_UNSUPPORTED;
+        uint32_t capacity = builder->capacity ? builder->capacity * 2 : 16;
+        if (capacity > RUN_BYTES_LIMIT / RUN_BYTES) capacity = RUN_BYTES_LIMIT / RUN_BYTES;
+        uint32_t used = builder->count * (uint32_t)sizeof(*v->runs);
+        F2_DATA_RUN *runs = builder->grow(v->context, v->runs, used, capacity * RUN_BYTES);
+        if (!runs) return F2_NO_MEMORY;
+        v->runs = runs;
+        builder->capacity = capacity;
+    }
+    F2_DATA_RUN *next = &v->runs[builder->count++];
+    next->first = next->last = block;
+    next->owner = owner;
+    return F2_OK;
+}
+
+/* Reject any overlap before directory replay or file reads can consult
+ * the index. An entire segment used for logged nodes is off limits,
+ * including empty slots before or after those nodes. */
+static int index_runs(F2_VOLUME *v, uint32_t count)
+{
+    if (!count) return F2_OK;
+    uint32_t *order = (uint32_t *)(v->runs + count);
+    for (uint32_t i = 0; i < count; ++i) order[i] = i;
+    sort_index(v, DATA_BLOCK, order, count);
+    for (uint32_t i = 1; i < count; ++i)
+        if (v->runs[order[i - 1]].last >= v->runs[order[i]].first) return F2_BAD;
+
+    uint32_t previous = UINT32_MAX;
+    for (uint32_t i = 0; i < v->recovery.count; ++i) {
+        uint32_t segment = (v->log[i].block - v->main_blk) / BLOCKS_PER_SEGMENT;
+        if (segment == previous) continue;
+        previous = segment;
+        uint32_t first = v->main_blk + segment * BLOCKS_PER_SEGMENT;
+        uint32_t lo = 0, hi = count;
+        while (lo < hi) {
+            uint32_t mid = lo + (hi - lo) / 2;
+            if (v->runs[order[mid]].last < first) lo = mid + 1;
+            else hi = mid;
+        }
+        if (lo < count && v->runs[order[lo]].first <= first + (BLOCKS_PER_SEGMENT - 1))
+            return F2_BAD;
+    }
+    v->by_block = order;
+    v->recovery.run_count = count;
     return F2_OK;
 }
 
@@ -463,7 +512,7 @@ static int validate_new_root(F2_VOLUME *v, uint32_t ino, unsigned slot, uint32_t
     return found ? F2_OK : F2_BAD;
 }
 
-static int validate_log_node(F2_VOLUME *v, F2_LOG_NODE *r)
+static int validate_log_node(F2_VOLUME *v, F2_LOG_NODE *r, RUN_BUILDER *builder)
 {
     F2_NODE inode;
     int status = f2_inode(v, r->ino, &inode);
@@ -515,7 +564,7 @@ static int validate_log_node(F2_VOLUME *v, F2_LOG_NODE *r)
         uint32_t address = le32(p + 4 * i);
         if (address && (first + i) * v->block_size >= inode.size)
             return F2_UNSUPPORTED;
-        status = claim_log_data(v, r, address, i);
+        status = claim_log_data(v, r, address, i, builder);
         if (status != F2_OK) return status;
     }
     return F2_OK;
@@ -600,12 +649,15 @@ static int recover_view(F2_VOLUME *v, const uint8_t *head, F2_GROW grow)
     if (!v->recovery.count) return F2_OK;
     status = select_log(v);
     if (status != F2_OK) return status;
+    RUN_BUILDER builder = {grow, 0, 0};
     for (uint32_t i = 0; i < v->recovery.count; ++i) {
         F2_LOG_NODE *r = &v->log[i];
         if (!r->selected) continue;
-        status = validate_log_node(v, r);
+        status = validate_log_node(v, r, &builder);
         if (status != F2_OK) return status;
     }
+    status = index_runs(v, builder.count);
+    if (status != F2_OK) return status;
     uint32_t budget = RECOVERY_DIR_LIMIT;
     for (uint32_t i = 0; i < v->recovery.count; ++i) {
         F2_LOG_NODE *r = &v->log[i];

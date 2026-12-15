@@ -125,7 +125,7 @@ def check_limit(lib, raw, chain):
     print("PASS 768 and 769 records across three segments.")
 
 
-def check_data_limit(lib, raw, chain):
+def check_data_segments(lib, raw, chain):
     # The last loop.bin update and both sparse files already use segment
     # 5. Add nine distinct empty segments in the hole before block 4100.
     image = Image(raw)
@@ -136,9 +136,14 @@ def check_data_limit(lib, raw, chain):
     with opened(lib, image) as vol:
         compare(vol, True)
     image.mutate(leaf * BLOCK_SIZE + 4 * 9, struct.pack("<I", 4096 + 39 * 512))
-    with opened(lib, image, UNSUPPORTED):
+    with opened(lib, image) as vol:
+        compare(vol, True)
+    # An address in the unused suffix of the second node segment must
+    # still be rejected, even after ten unrelated segments were added.
+    image.mutate(leaf * BLOCK_SIZE + 4 * 10, struct.pack("<I", 6655))
+    with opened(lib, image, BAD):
         pass
-    print("PASS ten replay data segments and refusal at eleven.")
+    print("PASS ten and eleven replay data segments and rejection of a log segment tail.")
 
 
 if __name__ == "__main__":
@@ -153,5 +158,5 @@ if __name__ == "__main__":
     check_paths(dll, data, blocks)
     check_rejection(dll, data, blocks)
     check_limit(dll, data, blocks)
-    check_data_limit(dll, data, blocks)
+    check_data_segments(dll, data, blocks)
     assert hashlib.sha256(data).hexdigest() == digest

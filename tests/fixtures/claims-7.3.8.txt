@@ -1,0 +1,63 @@
+SPDX-License-Identifier: GPL-3.0-only
+
+Post-checkpoint data ownership on Linux 7.3.8
+
+Both images use 512-byte sectors, 512 blocks per segment, feature mask
+0x968 and checkpoint flags 0x44. The selected checkpoint starts at block
+1024 and the main area at 4096. Each image has 6,147 new data blocks in
+14 distinct segments. Physical ranges below include both endpoints.
+
+Block  Size     Guest kernel              Log blocks    bulk.bin in file order
+4096   256 MiB  7.3.8-0-virt x86_64       4610..4617    34304..34815, 6144..11776
+16384  512 MiB  7.3.8+deb14-arm64-16k     4610..4612    17920..18431, 6144..10751, 11264..12288
+
+The helper writes two blocks to keep.bin (steps 9000 and 9001), writes
+one to bulk.bin (8000), fsyncs both files and calls syncfs. It replaces
+bulk.bin with steps 0 through 6144, fsyncs it, then creates and fsyncs
+tail.bin (7000 and 7001, physical blocks 5637 and 5638). The guest resets
+without unmounting. Each block starts with eight ASCII decimal digits
+and a NUL. The remaining bytes equal 65 + (step mod 26).
+
+A read-only boot with ro,norecovery sees the checkpoint files only.
+A writable Linux boot recovers a separate copy. The original reset
+images remain unchanged throughout both comparison boots.
+
+SHA-256 of uncompressed reset images
+
+225f556364ca3905401c52b435ebbb74d03e370545a03c4583535a3e875c04e4  claims-4096-7.3.8.img
+1a46554b49f4a70a4b5011982f86e8c8211c3f84da5b785e03a1a6c694c270de  claims-16384-7.3.8.img
+
+SHA-256 of Linux file data, 4096-byte blocks
+
+06c316c90098a796e539ffb5b60b841a82e9e3b9dfe4950fcbef343eee9f4d02  bulk.bin before replay
+9cbb7764c15d5383103a9245e6ee9ff1eb867bb623cac2bb71896028323f8bad  bulk.bin after replay
+e55f88c50f4b297df86553bb5ce1154bd5ee8b0a14459e371c8667e64fb60bac  keep.bin both boots
+7df6e665047293a9427f2cfe0b728f4462c9ce13854970eece5087588ac07fc0  tail.bin after replay
+
+SHA-256 of Linux file data, 16384-byte blocks
+
+ce341d11518a278fcd7c6d9eb3739e903ac2801a62b80919f5a233eca779a38c  bulk.bin before replay
+b4ec724d3c927dc6dfa36aa3e21c5383f9371bf38881e9521598f09018ad4c43  bulk.bin after replay
+f670d5b27d376ea8797fa00110f49d34cd77a405250b74dfcafa998c1a6b7470  keep.bin both boots
+4b70b585952926937af5dea0d12e432915ecef659f8d7e37b9bb937b59120da8  tail.bin after replay
+
+Reproduction
+
+Use the QEMU runtimes described in orphans-7.3.8.txt. Compile
+native/tests/claim_data.c as a static Linux executable for each guest.
+For each block size, use a fresh regular file of the size shown above
+and f2fs-tools 1.17.0. From the repository root run the following
+commands with b, qemu_system, qemu_share, runtime and helper set for
+that guest.
+
+  mkfs.f2fs -f -t 0 -b "$b" -l "CLAIMS-$b" \
+    -O extra_attr,inode_checksum,sb_checksum,inode_crtime,flexible_inline_xattr \
+    "base-$b.img"
+  uv run --no-sync -- python -I native/tests/make_orphan_fixture.py \
+    --claims --base "base-$b.img" --qemu "$qemu_system" \
+    --share "$qemu_share" --runtime "$runtime" --helper "$helper" \
+    --work "claims-$b"
+
+Timestamps and UUIDs vary. The Hyper-V conflict case modifies only a
+copy of the 4 KiB fixture. It replaces block 11776 in slot 190 of node
+block 4616 with block 34304, already claimed by slot 0 of inode 5.

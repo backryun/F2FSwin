@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Create a Linux 7.3.8 crash image and compare two independent boots.
 
-Use a fresh 256 MiB base image and a static hold_orphans.c or long_fsync.c
-for each guest. See tests/fixtures/{orphans,fsync}-7.3.8.txt.
+Use a fresh base image and a static Linux helper for each guest.
+See tests/fixtures/{orphans,fsync,claims}-7.3.8.txt.
 """
 
 import argparse
@@ -49,8 +49,21 @@ $bb mkdir -p /mnt/f2fs
     return runtime / "Image", files, setup
 
 
-def update(step):
-    return f"{step:08d}".encode() + b"\0" + bytes([65 + step % 26]) * (4096 - 9)
+def update(step, size=4096):
+    return f"{step:08d}".encode() + b"\0" + bytes([65 + step % 26]) * (size - 9)
+
+
+def claims_hashes(block, replayed):
+    files = {"keep.bin": (9000, 2), "bulk.bin": (8000, 1)}
+    if replayed:
+        files.update({"bulk.bin": (0, 6145), "tail.bin": (7000, 2)})
+    hashes = {}
+    for name, (first, count) in files.items():
+        sha = hashlib.sha256()
+        for step in range(first, first + count):
+            sha.update(update(step, block))
+        hashes[name] = sha.hexdigest()
+    return hashes
 
 
 def fsync_files(replayed):
@@ -70,11 +83,12 @@ def generate(args):
         raise ValueError("Unexpected F2FS block size")
     block = 1 << bits
     wide = block == 16384
-    label = "FSYNC" if args.long_fsync else "ORPHAN"
-    if (args.base.stat().st_size != 256 << 20 or
+    label = "CLAIMS" if args.claims else "FSYNC" if args.long_fsync else "ORPHAN"
+    size = (512 if args.claims and wide else 256) << 20
+    if (args.base.stat().st_size != size or
             not sb[124:188].startswith(f"{label}-{block}\0".encode("utf-16le"))):
         raise ValueError("Expected a freshly formatted test image")
-    stem = f"{'fsync' if args.long_fsync else 'orphans'}-{block}-7.3.8"
+    stem = f"{label.lower() if label != 'ORPHAN' else 'orphans'}-{block}-7.3.8"
     image = work / f"{stem}.img"
     shutil.copyfile(args.base, image)
     kernel, files, setup = runtime_files(args.runtime.resolve(), work, wide)
@@ -83,7 +97,7 @@ def generate(args):
 
     def boot(stage, disk, script, readonly=False, extra=None):
         initramfs(work / "boot.gz", files | (extra or {}), setup + f"""
-test "$($bb cat /sys/class/block/vda/size)" = 524288
+test "$($bb cat /sys/class/block/vda/size)" = {size // 512}
 test "$($bb cat /sys/class/block/vda/ro)" = {int(readonly)}
 test ! -e /dev/vdb
 """ + script)
@@ -109,10 +123,11 @@ echo b >/proc/sysrq-trigger
 $bb mount -t f2fs -o rw,mode=lfs,background_gc=off /dev/vda /mnt/f2fs
 cd /mnt/f2fs
 """
-    if args.long_fsync:
+    if args.long_fsync or args.claims:
         log = boot("write", image, prepare + """
 /long || $bb poweroff -f
 echo 'RESET NOW'
+$bb usleep 100000
 echo b >/proc/sysrq-trigger
 """, extra={"long": (EXEC, args.helper.read_bytes())})
     else:
@@ -141,15 +156,15 @@ $bb umount /mnt/f2fs
 echo READ-COMPLETE
 $bb poweroff -f
 """, readonly)
-        if args.long_fsync:
-            expected = fsync_files(not readonly)
+        if args.claims:
+            expected = claims_hashes(block, not readonly)
         else:
-            expected = {"keep.txt": KEEP}
-            if not readonly:
-                expected["added.txt"] = AFTER
+            files_at_boot = fsync_files(not readonly) if args.long_fsync else {"keep.txt": KEEP}
+            if not readonly and not args.long_fsync:
+                files_at_boot["added.txt"] = AFTER
+            expected = {name: hashlib.sha256(data).hexdigest() for name, data in files_at_boot.items()}
         hashes = {name: sha for sha, name in re.findall(r"^([a-f0-9]{64})  (.+)$", log, re.M)}
-        if ("READ-COMPLETE" not in log or digest(image) != original or
-                hashes != {name: hashlib.sha256(data).hexdigest() for name, data in expected.items()}):
+        if "READ-COMPLETE" not in log or digest(image) != original or hashes != expected:
             raise RuntimeError(f"Unexpected {stage} result in {work}")
         print(block, stage, hashes, flush=True)
     with image.open("rb") as src, lzma.open(work / f"{stem}.img.xz", "xb", preset=1) as dst:
@@ -159,7 +174,9 @@ $bb poweroff -f
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--long-fsync", action="store_true", help="Use the long_fsync.c helper")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--long-fsync", action="store_true", help="Use the long_fsync.c helper")
+    mode.add_argument("--claims", action="store_true", help="Use the claim_data.c helper")
     for option in ("qemu", "share", "runtime", "base", "helper", "work"):
         parser.add_argument("--" + option, type=Path, required=True)
     generate(parser.parse_args())

@@ -736,6 +736,8 @@ int f2_same_recovery(const F2_VOLUME *a, const F2_VOLUME *b)
         return 0;
     if (a->recovery.count && memcmp(a->log, b->log, a->recovery.count * sizeof(*a->log)))
         return 0;
+    if (a->recovery.run_count && memcmp(a->runs, b->runs, a->recovery.run_count * sizeof(*a->runs)))
+        return 0;
     return !a->recovery.orphan_count ||
         memcmp(a->orphans, b->orphans, a->recovery.orphan_count * sizeof(uint32_t)) == 0;
 }
@@ -769,15 +771,17 @@ static const F2_LOG_NODE *replayed(const F2_VOLUME *v, uint32_t nid)
 
 /* A free slot at checkpoint time can only belong to the single validated
  * log record and address index that claimed it during replay. */
-static uint32_t *recovery_owner(F2_VOLUME *v, uint32_t address)
+static uint32_t recovery_owner(const F2_VOLUME *v, uint32_t address)
 {
-    if (!v->recovery.count || !is_main(v, address)) return NULL;
-    uint32_t relative = address - v->main_blk;
-    for (uint32_t i = 0; i < v->recovery.data_count; ++i) {
-        if (v->recovery.data_segment[i] == relative / BLOCKS_PER_SEGMENT)
-            return &v->recovery.owner[i][relative % BLOCKS_PER_SEGMENT];
+    uint32_t lo = 0, hi = v->recovery.run_count;
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2;
+        const F2_DATA_RUN *run = &v->runs[v->by_block[mid]];
+        if (address < run->first) hi = mid;
+        else if (address > run->last) lo = mid + 1;
+        else return run->owner + (address - run->first);
     }
-    return NULL;
+    return 0;
 }
 
 static int map_node(F2_VOLUME *v, uint32_t nid, uint32_t owner, uint32_t node_offset,
@@ -1343,11 +1347,11 @@ static int address_for_page(F2_VOLUME *v, const F2_NODE *node, uint8_t inode_ver
         return F2_OK;
     }
     if (block != 0) {
-        uint32_t *claim = recovery_owner(v, block);
-        if (claim && *claim) {
-            const F2_LOG_NODE *r = &v->log[(*claim >> 16) - 1];
+        uint32_t claim = recovery_owner(v, block);
+        if (claim) {
+            const F2_LOG_NODE *r = &v->log[(claim >> 16) - 1];
             if (r->nid != parent_nid || r->ino != node->ino ||
-                (*claim & 0xffffu) != parent_offset || r->version != parent_version)
+                (claim & 0xffffu) != parent_offset || r->version != parent_version)
                 return F2_BAD;
             *address = block;
             return F2_OK;

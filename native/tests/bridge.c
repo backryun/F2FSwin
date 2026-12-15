@@ -62,6 +62,11 @@ TEST_API uint32_t replay_count(const F2_VOLUME *volume)
     return volume->recovery.count;
 }
 
+TEST_API uint32_t replay_runs(const F2_VOLUME *volume)
+{
+    return volume->recovery.run_count;
+}
+
 TEST_API const uint32_t *orphan_index(const F2_VOLUME *volume, uint32_t *count)
 {
     *count = volume->recovery.orphan_count;
@@ -78,10 +83,15 @@ TEST_API int mount_image(F2_VOLUME *volume, F2_READ_BLOCK read_block, uint64_t b
     TEST_VOLUME *v = (TEST_VOLUME *)volume;
     free(volume->orphans);
     free(volume->log);
+    free(volume->runs);
     int status = f2_mount(volume, read_block, v, bytes, reserve_test, &v->scratch, grow_recovery);
     if (status != F2_OK) {
         free(volume->orphans);
         free(volume->log);
+        free(volume->runs);
+        volume->runs = NULL;
+        volume->by_block = NULL;
+        volume->recovery.run_count = 0;
         volume->orphans = NULL;
         volume->log = NULL;
         volume->by_nid = volume->by_path = volume->by_name = NULL;
@@ -114,6 +124,7 @@ TEST_API void delete_volume(F2_VOLUME *volume)
     if (volume) {
         free(volume->orphans);
         free(volume->log);
+        free(volume->runs);
         for (unsigned i = 0; i < F2_WORK_COUNT; ++i)
             free(((TEST_VOLUME *)volume)->buffer[i]);
     }

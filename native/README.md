@@ -99,9 +99,21 @@ the original record order for directory entries and media verification.
 The [Linux reset images](../tests/fixtures/fsync-7.3.8.txt) each have
 1,052 records spanning three node segments.
 
-Each data block claim stores a one-based, 16-bit log index. A chain
-longer than 65,535 records fails the mount, including superseded and
-uncommitted records. New data blocks can span up to ten data segments.
+Consecutive slots in one logged node that point to consecutive new
+blocks share one ownership record, even across segment boundaries.
+The driver checks each block against the checkpoint, sorts the ranges
+by physical address and rejects overlaps and collisions with node
+segments before exposing any file. Reads look up the range and verify
+the node, version and exact slot. The [Linux images](../tests/fixtures/claims-7.3.8.txt)
+exercise 6,147 new blocks across 14 data segments.
+
+The range index grows to at most 4 MiB per allocation, including the
+sort order (262,144 ranges). Growth briefly retains the old allocation.
+During media verification the candidate and live volume each have
+their own index. Each range stores a one-based, 16-bit log index.
+A chain longer than 65,535 records fails the mount, including superseded
+and uncommitted records.
+
 The orphan list must fit in the checkpoint pack. Name checks
 are limited to 4,096 directory scan steps in total and parents up to
 256 blocks. If a required update cannot be represented, mounting fails.

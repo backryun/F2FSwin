@@ -240,6 +240,10 @@ static VOID FreeRecovery(F2_VOLUME *fs)
 {
     if (fs->orphans) ExFreePoolWithTag(fs->orphans, F2_TAG);
     if (fs->log) ExFreePoolWithTag(fs->log, F2_TAG);
+    if (fs->runs) ExFreePoolWithTag(fs->runs, F2_TAG);
+    fs->runs = NULL;
+    fs->by_block = NULL;
+    fs->recovery.run_count = 0;
     fs->orphans = NULL;
     fs->log = NULL;
     fs->by_nid = fs->by_path = fs->by_name = NULL;
@@ -432,6 +436,7 @@ NTSTATUS F2Verify(F2_VCB *v, PVPB vpb)
             RtlCopyMemory(&v->Fs, check, sizeof(*check));
             check->orphans = NULL; /* Ownership passed to the live volume. */
             check->log = NULL;
+            check->runs = NULL;
             KIRQL saved;
             IoAcquireVpbSpinLock(&saved);
             if (vpb->RealDevice->Vpb == vpb && !FlagOn(vpb->Flags, VPB_REMOVE_PENDING))
