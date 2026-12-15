@@ -8,11 +8,13 @@
 
 DECLSPEC_IMPORT BOOLEAN NTAPI RtlIsNameInUnUpcasedExpression(PUNICODE_STRING, PUNICODE_STRING, BOOLEAN, PWCH);
 static SIZE_T allocations;
+static ULONG failAllocation;
 
 static PVOID NTAPI Alloc(POOL_FLAGS flags, SIZE_T size, ULONG tag)
 {
     UNREFERENCED_PARAMETER(flags);
     Check(tag == F2_TAG);
+    if (failAllocation && !--failAllocation) return NULL;
     ++allocations;
     return calloc(1, size);
 }
@@ -436,7 +438,7 @@ static void Attributes(void)
 
     Check(F2QueryVolume(&volume, FileFsAttributeInformation, output, sizeof(output), &written) == STATUS_SUCCESS);
     CheckName(L"F2FS", fs->FileSystemName, fs->FileSystemNameLength);
-    ULONG required = FILE_READ_ONLY_VOLUME | FILE_CASE_SENSITIVE_SEARCH |
+    ULONG required = FILE_READ_ONLY_VOLUME | FILE_CASE_SENSITIVE_SEARCH | FILE_SUPPORTS_OPEN_BY_FILE_ID |
                      FILE_SUPPORTS_HARD_LINKS | FILE_SUPPORTS_REPARSE_POINTS | FILE_SUPPORTS_EXTENDED_ATTRIBUTES;
     Check((fs->FileSystemAttributes & required) == required);
     Check((fs->FileSystemAttributes & FILE_PERSISTENT_ACLS) == 0);
@@ -565,12 +567,91 @@ static void UnresolvedReparse(PCWSTR name)
     Check(allocations == 0);
 }
 
+static void HardLinks(void)
+{
+    F2_FCB target = {0};
+    F2_CCB link = {0};
+    link.Fcb = &target;
+    Check(f2_inode(&volume.Fs, LINK_DATA, &target.Node) == F2_OK);
+    PFILE_LINKS_INFORMATION info = (PFILE_LINKS_INFORMATION)output;
+    for (ULONG size = 1; size <= 129; ++size) {
+        memset(output, 0xAA, sizeof(output));
+        NTSTATUS status = F2QueryFile(&volume, &link, &file, FileHardLinkInformation, output, size, &written);
+        if (size < 8) {
+            Check(status == STATUS_INFO_LENGTH_MISMATCH && !written);
+            continue;
+        }
+        ULONG count = (size - 8) / 40;
+        Check(status == (size < 128 ? STATUS_BUFFER_OVERFLOW : STATUS_SUCCESS));
+        Check(info->BytesNeeded == 128 && info->EntriesReturned == count && written == 8 + 40 * count);
+        for (ULONG i = 0; i < count; ++i) {
+            PFILE_LINK_ENTRY_INFORMATION row = (PFILE_LINK_ENTRY_INFORMATION)(output + 8 + 40 * i);
+            Check(row->ParentFileId == (i == 2 ? LINK_SUB : LINK_ROOT));
+            Check(row->NextEntryOffset == (i + 1 == count ? 0u : 40u));
+            CheckName(i == 0 ? L"Data.bin" : i == 1 ? L"Alias.bin" : L"Hard.bin",
+                      row->FileName, row->FileNameLength * sizeof(WCHAR));
+            Check(!output[8 + 40 * i + 4] && !output[8 + 40 * i + 39]);
+        }
+        Check(output[written] == 0xAA);
+    }
+    Check(F2QueryFile(&volume, &link, &file, FileHardLinkFullIdInformation, output, 136, &written) == STATUS_SUCCESS);
+    Check(info->BytesNeeded == 136 && info->EntriesReturned == 3 && written == 136);
+    PFILE_LINK_ENTRY_FULL_ID_INFORMATION last = (PFILE_LINK_ENTRY_FULL_ID_INFORMATION)(output + 96);
+    ULONG id[4] = {LINK_SUB};
+    Check(!memcmp(id, &last->ParentFileId, sizeof(id)) && !last->NextEntryOffset);
+    CheckName(L"Hard.bin", last->FileName, last->FileNameLength * sizeof(WCHAR));
+    target.Node.links++;
+    Check(F2QueryFile(&volume, &link, &file, FileHardLinkInformation, output, 128, &written) ==
+          STATUS_FILE_CORRUPT_ERROR && !written);
+    Check(f2_inode(&volume.Fs, FOLD_STREET, &target.Node) == F2_OK);
+    Check(F2QueryFile(&volume, &link, &file, FileHardLinkInformation, output, 128, &written) == STATUS_SUCCESS);
+    Check(info->EntriesReturned == 1 && info->Entry.ParentFileId == FOLD_DIR);
+    CheckName(L"Stra\u00DFe.txt", info->Entry.FileName, info->Entry.FileNameLength * sizeof(WCHAR));
+    FILE_OBJECT object = {0};
+    IO_STACK_LOCATION stack = {0};
+    F2_CCB resolved = {0};
+    F2_NODE node;
+    stack.FileObject = &object;
+    stack.Parameters.Create.Options = FILE_OPEN_BY_FILE_ID;
+    object.FileName.Buffer = (PWCHAR)id;
+    object.FileName.Length = object.FileName.MaximumLength = sizeof(id);
+    Check(F2Resolve(&volume, &stack, &resolved, &node) == STATUS_SUCCESS && node.ino == LINK_SUB);
+    CheckName(L"\\Sub", resolved.Name.Buffer, resolved.Name.Length);
+    ReleasePath(&resolved);
+    RtlZeroMemory(&resolved, sizeof(resolved));
+    id[3] = 1;
+    Check(F2Resolve(&volume, &stack, &resolved, &node) == STATUS_INVALID_PARAMETER);
+    object.FileName.Length = 8;
+    id[0] = LINK_ROOT;
+    Check(F2Resolve(&volume, &stack, &resolved, &node) == STATUS_SUCCESS && node.ino == LINK_ROOT);
+    CheckName(L"\\", resolved.Name.Buffer, resolved.Name.Length);
+    ReleasePath(&resolved);
+    RtlZeroMemory(&resolved, sizeof(resolved));
+    id[0] = LINK_CHILD;
+    for (ULONG i = 1; i <= 2; ++i) {
+        failAllocation = i;
+        Check(F2Resolve(&volume, &stack, &resolved, &node) == STATUS_INSUFFICIENT_RESOURCES);
+    }
+    Check(F2Resolve(&volume, &stack, &resolved, &node) == STATUS_SUCCESS && node.ino == LINK_CHILD);
+    CheckName(L"\\Sub\\Nested\\Child", resolved.Name.Buffer, resolved.Name.Length);
+    ReleasePath(&resolved);
+    RtlZeroMemory(&resolved, sizeof(resolved));
+    id[0] = 20;
+    Check(F2Resolve(&volume, &stack, &resolved, &node) == STATUS_NOT_SUPPORTED);
+    id[0] = 10000;
+    Check(F2Resolve(&volume, &stack, &resolved, &node) == STATUS_OBJECT_NAME_NOT_FOUND);
+    object.FileName.Length = 6;
+    Check(F2Resolve(&volume, &stack, &resolved, &node) == STATUS_INVALID_PARAMETER);
+    puts("PASS hard link records, parent IDs, short buffers, Unicode, open by ID and allocation failures.");
+}
+
 static void Paths(void)
 {
     static VPB testVpb;
     TestLinks = TRUE;
     Check(f2_inode(&volume.Fs, LINK_ROOT, &volume.Fs.root) == F2_OK);
     volume.Vpb = &testVpb;
+    HardLinks();
     CheckPath(L"\\", L"\\", LINK_ROOT, F2_DIR, 3);
     CheckPath(L"\\alias.bin", L"\\Alias.bin", LINK_DATA, F2_FILE, 3);
     CheckPath(L"\\Sub\\Hard.bin", L"\\Sub\\Hard.bin", LINK_DATA, F2_FILE, 3);

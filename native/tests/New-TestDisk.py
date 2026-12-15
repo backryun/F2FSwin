@@ -244,6 +244,16 @@ PACKED_SSA = DiskLayout(
     UUID("f6a4eebe-28f0-4304-a22a-c483e31a4a8a"),
     GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
 )
+PLAIN_SSA = DiskLayout(
+    "plain-ssa",
+    Fixture(FIXTURES / "plain-ssa.img.gz",
+            "778dac9d86a49d27d3d5e326df0d9dc0f9a8f178972038e827c6c455d49e7dd0",
+            "F2FS Plain SSA"),
+    UUID("0efaabd5-99a5-4cc8-85e4-d9da7b8b4681"),
+    UUID("59d70a73-6951-433c-9d7f-ab6effa163c6"),
+    UUID("8a9b61eb-ff3b-488b-a7c2-cd2f95cfe238"),
+    GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
+)
 WIDE = DiskLayout(
     "wide-7.3.8",
     Fixture(FIXTURES / "wide-7.3.8.img.gz",
@@ -528,6 +538,8 @@ def main():
                          help="Create a Linux 7.3.8 test disk with the F2FS read-only layout.")
     options.add_argument("--packed-ssa", dest="layout", action="store_const", const=PACKED_SSA,
                          help="Create a 256 MiB F2FS packed SSA test partition with 16 KiB blocks.")
+    options.add_argument("--plain-ssa", dest="layout", action="store_const", const=PLAIN_SSA,
+                         help="Create a 256 MiB F2FS ordinary SSA test partition with 16 KiB blocks.")
     options.add_argument("--wide", dest="layout", action="store_const", const=WIDE,
                          help="Create a 16 KiB F2FS volume with compressed and fs-verity files.")
     options.add_argument("--combined", dest="layout", action="store_const", const=COMBINED,
@@ -559,7 +571,7 @@ def main():
     parser.set_defaults(layout=READ_ONLY)
     args = parser.parse_args()
     layout = args.layout
-    if layout in (PACKED_SSA, WIDE, COMBINED):
+    if layout in (PACKED_SSA, PLAIN_SSA, WIDE, COMBINED):
         # The larger fixtures require 63 sectors per track under the VHD CHS rules.
         configure_geometry(256 * MIB, 63)
     else:

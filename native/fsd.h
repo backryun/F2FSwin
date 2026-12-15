@@ -85,6 +85,8 @@ VOID F2Detach(F2_VCB *v);
 VOID F2ScheduleRetirement(F2_VCB *v);
 NTSTATUS F2Open(F2_VCB *v, PIO_STACK_LOCATION stack);
 NTSTATUS F2Resolve(F2_VCB *v, PIO_STACK_LOCATION sp, F2_CCB *c, F2_NODE *node);
+NTSTATUS F2OpenId(F2_VCB *v, PCUNICODE_STRING id, F2_CCB *c, F2_NODE *node);
+NTSTATUS F2QueryLinks(F2_VCB *v, const F2_NODE *node, BOOLEAN full, PVOID buffer, ULONG size, PULONG_PTR written);
 NTSTATUS F2LinkDirectory(F2_VCB *v, const F2_CCB *parent, const F2_NODE *link, BOOLEAN *directory);
 NTSTATUS F2NameKey(const F2_VCB *v, PCUNICODE_STRING name, F2_NAME_KEY *key);
 BOOLEAN F2MatchesKey(const F2_NAME_KEY *key, PCUNICODE_STRING name);

@@ -1,13 +1,19 @@
 # SPDX-License-Identifier: GPL-3.0-only
 [CmdletBinding()]
-param([Parameter(Mandatory)][guid]$VMId, [string]$Letter = 'T')
+param([Parameter(Mandatory)][guid]$VMId, [string]$Letter = 'T', [switch]$Plain)
 
 Set-StrictMode -Version 2
 $ErrorActionPreference = 'Stop'
-$mount = & "$PSScriptRoot\Test-GuestMount.ps1" -VMId $VMId -Letter $Letter -PackedSsa
-if ($mount.FileSystem -cne 'F2FS' -or $mount.Label -cne 'F2FS-PACKED' -or
+if ($Plain) {
+    $mount = & "$PSScriptRoot\Test-GuestMount.ps1" -VMId $VMId -Letter $Letter -PlainSsa
+    $label = 'F2FS-PLAIN'
+} else {
+    $mount = & "$PSScriptRoot\Test-GuestMount.ps1" -VMId $VMId -Letter $Letter -PackedSsa
+    $label = 'F2FS-PACKED'
+}
+if ($mount.FileSystem -cne 'F2FS' -or $mount.Label -cne $label -or
     !$mount.PartitionReadOnly -or $mount.WriteOpenDeniedWin32 -notin 5,19) {
-    throw 'Expected the dedicated read-only F2FS packed SSA test volume with write access denied.'
+    throw "Expected the dedicated read-only $label test volume with write access denied."
 }
 
 if (-not ('F2FSwinTests.PackedVolume' -as [type])) {
@@ -68,7 +74,7 @@ foreach ($file in $files) {
 
 $bulk = $files[0]
 $bulkPath = Join-Path $mount.Root $bulk.Name
-# The first four segments have packed SSA records. Page 2048 begins a
+# The first four segments have closed SSA records. Page 2048 begins a
 # current segment whose summary comes from the checkpoint.
 $offsets = @(0, ($block - 37), (512 * $block - 37), (1024 * $block - 37),
     (1536 * $block - 37), (2048 * $block - 37), (2176 * $block - 37),
@@ -90,4 +96,4 @@ try {
 } finally {
     $stream.Dispose()
 }
-"PASS F2FS packed SSA with 16 KiB allocation units. Four hashes and sizes, $($offsets.Count) boundary or EOF reads, read-only volume flag and write denial."
+"PASS $label with 16 KiB allocation units. Four hashes and sizes, $($offsets.Count) boundary or EOF reads, read-only volume flag and write denial."

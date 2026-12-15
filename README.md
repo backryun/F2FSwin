@@ -11,7 +11,7 @@ not enforce Linux ownership, permissions or ACLs.
 ## Supported volumes
 
 F2FSwin supports single-device volumes with 512 blocks per segment.
-It reads 4 KiB blocks and [16 KiB blocks with packed SSA](native/README.md#packed-ssa).
+It reads 4 KiB and [16 KiB blocks with ordinary or packed segment summaries](native/README.md#segment-summaries).
 Unmount the volume cleanly on Linux when possible. After an unexpected
 shutdown, F2FSwin can [reconstruct some fsync updates in memory](native/README.md#read-only-recovery),
 including writes to large sparse files and recreation of a deleted file
@@ -32,7 +32,8 @@ In directories marked for casefolding (`+F`), F2FSwin uses the volume's
 Unicode 12.1 rules. For example, opening `STRASSE.TXT` can find `Straße.txt`.
 Directory listings preserve the original spelling.
 
-Hard links share a file ID. F2FSwin follows symbolic links within the
+Hard links share a file ID. Use [`fsutil hardlink list`](native/README.md#hard-links-and-symbolic-links)
+to see the paths to a file. F2FSwin follows symbolic links within the
 mounted volume. An absolute target such as `/data.bin` starts at the root
 of that volume. Link targets use exact spelling outside `+F` directories.
 

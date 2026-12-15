@@ -86,7 +86,12 @@ file unlinked before the crash and a remount that left the clean flag
 set. The [parser tests](tests/test_recovery.py) compare the file list,
 sizes and hashes with Linux recovery on a separate copy.
 
-## Packed SSA
+## Segment summaries
+
+On an [ordinary 16 KiB volume](../tests/fixtures/plain-ssa.txt), closed
+segment `s` uses block `ssa + s`. Each record reserves space for 2,048
+entries even though a segment contains 512 blocks. The journal begins
+at byte 14,336 and spans 2,043 bytes, enough for 157 NAT or 26 SIT entries.
 
 On [16 KiB volumes made with `-O packed_ssa`](../tests/fixtures/packed-ssa.txt),
 each block of the segment summary area holds four independent 4 KiB
@@ -96,17 +101,20 @@ the same flag holds one record per block.
 
 Current segments use the checkpoint. Each normal summary starts at a
 block boundary. Compact summaries can use the full 16 KiB block after
-the journals. Windows reports a 16 KiB allocation unit on this layout.
+the journals. Their entries start at byte 4,086 for ordinary 16 KiB
+summaries and byte 1,014 for packed summaries. Windows reports a 16 KiB
+allocation unit in both cases.
 The parser uses eleven caller-owned cache pages outside the device
 extension and invalidates them before media verification.
 
-16 KiB support requires packed SSA and excludes the SSA-less `ro` layout.
+The SSA-less `ro` layout is supported only on 4 KiB volumes.
 The [16 KiB Linux fixture](../tests/fixtures/wide-7.3.8.txt) includes both
 compressed files and separate files protected by fs-verity.
 A [second image](../tests/fixtures/combined-7.3.8.txt) enables
 fs-verity on those same five compressed files.
-[Parser tests](tests/test_packed.py) cover all four slots, an artificial
-compact checkpoint, backup superblock recovery and failed reads.
+[Parser tests](tests/test_packed.py) cover both record sizes, all four
+packed slots, journal limits, compact checkpoints, backup superblock
+recovery and failed reads.
 
 ## Read-only images
 
@@ -159,8 +167,20 @@ matching semantics. Encrypted directories remain unsupported.
 ## Hard links and symbolic links
 
 Hard links to the same inode share a file ID and share-access checks.
-Each handle has its own file position. Looking up every name for an inode
-with `FileHardLinkInformation` is not implemented.
+Each handle has its own file position. On the [links fixture](../tests/fixtures/links-7.3.8.txt),
+`fsutil hardlink list T:\alias.bin` returns `\data.bin`, `\alias.bin` and
+`\sub\hard.bin`. The driver returns parent directory IDs and base names in
+[`FileHardLinkInformation`](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fscc/46021e52-29b1-475c-b6d3-fe5497d23277)
+and `FileHardLinkFullIdInformation`. Windows can open a parent by ID to
+construct the volume-relative paths.
+
+The [lookup](hardlink.c) walks directories from the mounted root without
+following symbolic links. File IDs are inode numbers zero-extended to 64
+or 128 bits. Opening a regular file by ID selects the first reachable name.
+Each lookup visits at most 65,536 entries with up to 128 directories on
+the stack, including the root. Large trees can delay other volume operations.
+If the walk cannot account for all links, the query fails. A short output
+buffer reports the required size and contains only complete records.
 
 The driver reads symbolic links stored inline or in one data block. It
 resolves each target from the containing directory or, for an absolute

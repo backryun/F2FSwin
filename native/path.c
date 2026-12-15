@@ -273,6 +273,10 @@ NTSTATUS F2Resolve(F2_VCB *v, PIO_STACK_LOCATION sp, F2_CCB *c, F2_NODE *node)
         parent = relative->FsContext2;
         if (parent->Cleaned || parent->Fcb != relative->FsContext)
             return STATUS_FILE_CLOSED;
+    }
+    if (FlagOn(sp->Parameters.Create.Options, FILE_OPEN_BY_FILE_ID))
+        return F2OpenId(v, &supplied, c, node);
+    if (parent) {
         if (supplied.Length && (supplied.Buffer[0] == L'\\' || parent->Volume ||
             parent->Fcb->Node.kind != F2_DIR)) return STATUS_OBJECT_PATH_INVALID;
         base = parent->Name.Length;

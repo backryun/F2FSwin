@@ -2,6 +2,24 @@
 
 시험 결과의 SHA-256과 수치는 각 절에 명시된 당시 빌드를 기준으로 한다.
 
+## 하드 링크 경로 열거와 16 KiB 일반 SSA · 2026년 12월 15일
+
+SDK·WDK 10.0.28000.3231로 빌드한 서명 전 SYS의 SHA-256은 `17d5bedca9436fb518236b81fda8488ad6f40ed713c1946d35c71afc73ab396b`이다. Windows 11 x64 게스트에서 한 번의 부팅 동안 `f2fswin.sys`에만 Driver Verifier 표준 검사를 적용했다.
+
+1. [New-TestDisk.py](New-TestDisk.py)로 `--links`와 `--plain-ssa` VHD를 각각 만들고 시험용 복사본을 하나씩 연결했다.
+2. [Test-GuestLinks.ps1](Test-GuestLinks.ps1)을 `-VMId $VMId -Letter T`로 실행했다. `FileHardLinkInformation`에 48바이트를 주면 완전한 이름 한 개와 필요한 크기 128바이트를 반환했다. 전체 응답의 부모 ID와 이름을 확인하고 `FindFirstFileNameW`·`FindNextFileNameW`로 세 경로를 대조했다. 공유 모드, 핸들별 위치, 쓰기 거부, 심볼릭 링크와 재분석 데이터 조회도 통과했다.
+3. `fsutil hardlink list T:\alias.bin`은 `\data.bin`, `\sub\hard.bin`, `\alias.bin`을 반환했다. `fsutil file queryfileid T:\sub\hard.bin`으로 얻은 ID 4를 `fsutil file queryfilenamebyid T:\ 4`에 넣어 `T:\data.bin`을 확인했다.
+4. [Test-GuestPacked.ps1](Test-GuestPacked.ps1)을 `-VMId $VMId -Letter U -Plain`으로 실행했다. [일반 SSA 표본](../../tests/fixtures/plain-ssa.txt)에서 할당 단위 16 KiB, 파일 4개의 크기와 SHA-256, 세그먼트 경계와 파일 끝을 포함한 구간 읽기 10건, 읽기 전용 플래그와 쓰기 거부를 확인했다. ID 8로 `U:\sub\nested.txt`를 다시 찾았다.
+
+두 VHD 모두 연결 직후와 분리 직전의 누적 오류 수가 3으로 같았고 기록량은 0바이트였다. 분리 후 `--verify-copy`로 GPT, 파티션, 푸터와 전체 SHA-256을 대조했다.
+
+| VHD | 분리 후 원본과 일치한 SHA-256 |
+| --- | --- |
+| `links-7.3.8.vhd` | `0c47371c065b72fc47a72295d4473c4bf996c3066388318015a714175728ab35` |
+| `plain-ssa.vhd` | `b0f44e9cbb13a32bd179977f069f5705b7078dca61f613ef4ff35edc4a0a9a87` |
+
+시험 구간의 시스템 이벤트 41·1001·6008은 0건이었다. 재부팅 후 패키지·서비스·시험 인증서와 키가 없고 보안 부팅이 켜졌으며 테스트 서명과 Verifier 대상이 해제된 것을 확인했다. 장시간 부하 시험은 진행하지 않았다.
+
 ## 세그먼트 경계를 넘는 복구와 손상 볼륨 거부 · 2026년 12월 15일
 
 SDK·WDK 10.0.28000.3231로 빌드한 서명 전 SYS의 SHA-256은 `535bb850febd137f0ec070a3d37ee3665ce858f85358181d15cbc3c2ed9af39a`이다. Windows 11 x64 게스트의 한 번의 부팅 동안 `f2fswin.sys`에만 Driver Verifier 표준 검사를 적용했다.

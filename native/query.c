@@ -263,6 +263,10 @@ F2QueryFile(F2_VCB *v, F2_CCB *ccb, PFILE_OBJECT file, FILE_INFORMATION_CLASS ty
         out->IsRemote = FALSE;
         break;
     }
+    case FileHardLinkInformation:
+    case FileHardLinkFullIdInformation:
+        if (ccb->Volume) return STATUS_INVALID_PARAMETER;
+        return F2QueryLinks(v, node, type == FileHardLinkFullIdInformation, buffer, size, written);
     case FileNameInformation:
     case FileNormalizedNameInformation: {
         F2_TAIL(FILE_NAME_INFORMATION, out, FileName);
@@ -413,7 +417,8 @@ F2QueryVolume(F2_VCB *v, FS_INFORMATION_CLASS type, PVOID buffer, ULONG size, PU
         F2_TAIL(FILE_FS_ATTRIBUTE_INFORMATION, out, FileSystemName);
         out->FileSystemAttributes = FILE_CASE_SENSITIVE_SEARCH | FILE_CASE_PRESERVED_NAMES |
                                     FILE_UNICODE_ON_DISK | FILE_READ_ONLY_VOLUME | FILE_SUPPORTS_HARD_LINKS |
-                                    FILE_SUPPORTS_REPARSE_POINTS | FILE_SUPPORTS_EXTENDED_ATTRIBUTES;
+                                    FILE_SUPPORTS_REPARSE_POINTS | FILE_SUPPORTS_EXTENDED_ATTRIBUTES |
+                                    FILE_SUPPORTS_OPEN_BY_FILE_ID;
         out->MaximumComponentNameLength = F2_NAME_MAX;
         out->FileSystemNameLength = fileSystemName.Length;
         return CopyName(out, header, size, fileSystemName.Buffer, fileSystemName.Length, written);

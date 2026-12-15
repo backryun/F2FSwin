@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""Create and verify a 16 KiB packed SSA image with upstream f2fs-tools."""
+"""Create and verify a 16 KiB packed or ordinary SSA image with upstream f2fs-tools."""
 
 import argparse
 import gzip
@@ -69,7 +69,8 @@ class Tools:
         return result
 
 
-def inspect_layout(image, payload):
+def inspect_layout(image, payload, plain=False):
+    summary_bytes = BLOCK if plain else SUMMARY_BYTES
     def u32(data, offset):
         return struct.unpack_from("<I", data, offset)[0]
 
@@ -86,9 +87,9 @@ def inspect_layout(image, payload):
 
         sb = block(0)[1024:4096]
         if (block(1)[1024:4096] != sb or u32(sb, 0) != 0xf2f52010 or
-                u32(sb, 16) != 14 or u32(sb, 20) != 9 or u32(sb, 2180) != PACKED_SSA or
+                u32(sb, 16) != 14 or u32(sb, 20) != 9 or u32(sb, 2180) != (0 if plain else PACKED_SSA) or
                 u64(sb, 36) * BLOCK != IMAGE_BYTES):
-            raise ValueError("Expected both superblocks for a 16 KiB packed SSA volume")
+            raise ValueError("Unexpected 16 KiB superblock or SSA feature")
         cp, sit, nat, ssa, main = struct.unpack_from("<5I", sb, 76)
         packs = (cp, cp + SEGMENT_BLOCKS)
         start = max(packs, key=lambda number: u64(block(number), 0))
@@ -97,7 +98,7 @@ def inspect_layout(image, payload):
         if u32(sb, 1664) or u32(head, 132) & 0x404 or not u32(head, 132) & 1:
             raise ValueError("Expected an unmounted checkpoint with normal summaries and version maps")
         current = struct.unpack_from("<3I", head, 84)
-        journal_start = SUMMARY_ENTRY * SEGMENT_BLOCKS
+        journal_start = SUMMARY_ENTRY * (summary_bytes // 8)
         if any(block(page)[journal_start:journal_start + 2] != bytes(2) for page in (summary, summary + 2)):
             raise ValueError("Unexpected journals in the generated fixture")
         nat_start = 192 + u32(head, 156)
@@ -109,7 +110,7 @@ def inspect_layout(image, payload):
         if ino != 4 or inode[92:100] != b"bulk.bin" or u64(inode, 16) != BULK_BYTES or inode[3] & 0x22:
             raise ValueError("Expected bulk.bin as an ordinary inode with its addresses in the inode block")
 
-        slots = BLOCK // SUMMARY_BYTES
+        slots = BLOCK // summary_bytes
         closed = {}
         current_hits = set()
         sit_entries = BLOCK // SIT_RECORD
@@ -130,17 +131,17 @@ def inspect_layout(image, payload):
                     current_hits.add(segment)
                 else:
                     page_number, entry = divmod(segment, slots)
-                    within_page = entry * SUMMARY_BYTES
-                    page = block(ssa + page_number)[within_page:within_page + SUMMARY_BYTES]
+                    within_page = entry * summary_bytes
+                    page = block(ssa + page_number)[within_page:within_page + summary_bytes]
                     closed[segment] = (ssa + page_number, within_page)
                 record = struct.unpack_from("<IBH", page, index * SUMMARY_ENTRY)
-                if page[SUMMARY_BYTES - 5] != 0 or record != (ino, version, i):
+                if page[summary_bytes - 5] != 0 or record != (ino, version, i):
                     raise ValueError(f"Summary does not match mapped data block {i}")
                 size = min(BULK_BYTES - offset, BLOCK)
                 if block(physical)[:size] != expected.read(size):
                     raise ValueError(f"Unexpected source bytes at logical block {i}")
-        if len(closed) < 4 or not current_hits or {off // SUMMARY_BYTES for _, off in closed.values()} != set(range(slots)):
-            raise ValueError("Expected ordinary data in every packed SSA slot and a current segment")
+        if len(closed) < 4 or not current_hits or {off // summary_bytes for _, off in closed.values()} != set(range(slots)):
+            raise ValueError("Expected ordinary data in every SSA slot and a current segment")
         print(f"PASS geometry CP/SIT/NAT/SSA/main {cp}/{sit}/{nat}/{ssa}/{main}")
         for segment, (physical, offset) in sorted(closed.items()):
             print(f"PASS closed segment {segment}, SSA block {physical}, sub-block byte offset {offset}")
@@ -152,6 +153,7 @@ def main():
     parser.add_argument("--tools", required=True, help="Directory of upstream f2fs-tools executables")
     parser.add_argument("--workdir", required=True, type=Path, help="New directory for all generated outputs")
     parser.add_argument("--wsl", metavar="DISTRO", help="Run Linux executables in this WSL distribution")
+    parser.add_argument("--plain", action="store_true", help="Use one full 16 KiB summary per block")
     args = parser.parse_args()
     if sys.platform == "win32" and not args.wsl:
         parser.error("Windows requires --wsl to run the Linux tools")
@@ -162,24 +164,26 @@ def main():
     hashes = write_payload(payload)
     (work / "fixture-hashes.txt").write_text("".join(f"{value}  {name}\n" for name, value in hashes.items()),
                                             encoding="ascii", newline="\n")
-    image = work / f"{STEM}.img"
+    stem = "plain-ssa" if args.plain else STEM
+    image = work / f"{stem}.img"
     with image.open("xb") as output:
         output.truncate(IMAGE_BYTES)
-    tools.run("mkfs.f2fs", "mkfs.log", "-f", "-t", "0", "-b", str(BLOCK), "-w", "512", "-O", "packed_ssa",
-              "-R", "0:0", "-T", TIMESTAMP, "-l", LABEL, image.name)
+    features = [] if args.plain else ["-O", "packed_ssa"]
+    tools.run("mkfs.f2fs", "mkfs.log", "-f", "-t", "0", "-b", str(BLOCK), "-w", "512", *features,
+              "-R", "0:0", "-T", TIMESTAMP, "-l", "F2FS-PLAIN" if args.plain else LABEL, image.name)
     tools.run("sload.f2fs", "sload.log", "-T", TIMESTAMP, "-f", "payload", image.name)
     before = digest(image)
     fsck = tools.run("fsck.f2fs", "fsck.log", "-f", "-N", "-t", "--dry-run", "--no-kernel-check", image.name)
-    if "superblock features = 10000 :  packed_ssa" not in fsck or "[Fail" in fsck:
-        raise ValueError("fsck did not verify the packed SSA volume")
+    if (not args.plain and "superblock features = 10000 :  packed_ssa" not in fsck) or "[Fail" in fsck:
+        raise ValueError("fsck did not verify the SSA volume")
     tools.run("dump.f2fs", "dump.log", "-f", "-r", "-o", "restored", image.name)
     restored = work / "restored"
     actual = {path.relative_to(restored).as_posix(): digest(path)
               for path in restored.rglob("*") if path.is_file()}
     if actual != hashes or before != digest(image):
         raise ValueError("Restored file hashes differ or the offline verification modified the image")
-    inspect_layout(image, payload)
-    compressed = work / f"{STEM}.img.gz"
+    inspect_layout(image, payload, args.plain)
+    compressed = work / f"{stem}.img.gz"
     with image.open("rb") as source, compressed.open("xb") as output:
         with gzip.GzipFile(filename="", mode="wb", fileobj=output, mtime=0) as archive:
             shutil.copyfileobj(source, archive)

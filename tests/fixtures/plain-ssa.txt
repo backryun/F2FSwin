@@ -1,0 +1,33 @@
+SPDX-License-Identifier: GPL-3.0-only
+
+plain-ssa.img.gz
+
+The synthetic files, sizes and SHA-256 values are the same as in
+packed-ssa.txt. The volume label is F2FS-PLAIN, the feature mask is zero
+and each segment summary occupies one complete 16 KiB filesystem block.
+The device has 512-byte sectors, 512 blocks per segment and 256 MiB total.
+
+Run native/tests/make_packed_ssa_fixture.py with --plain, --tools pointing
+to the f2fs-tools 1.17.0 binaries and --workdir pointing to a new directory.
+The generator uses mkfs.f2fs -b 16384 and sload.f2fs. mkfs generates a new
+filesystem UUID and checkpoint version on each run.
+
+The SSA starts at block 3584 and the main area starts at block 4096.
+Logical blocks of bulk.bin use the following summaries.
+
+Logical blocks  Main segment  Summary source
+         0–511             7  SSA block 3591
+      512–1023             8  SSA block 3592
+     1024–1535             9  SSA block 3593
+     1536–2047            10  SSA block 3594
+     2048–2176            12  checkpoint block 514
+
+fsck.f2fs checked the image in dry-run mode. dump.f2fs restored all four
+files with matching hashes. Linux 7.3.8+deb14-arm64-16k mounted the image
+read-only under QEMU. On a disposable copy, creating 65 additional files
+and unmounting cleanly produced a compact checkpoint with 70 NAT entries
+and five SIT entries. The Windows parser read all 69 files from that copy.
+
+SHA-256 of the published image
+778dac9d86a49d27d3d5e326df0d9dc0f9a8f178972038e827c6c455d49e7dd0  plain-ssa.img
+0cb2b4ab88e5a0ad19cecec62e918af6f1da3b43d5aa0d1cc4f6eadbc81319a1  plain-ssa.img.gz

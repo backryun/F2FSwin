@@ -11,6 +11,7 @@ param(
     [Parameter(ParameterSetName='VerityCorrupt')][switch]$VerityCorrupt,
     [Parameter(ParameterSetName='ReadonlyLayout')][switch]$ReadonlyLayout,
     [Parameter(ParameterSetName='PackedSsa')][switch]$PackedSsa,
+    [Parameter(ParameterSetName='PlainSsa')][switch]$PlainSsa,
     [Parameter(ParameterSetName='Wide')][switch]$Wide,
     [Parameter(ParameterSetName='Combined')][switch]$Combined,
     [Parameter(ParameterSetName='Recovery')][switch]$Recovery,
@@ -78,9 +79,14 @@ if ($Bulk) {
     $diskId = [guid]'8a6c813b-a026-49ef-bd8e-1902e7429bf2'
     $partId = [guid]'e39d9700-09b4-4183-a558-40cd9012b0e9'
     $writeProbe = 'short.txt'
-} elseif ($PackedSsa) {
-    $diskId = [guid]'e54b0896-217c-4cd3-9096-613e5445b9d5'
-    $partId = [guid]'bcd0a340-79cf-4226-ba40-f39dcc7263f2'
+} elseif ($PackedSsa -or $PlainSsa) {
+    if ($PlainSsa) {
+        $diskId = [guid]'0efaabd5-99a5-4cc8-85e4-d9da7b8b4681'
+        $partId = [guid]'59d70a73-6951-433c-9d7f-ab6effa163c6'
+    } else {
+        $diskId = [guid]'e54b0896-217c-4cd3-9096-613e5445b9d5'
+        $partId = [guid]'bcd0a340-79cf-4226-ba40-f39dcc7263f2'
+    }
     $diskBytes = 270950400L
     $partitionBytes = 256MB
     $writeProbe = 'short.txt'

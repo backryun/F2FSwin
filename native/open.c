@@ -122,7 +122,7 @@ NTSTATUS F2Open(F2_VCB *v, PIO_STACK_LOCATION sp)
     if (FlagOn(sp->Flags, SL_OPEN_TARGET_DIRECTORY | SL_OPEN_PAGING_FILE) ||
         FlagOn(opt, FILE_DELETE_ON_CLOSE) || (disposition != FILE_OPEN && disposition != FILE_OPEN_IF) ||
         FlagOn(access, mutations)) return STATUS_MEDIA_WRITE_PROTECTED;
-    if (FlagOn(opt, FILE_OPEN_BY_FILE_ID) || sp->Parameters.Create.EaLength != 0)
+    if (sp->Parameters.Create.EaLength != 0)
         return STATUS_NOT_SUPPORTED;
     if (FlagOn(access, MAXIMUM_ALLOWED))
         access = (access & ~MAXIMUM_ALLOWED) | FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;

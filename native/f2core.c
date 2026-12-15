@@ -49,15 +49,16 @@
 #define SIT_TYPE_SHIFT 10u
 #define SIT_COUNT_MASK ((1u << SIT_TYPE_SHIFT) - 1)
 #define SUMMARY_ENTRY_SIZE 7u
-#define SUMMARY_ENTRIES_SIZE (BLOCKS_PER_SEGMENT * SUMMARY_ENTRY_SIZE)
-/* Both supported formats use a 4 KiB SSA record. Compact checkpoint
- * entries, in contrast, can span the full filesystem block. */
-#define SUMMARY_SIZE 4096u
-#define SUMMARY_FOOTER (SUMMARY_SIZE - 5u)
+/* The reserved entry array scales with the summary size, even though
+ * the segment still contains only 512 blocks. Compact entries use the
+ * whole filesystem block after the two variable-length journals. */
+#define SUMMARY_BYTES(v) (((v)->features & FEATURE_PACKED_SSA) ? F2_BLOCK : (v)->block_size)
+#define SUMMARY_ENTRIES_SIZE(v) (SUMMARY_BYTES(v) / 8u * SUMMARY_ENTRY_SIZE)
+#define SUMMARY_FOOTER(v) (SUMMARY_BYTES(v) - 5u)
 #define SUMMARY_TYPE_DATA 0u
-#define JOURNAL_SIZE (SUMMARY_FOOTER - SUMMARY_ENTRIES_SIZE)
-#define COMPACT_START (2u * JOURNAL_SIZE)
-#define COMPACT_FIRST_COUNT(v) (((v)->block_size - 5u - COMPACT_START) / SUMMARY_ENTRY_SIZE)
+#define JOURNAL_SIZE(v) (SUMMARY_FOOTER(v) - SUMMARY_ENTRIES_SIZE(v))
+#define COMPACT_START(v) (2u * JOURNAL_SIZE(v))
+#define COMPACT_FIRST_COUNT(v) (((v)->block_size - 5u - COMPACT_START(v)) / SUMMARY_ENTRY_SIZE)
 #define COMPACT_REST_COUNT(v) (((v)->block_size - 5u) / SUMMARY_ENTRY_SIZE)
 #define INODE_ADDR_START 360u
 #define NODE_FOOTER(v) ((v)->block_size - 24u)
@@ -283,9 +284,9 @@ static int check_data_owner(F2_VOLUME *v, uint32_t address, uint32_t nid, uint32
     uint32_t relative = address - v->main_blk; /* Already checked against SIT. */
     uint32_t segment = relative / BLOCKS_PER_SEGMENT;
     uint32_t block_offset = relative % BLOCKS_PER_SEGMENT;
-    uint32_t per_block = v->block_size / SUMMARY_SIZE;
+    uint32_t per_block = v->block_size / SUMMARY_BYTES(v);
     uint32_t summary = v->ssa + segment / per_block;
-    uint32_t start = (segment % per_block) * SUMMARY_SIZE;
+    uint32_t start = (segment % per_block) * SUMMARY_BYTES(v);
     uint32_t entry_pos = block_offset * SUMMARY_ENTRY_SIZE;
     int compact = 0;
 
@@ -301,7 +302,7 @@ static int check_data_owner(F2_VOLUME *v, uint32_t address, uint32_t nid, uint32
             uint32_t index = v->current_data[i].first_entry + block_offset;
             summary = v->summary_start;
             if (index < COMPACT_FIRST_COUNT(v)) {
-                entry_pos = COMPACT_START + index * SUMMARY_ENTRY_SIZE;
+                entry_pos = COMPACT_START(v) + index * SUMMARY_ENTRY_SIZE;
             } else {
                 /* Clean compact checkpoints contain at most two data summary blocks. */
                 summary++;
@@ -317,7 +318,7 @@ static int check_data_owner(F2_VOLUME *v, uint32_t address, uint32_t nid, uint32
     if (status != F2_OK)
         return status;
     const uint8_t *page = v->scratch[DATA_SUMMARY_PAGE] + start;
-    if (!compact && page[SUMMARY_FOOTER] != SUMMARY_TYPE_DATA)
+    if (!compact && page[SUMMARY_FOOTER(v)] != SUMMARY_TYPE_DATA)
         return F2_BAD;
     const uint8_t *entry = page + entry_pos;
     if (le32(entry) != nid || le16(entry + 5) != offset || entry[4] != version)
@@ -337,7 +338,7 @@ static int parse_super(F2_VOLUME *v, const uint8_t *s, uint32_t copy_offset)
     /* Unknown extensions, zoned storage and multiple devices can change
      * the mapping and summary geometry supported below. */
     uint32_t bits = le32(s + 16);
-    if ((bits != 12 && (bits != 14 || !(features & FEATURE_PACKED_SSA))) ||
+    if ((bits != 12 && bits != 14) ||
         (bits == 14 && (features & FEATURE_RO)) || le32(s + 20) != 9 ||
         (features & ~(UINT32_C(0x3ffd) | FEATURE_RO | FEATURE_PACKED_SSA)) != 0 || s[2201] != 0)
         return F2_UNSUPPORTED;
@@ -385,7 +386,8 @@ static int parse_super(F2_VOLUME *v, const uint8_t *s, uint32_t copy_offset)
         if (le32(s + 68) < 2 || !le32(s + 24) || !le32(s + 28) ||
             (uint64_t)le32(s + 44) * le32(s + 24) != le32(s + 68))
             return F2_BAD;
-    } else if ((uint64_t)(main_block - ssa) * (block_size / SUMMARY_SIZE) < le32(s + 68)) {
+    } else if ((uint64_t)(main_block - ssa) *
+               ((features & FEATURE_PACKED_SSA) ? block_size / F2_BLOCK : 1u) < le32(s + 68)) {
         return F2_BAD;
     }
 
@@ -465,7 +467,8 @@ static int valid_nid(const F2_VOLUME *v, uint32_t nid)
 static int parse_sit_journal(F2_VOLUME *v, const uint8_t *journal)
 {
     uint32_t count = le16(journal);
-    if (count > (JOURNAL_SIZE - 2) / SIT_JOURNAL_RECORD_SIZE)
+    if (count > (JOURNAL_SIZE(v) - 2) / SIT_JOURNAL_RECORD_SIZE ||
+        count > sizeof(v->sit_journal) / sizeof(v->sit_journal[0]))
         return F2_BAD;
     for (uint32_t i = 0; i < count; ++i) {
         const uint8_t *entry = journal + 2 + i * SIT_JOURNAL_RECORD_SIZE;
@@ -580,9 +583,10 @@ static int parse_checkpoint(F2_VOLUME *v, uint32_t address, unsigned slot)
     if (status != F2_OK)
         return status;
     const uint8_t *page = v->scratch[CP_OTHER_PAGE];
-    const uint8_t *journal = page + (compact ? 0 : SUMMARY_ENTRIES_SIZE);
+    const uint8_t *journal = page + (compact ? 0 : SUMMARY_ENTRIES_SIZE(v));
     uint32_t count = le16(journal);
-    if (count > (JOURNAL_SIZE - 2) / JOURNAL_RECORD_SIZE)
+    if (count > (JOURNAL_SIZE(v) - 2) / JOURNAL_RECORD_SIZE ||
+        count > sizeof(v->journal) / sizeof(v->journal[0]))
         return F2_BAD;
     for (uint32_t i = 0; i < count; ++i) {
         const uint8_t *entry = journal + 2 + i * JOURNAL_RECORD_SIZE;
@@ -606,7 +610,7 @@ static int parse_checkpoint(F2_VOLUME *v, uint32_t address, unsigned slot)
         if (status != F2_OK)
             return status;
     }
-    status = parse_sit_journal(v, v->scratch[CP_OTHER_PAGE] + (compact ? JOURNAL_SIZE : SUMMARY_ENTRIES_SIZE));
+    status = parse_sit_journal(v, v->scratch[CP_OTHER_PAGE] + (compact ? JOURNAL_SIZE(v) : SUMMARY_ENTRIES_SIZE(v)));
     if (status != F2_OK)
         return status;
 

@@ -97,6 +97,19 @@ namespace F2FSwinTests
         [DllImport("ntdll.dll", ExactSpelling = true)]
         private static extern uint RtlNtStatusToDosError(int status);
 
+        [DllImport("ntdll.dll", ExactSpelling = true)]
+        private static extern int NtQueryInformationFile(SafeFileHandle file, out IoStatusBlock io,
+            [Out] byte[] data, uint length, int infoClass);
+
+        [DllImport("kernel32.dll", ExactSpelling = true, CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr FindFirstFileNameW(string path, uint flags, ref uint length, StringBuilder name);
+
+        [DllImport("kernel32.dll", ExactSpelling = true, CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool FindNextFileNameW(IntPtr search, ref uint length, StringBuilder name);
+
+        [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+        private static extern bool FindClose(IntPtr search);
+
         private static void Check(bool passed, string message)
         {
             if (!passed)
@@ -194,6 +207,67 @@ namespace F2FSwinTests
                     Marshal.FreeHGlobal(name);
                 Marshal.FreeHGlobal(buffer);
             }
+        }
+
+        private static ulong DirectoryId(string path)
+        {
+            using (SafeFileHandle dir = Open(path, 7, BackupSemantics))
+            {
+                HandleInfo info;
+                if (!GetFileInformationByHandle(dir, out info))
+                    throw new Win32Exception();
+                return ((ulong)info.IndexHigh << 32) | info.IndexLow;
+            }
+        }
+
+        public static void CheckNames(string root)
+        {
+            string[] expected = { @"\alias.bin", @"\data.bin", @"\sub\hard.bin" };
+            ulong top = DirectoryId(root), sub = DirectoryId(root + "sub");
+            Check(top != 0 && sub != 0 && top != sub, "Invalid parent IDs.");
+            using (SafeFileHandle file = Open(root + "alias.bin", 7))
+            {
+                byte[] rows = new byte[256];
+                IoStatusBlock io;
+                int status = NtQueryInformationFile(file, out io, rows, 48, 46);
+                Check(status == unchecked((int)0x80000005) && io.Information.ToInt64() == 48 &&
+                      BitConverter.ToInt32(rows, 0) == 128 && BitConverter.ToInt32(rows, 4) == 1 &&
+                      BitConverter.ToInt32(rows, 8) == 0, "Short hard link query returned " + status.ToString("X8"));
+                status = NtQueryInformationFile(file, out io, rows, (uint)rows.Length, 46);
+                Check(status == 0 && io.Information.ToInt64() == 128 && BitConverter.ToInt32(rows, 0) == 128 &&
+                      BitConverter.ToInt32(rows, 4) == 3, "Hard link query returned " + status.ToString("X8"));
+                string[] paths = new string[3];
+                for (int i = 0; i < paths.Length; ++i)
+                {
+                    int offset = 8 + 40 * i;
+                    ulong parent = BitConverter.ToUInt64(rows, offset + 8);
+                    int chars = BitConverter.ToInt32(rows, offset + 16);
+                    Check((parent == top || parent == sub) && (chars == 8 || chars == 9) &&
+                          BitConverter.ToInt32(rows, offset) == (i == 2 ? 0 : 40), "Bad hard link entry.");
+                    paths[i] = (parent == top ? @"\" : @"\sub\") + Encoding.Unicode.GetString(rows, offset + 20, chars * 2);
+                }
+                Check(paths.OrderBy(p => p, StringComparer.Ordinal).SequenceEqual(expected), "Wrong native names.");
+            }
+            StringBuilder name = new StringBuilder(1024);
+            uint length = (uint)name.Capacity;
+            IntPtr search = FindFirstFileNameW(root + @"sub\hard.bin", 0, ref length, name);
+            if (search == new IntPtr(-1))
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "FindFirstFileNameW failed");
+            try
+            {
+                string[] paths = new string[3];
+                int count = 0;
+                do
+                {
+                    Check(count < paths.Length, "Extra hard link path.");
+                    paths[count++] = name.ToString();
+                    length = (uint)name.Capacity;
+                } while (FindNextFileNameW(search, ref length, name));
+                int error = Marshal.GetLastWin32Error();
+                Check(error == 38 && count == 3 && paths.OrderBy(p => p, StringComparer.Ordinal).SequenceEqual(expected),
+                      "Unexpected Win32 names " + String.Join(", ", paths) + " (error " + error + ")");
+            }
+            finally { FindClose(search); }
         }
 
         public static void CheckHardLinks(string root)
@@ -299,6 +373,8 @@ namespace F2FSwinTests
 
 [F2FSwinTests.Links]::CheckHardLinks($mount.Root)
 'PASS hard links, file IDs, link count, sharing, file positions and write protection.'
+[F2FSwinTests.Links]::CheckNames($mount.Root)
+'PASS native hard link records, parent IDs, short buffers and all three Win32 paths.'
 [F2FSwinTests.Links]::CheckSymbolicLinks($mount.Root)
 'PASS symbolic links, directory handle traversal, dangling links, loops and target confinement.'
 [F2FSwinTests.Links]::CheckReparsePoint($mount.Root)

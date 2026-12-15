@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""Check packed SSA ownership independently of the parser's address lookup."""
+"""Check packed and ordinary SSA ownership independently of the parser's address lookup."""
 
 import ctypes as c
 import hashlib
@@ -24,11 +24,12 @@ HASHES = {
 }
 
 
-def test_files(dll, data):
+def test_files(dll, data, packed=True):
     for batch in (True, False):
         with opened(dll, Image(data, batch=batch)) as vol:
             info, label = vol.volume_info()
-            assert label == "F2FS-PACKED" and info[:2] == [len(data), PACKED]
+            assert label == ("F2FS-PACKED" if packed else "F2FS-PLAIN")
+            assert info[:2] == [len(data), PACKED if packed else 0]
             files = dict(walk(vol, vol.inode(3)))
             assert {p: vol.digest(n) for p, n in files.items() if n.kind == FILE} == HASHES
             node = files["bulk.bin"]
@@ -37,17 +38,16 @@ def test_files(dll, data):
                 want = bytes([65 + (page - 1) % 26]) * 13 + bytes([65 + page % 26]) * 137
                 assert vol.read(node, page * BLOCK - 13, 150) == (OK, want)
             assert vol.read(node, 0, 9 * BLOCK) == (OK, b"".join(bytes([65+i]) * BLOCK for i in range(9)))
-    print("PASS 16 KiB packed SSA, four hashes, segment transitions, batched and single reads.")
+    print("PASS 16 KiB", label, "four hashes, segment transitions, batched and single reads.")
     return node
 
 
-def test_owners(dll, data, node):
+def test_owners(dll, data, node, stride=BLOCK_SIZE):
     base = u32(data, 1024 + 88) * BLOCK
     for i, segment in enumerate((7, 8, 9, 10)):
-        # One contiguous 4096-byte record per segment, including its own footer.
-        start = base + segment * BLOCK_SIZE
+        start = base + segment * stride
         assert struct.unpack_from("<IBH", data, start) == (node.ino, 0, i * 512)
-        for delta in (0, 4, 5, BLOCK_SIZE - 5):
+        for delta in (0, 4, 5, stride - 5):
             image = Image(data, batch=True)
             image.flip(start + delta)
             with opened(dll, image) as vol:
@@ -56,16 +56,16 @@ def test_owners(dll, data, node):
                 assert vol.read(node, other * SEGMENT, 1) == (OK, bytes([65 + other * 512 % 26]))
     # Segment 12 is still open. Its SSA record cannot override the checkpoint.
     image = Image(data)
-    image.flip(base + 12 * BLOCK_SIZE)
+    image.flip(base + 12 * stride)
     with opened(dll, image) as vol:
         assert vol.read(node, 4 * SEGMENT, 1)[0] == OK
     image.flip((512 + 2) * BLOCK)
     with opened(dll, image) as vol:
         assert vol.read(node, 4 * SEGMENT, 1) == (BAD, b"")
-    print("PASS four SSA slots, independent footers, parent IDs, versions, offsets and current log.")
+    print("PASS four SSA records, independent footers, parent IDs, versions, offsets and current log.")
 
 
-def test_compact(dll, data, node):
+def test_compact(dll, data, node, journal=507):
     # Synthesize an SSR first log so the second log starts past 4 KiB.
     image = Image(data)
     cp = 512 * BLOCK
@@ -77,11 +77,14 @@ def test_compact(dll, data, node):
         for j in range(0, BLOCK, BLOCK_SIZE):
             image.mutate(pos + j, bytes(head[j:j + BLOCK_SIZE]))
     summary = cp + BLOCK
-    entries = summary + 1014
-    image.mutate(summary, bytes(1014))
-    image.mutate(entries, data[summary:summary + 7])
+    entries = summary + 2 * journal
+    image.mutate(summary, bytes(2 * journal) + data[summary:summary + 7])
     second = entries + 512 * 7
-    image.mutate(second, data[summary + BLOCK:summary + BLOCK + 129 * 7])
+    part = data[summary + BLOCK:summary + BLOCK + 129 * 7]
+    cut = min(len(part), BLOCK_SIZE - second % BLOCK_SIZE)
+    image.mutate(second, part[:cut])
+    if cut < len(part):
+        image.mutate(second + cut, part[cut:])
     with opened(dll, image) as vol:
         assert vol.digest(node) == HASHES["bulk.bin"]
     image.flip(second)
@@ -95,7 +98,7 @@ def test_geometry(dll, data, node):
     backup.flip(1024)
     with opened(dll, backup) as vol:
         assert vol.inode(4).size == node.size
-    for field, value, status in ((2180, 0, UNSUPPORTED), (16, 13, UNSUPPORTED),
+    for field, value, status in ((16, 13, UNSUPPORTED),
                                  (12, 3, BAD), (2180, PACKED | 0x4000, UNSUPPORTED)):
         image = Image(data)
         for base in (0, BLOCK):
@@ -115,6 +118,33 @@ def test_geometry(dll, data, node):
     print("PASS 16 KiB backup superblock, rejected geometry, last-quarter I/O error and retry.")
 
 
+def test_plain_journals(dll, data, node):
+    # Normal summaries reserve 2,048 entries, even with only 512 data slots.
+    nat = 513 * BLOCK + 14336
+    sit = 515 * BLOCK + 14336
+    for offset, count in ((nat, 158), (sit, 27)):
+        image = Image(data)
+        image.mutate(offset, struct.pack("<H", count))
+        with opened(dll, image, BAD):
+            pass
+    image = Image(data)
+    rows = b"".join(struct.pack("<IBII", 100 + i, 1, 0, 0) for i in range(156))
+    rows += struct.pack("<IBII", 4, 0, 4, node.block)
+    image.mutate(nat, struct.pack("<H", 157) + rows)
+    with opened(dll, image) as vol:
+        assert vol.volume_info()[0][4] == 157 and vol.inode(4).block == node.block
+    image.mutate(nat + 2 + 156 * 13, struct.pack("<I", 100))
+    with opened(dll, image, BAD):
+        pass
+    image = Image(data)
+    # Both layouts are supported, but their reverse maps are not interchangeable.
+    for base in (0, BLOCK):
+        image.mutate(base + 1024 + 2180, struct.pack("<I", PACKED))
+    with opened(dll, image) as vol:
+        assert vol.read(node, 0, BLOCK) == (BAD, b"")
+    print("PASS 16 KiB ordinary SSA journal boundaries, late duplicate and incorrect packed flag.")
+
+
 def main():
     dll = c.CDLL(str(Path(sys.argv[1]).resolve()))
     bind(dll)
@@ -132,6 +162,14 @@ def main():
     test_owners(dll, data, node)
     test_compact(dll, data, node)
     test_geometry(dll, data, node)
+    del data
+    data = fixture("plain-ssa")
+    assert hashlib.sha256(data).hexdigest() == "778dac9d86a49d27d3d5e326df0d9dc0f9a8f178972038e827c6c455d49e7dd0"
+    node = test_files(dll, data, False)
+    test_owners(dll, data, node, BLOCK)
+    test_compact(dll, data, node, 2043)
+    test_geometry(dll, data, node)
+    test_plain_journals(dll, data, node)
 
 
 if __name__ == "__main__":

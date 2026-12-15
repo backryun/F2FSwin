@@ -101,8 +101,9 @@ typedef struct {
     uint32_t nat_bitmap_start, sit_bitmap_start, sit_journal_count;
     uint32_t summary_start;
     struct { uint32_t segment, first_entry, entry_count; } current_data[3];
-    struct { uint32_t nid, owner, addr; uint8_t version; } journal[38];
-    struct { uint32_t segment; uint8_t record[74]; } sit_journal[6];
+    /* Largest journals occupy 2,043 bytes in an ordinary 16 KiB summary. */
+    struct { uint32_t nid, owner, addr; uint8_t version; } journal[157];
+    struct { uint32_t segment; uint8_t record[74]; } sit_journal[26];
     uint32_t checkpoint_block, scratch_valid, scratch_address[F2_CACHE_PAGES];
     uint8_t (*scratch)[F2_MAX_BLOCK];
     uint32_t cluster_blocks[F2_MAX_CLUSTER_PAGES - 1u];
