@@ -20,6 +20,7 @@ param(
     [Parameter(ParameterSetName='Links')][switch]$Links,
     [Parameter(ParameterSetName='Lookup')][switch]$Lookup,
     [Parameter(ParameterSetName='LargeNat')][switch]$LargeNat,
+    [Parameter(ParameterSetName='Sectors')][ValidateRange(1,6)][int]$SectorCase,
     [Parameter(ParameterSetName='Control')][switch]$WritableBacking,
     [Parameter(ParameterSetName='Clusters')][switch]$Clusters,
     [Parameter(ParameterSetName='Zstd160')][switch]$Zstd160,
@@ -103,6 +104,12 @@ if ($Bulk) {
     $diskBytes = 270950400L
     $partitionBytes = 256MB
     $writeProbe = 'plain.txt'
+} elseif ($SectorCase) {
+    $diskId = [guid]"af7ea0b2-34ec-4d99-897c-1534afa3210$SectorCase"
+    $partId = [guid]"f682eea8-8115-4f39-bce4-22db174d651$SectorCase"
+    $diskBytes = 258MB
+    $partitionBytes = 256MB
+    $writeProbe = 'probe.bin'
 } elseif ($LargeNat) {
     $diskId = [guid]'5e075314-abda-430e-a5e8-a83ea4939224'
     $partId = [guid]'66d9a4ae-003d-4170-a163-3a9d4b899361'

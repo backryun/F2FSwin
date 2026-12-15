@@ -282,13 +282,13 @@ NTSTATUS F2Mount(PDRIVER_OBJECT driver, PIO_STACK_LOCATION stack)
     PDEVICE_OBJECT target = stack->Parameters.MountVolume.DeviceObject;
     PVPB vpb = stack->Parameters.MountVolume.Vpb;
     if (!target || !vpb || !vpb->RealDevice || target->StackSize <= 0 ||
-        target->StackSize >= 126 || target->AlignmentRequirement >= F2_BLOCK ||
-        target->SectorSize > F2_BLOCK ||
-        (target->SectorSize != 0 && F2_BLOCK % target->SectorSize != 0))
+        target->StackSize >= 126 || target->AlignmentRequirement >= F2_BLOCK)
         return STATUS_UNRECOGNIZED_VOLUME;
 
     ULONGLONG capacity = 0;
     NTSTATUS status = LengthOfDevice(target, &capacity);
+    FILE_FS_SECTOR_SIZE_INFORMATION sectors = {0};
+    if (NT_SUCCESS(status)) status = F2GetSectors(target, &sectors);
     if (!NT_SUCCESS(status))
         return status == STATUS_INSUFFICIENT_RESOURCES ? status : STATUS_UNRECOGNIZED_VOLUME;
 
@@ -320,6 +320,7 @@ NTSTATUS F2Mount(PDRIVER_OBJECT driver, PIO_STACK_LOCATION stack)
         return STATUS_INSUFFICIENT_RESOURCES;
     }
     v->Target = target;
+    v->Sectors = sectors;
     v->MountId = (ULONG)InterlockedIncrement(&MountSequence);
     v->Vpb = vpb;
     v->Capacity = capacity;
@@ -338,7 +339,7 @@ NTSTATUS F2Mount(PDRIVER_OBJECT driver, PIO_STACK_LOCATION stack)
     EnableReadBatches(v);
     device->StackSize = (CCHAR)(target->StackSize + 1);
     device->AlignmentRequirement = max(device->AlignmentRequirement, target->AlignmentRequirement);
-    device->SectorSize = target->SectorSize ? target->SectorSize : 512;
+    device->SectorSize = (USHORT)sectors.LogicalBytesPerSector;
     SetFlag(device->Flags, DO_DIRECT_IO);
     ULONG units = 0;
     while (units < RTL_NUMBER_OF(v->Fs.label) && v->Fs.label[units]) ++units;
@@ -372,6 +373,13 @@ NTSTATUS F2Verify(F2_VCB *v, PVPB vpb)
     if (!check) return STATUS_INSUFFICIENT_RESOURCES;
     ULONGLONG capacity = 0;
     NTSTATUS status = LengthOfDevice(v->Target, &capacity);
+    FILE_FS_SECTOR_SIZE_INFORMATION sectors = {0};
+    if (NT_SUCCESS(status)) {
+        status = F2GetSectors(v->Target, &sectors);
+        if (status == STATUS_BAD_DEVICE_TYPE || (NT_SUCCESS(status) &&
+            sectors.LogicalBytesPerSector != v->Sectors.LogicalBytesPerSector))
+            status = STATUS_WRONG_VOLUME;
+    }
     if (NT_SUCCESS(status)) {
         v->Verifying = TRUE;
         /* Verify owns Gate. Invalidate the old cache before reusing its
@@ -396,6 +404,7 @@ NTSTATUS F2Verify(F2_VCB *v, PVPB vpb)
             check->decode_zstd = DecodeZstd;
             check->hash = HashBytes;
             check->read_blocks = v->Fs.read_blocks;
+            v->Sectors = sectors;
             RtlCopyMemory(&v->Fs, check, sizeof(*check));
             KIRQL saved;
             IoAcquireVpbSpinLock(&saved);

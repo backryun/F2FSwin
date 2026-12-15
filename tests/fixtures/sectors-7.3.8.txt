@@ -1,0 +1,47 @@
+F2FS sector and block sizes on Linux 7.3.8
+
+Each sector-B-L.img.xz contains one 256 MiB F2FS volume without a partition
+table. B is the F2FS block size and L the logical sector size, both in bytes.
+The 512n and 512e tests use identical volume bytes. Physical sector size is
+a property of the virtual device. The 4Kn images were formatted with a
+4096-byte logical sector. No superblock fields were patched.
+
+Block   Logical   log_sectorsize   log_sectors_per_block   log_blocksize
+ 4096       512               9                       3              12
+ 4096      4096              12                       0              12
+16384       512               9                       5              14
+16384      4096              12                       2              14
+
+The only file, probe.bin, has 262281 bytes. Byte i, counted from zero, is
+(17 * i + floor(i / 512) + floor(i / 4096)) mod 251. Its SHA-256 is
+35d96d0f9ff182cb44511906f9a44a393cb4485ce3426f393a00a3ba5fd66b54.
+The uncompressed image hashes are pinned in native/tests/sector_fixture.py.
+
+Preparation
+
+Used f2fs-tools 1.17.0 under WSL2. For each pair, a new 256 MiB file was
+attached to a private loop device with losetup --sector-size L. The backing
+file and blockdev --getss were checked before formatting. The input directory
+files contained only probe.bin. These commands describe the disposable loop
+device used for each pair.
+
+  mkfs.f2fs -f -t 0 -b "$B" -l F2FS-SECTOR -O extra_attr,inode_checksum,sb_checksum "$loop"
+  sload.f2fs -T 1797000000 -f files "$loop"
+  fsck.f2fs --dry-run -N "$loop"
+
+After a clean fsck and loop detach, each image was compressed with xz -T1 -1.
+A fresh format generates a different UUID. Use the checked-in images for
+byte-for-byte comparisons.
+
+Linux reference reads
+
+Booted Linux 7.3.8-0-virt on x86-64 for 4096-byte blocks and
+7.3.8+deb14-arm64-16k on arm64 for 16384-byte blocks. QEMU presented each
+image read-only via virtio-blk with logical_block_size/physical_block_size
+set to 512/512, 512/4096 or 4096/4096. Each guest checked both values in
+/sys/class/block/vda/queue, mounted /dev/vda with -t f2fs -o ro,norecovery,
+hashed probe.bin and unmounted the volume. All six hashes matched.
+
+native/tests/test_sectors.py checks both superblocks and exercises the same
+files through the C parser. native/tests/New-SectorDisks.py adds GPT and
+VHDX containers for the Windows checks recorded in native/tests/HyperV.md.

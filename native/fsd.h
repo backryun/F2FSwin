@@ -47,6 +47,7 @@ typedef struct _F2_CCB {
 
 typedef struct _F2_VCB {
     PDEVICE_OBJECT Target;
+    FILE_FS_SECTOR_SIZE_INFORMATION Sectors;
     PVPB Vpb;
     PVOID Bounce;
     ULONG BounceBlocks;
@@ -82,6 +83,7 @@ typedef struct _F2_VCB {
 NTSTATUS F2Status(F2_VCB *v, int code);
 VOID F2Trace(F2_VCB *v, PCWSTR action, F2_CCB *c, ULONG detail);
 NTSTATUS F2Mount(PDRIVER_OBJECT driver, PIO_STACK_LOCATION stack);
+NTSTATUS F2GetSectors(PDEVICE_OBJECT target, PFILE_FS_SECTOR_SIZE_INFORMATION result);
 NTSTATUS F2Verify(F2_VCB *v, PVPB vpb);
 VOID F2Detach(F2_VCB *v);
 VOID F2ScheduleRetirement(F2_VCB *v);

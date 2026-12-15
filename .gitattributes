@@ -2,3 +2,4 @@
 /LICENSE -text
 native/vendor/** -text
 tests/fixtures/*.gz binary
+tests/fixtures/*.xz binary

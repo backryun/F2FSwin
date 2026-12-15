@@ -105,11 +105,46 @@ AllocationSize(const F2_NODE *node, ULONG blockSize)
     return (FileSize(node) + blockSize - 1) & ~((LONGLONG)blockSize - 1);
 }
 
-static ULONG
-SectorSize(const F2_VCB *v)
+static BOOLEAN
+ValidLogicalSector(ULONG bytes)
 {
-    ULONG size = v->Target->SectorSize;
-    return size >= 512 && size <= F2_BLOCK && (size & (size - 1)) == 0 ? size : 512;
+    return bytes >= 512 && bytes <= F2_BLOCK && (bytes & (bytes - 1)) == 0;
+}
+
+/* Mount and verify run at PASSIVE_LEVEL. Ordinary volume queries only
+ * read the committed snapshot and never send I/O down the storage stack. */
+NTSTATUS
+F2GetSectors(PDEVICE_OBJECT target, PFILE_FS_SECTOR_SIZE_INFORMATION result)
+{
+    FILE_FS_SECTOR_SIZE_INFORMATION info = {0};
+    NTSTATUS status = FsRtlGetSectorSizeInformation(target, &info);
+    if (status == STATUS_INVALID_DEVICE_REQUEST || status == STATUS_NOT_SUPPORTED ||
+        status == STATUS_NOT_IMPLEMENTED) {
+        /* The device object may still have its creation-time default
+         * (512 even on 4Kn). Use it only if the query is unsupported. */
+        RtlZeroMemory(&info, sizeof(info));
+        info.LogicalBytesPerSector = target->SectorSize ? target->SectorSize : 512;
+        info.PhysicalBytesPerSectorForAtomicity = info.LogicalBytesPerSector;
+        info.PhysicalBytesPerSectorForPerformance = info.LogicalBytesPerSector;
+        info.ByteOffsetForSectorAlignment = SSINFO_OFFSET_UNKNOWN;
+        info.ByteOffsetForPartitionAlignment = SSINFO_OFFSET_UNKNOWN;
+    } else if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
+    ULONG logical = info.LogicalBytesPerSector;
+    ULONG atomic = info.PhysicalBytesPerSectorForAtomicity;
+    ULONG performance = info.PhysicalBytesPerSectorForPerformance;
+    if (!ValidLogicalSector(logical) ||
+        atomic < logical || (atomic & (atomic - 1)) != 0 ||
+        performance < logical || (performance & (performance - 1)) != 0)
+        return STATUS_BAD_DEVICE_TYPE;
+
+    /* FsRtl leaves the filesystem-specific field to us. All lower reads
+     * use a page-aligned buffer in multiples of the 4 KiB transfer unit. */
+    info.FileSystemEffectivePhysicalBytesPerSectorForAtomicity = min(atomic, F2_BLOCK);
+    *result = info;
+    return STATUS_SUCCESS;
 }
 
 static ULONG
@@ -372,7 +407,7 @@ NTSTATUS
 F2QueryVolume(F2_VCB *v, FS_INFORMATION_CLASS type, PVOID buffer, ULONG size, PULONG_PTR written)
 {
     static const UNICODE_STRING fileSystemName = RTL_CONSTANT_STRING(L"F2FS");
-    ULONG sector = SectorSize(v);
+    ULONG sector = v->Sectors.LogicalBytesPerSector;
     ULONG sectorsPerUnit = v->Fs.block_size / sector;
     ULONGLONG units = v->Fs.bytes / v->Fs.block_size;
 
@@ -432,12 +467,7 @@ F2QueryVolume(F2_VCB *v, FS_INFORMATION_CLASS type, PVOID buffer, ULONG size, PU
     }
     case FileFsSectorSizeInformation: {
         F2_FIXED(FILE_FS_SECTOR_SIZE_INFORMATION, out);
-        out->LogicalBytesPerSector = sector;
-        out->PhysicalBytesPerSectorForAtomicity = sector;
-        out->PhysicalBytesPerSectorForPerformance = sector;
-        out->FileSystemEffectivePhysicalBytesPerSectorForAtomicity = sector;
-        out->ByteOffsetForSectorAlignment = SSINFO_OFFSET_UNKNOWN;
-        out->ByteOffsetForPartitionAlignment = SSINFO_OFFSET_UNKNOWN;
+        *out = v->Sectors;
         break;
     }
     default:

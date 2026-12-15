@@ -429,6 +429,100 @@ static void Directory(void)
     Check(allocations == 0);
 }
 
+static FILE_FS_SECTOR_SIZE_INFORMATION reported;
+static NTSTATUS sectorStatus;
+static ULONG sectorCalls;
+
+NTSTATUS FsRtlGetSectorSizeInformation(PDEVICE_OBJECT target, PFILE_FS_SECTOR_SIZE_INFORMATION info)
+{
+    Check(target == &disk);
+    ++sectorCalls;
+    *info = reported;
+    return sectorStatus;
+}
+
+static void Sectors(void)
+{
+    static const struct { USHORT logical; ULONG physical; } formats[] = {
+        {512, 512}, {512, 4096}, {4096, 4096}
+    };
+    for (ULONG i = 0; i < RTL_NUMBER_OF(formats); ++i) {
+        ULONG logical = formats[i].logical;
+        ULONG physical = formats[i].physical;
+        disk.SectorSize = formats[i].logical;
+        reported.LogicalBytesPerSector = logical;
+        reported.PhysicalBytesPerSectorForAtomicity = physical;
+        reported.PhysicalBytesPerSectorForPerformance = physical;
+        reported.FileSystemEffectivePhysicalBytesPerSectorForAtomicity = MAXULONG;
+        reported.Flags = SSINFO_FLAGS_ALIGNED_DEVICE | SSINFO_FLAGS_PARTITION_ALIGNED_ON_DEVICE;
+        Check(F2GetSectors(&disk, &volume.Sectors) == STATUS_SUCCESS);
+        ULONG calls = sectorCalls;
+        for (ULONG block = F2_BLOCK; block <= F2_MAX_BLOCK; block *= 4) {
+            volume.Fs.block_size = block;
+            volume.Fs.bytes = 256u << 20;
+            FILE_FS_SECTOR_SIZE_INFORMATION info;
+            Check(F2QueryVolume(&volume, FileFsSectorSizeInformation, &info, sizeof(info) - 1,
+                                &written) == STATUS_INFO_LENGTH_MISMATCH && !written);
+            Check(F2QueryVolume(&volume, FileFsSectorSizeInformation, &info, sizeof(info),
+                                &written) == STATUS_SUCCESS && written == sizeof(info));
+            Check(info.LogicalBytesPerSector == logical && info.PhysicalBytesPerSectorForAtomicity == physical &&
+                  info.PhysicalBytesPerSectorForPerformance == physical &&
+                  info.FileSystemEffectivePhysicalBytesPerSectorForAtomicity == physical &&
+                  info.Flags == reported.Flags && !info.ByteOffsetForSectorAlignment &&
+                  !info.ByteOffsetForPartitionAlignment);
+            FILE_FS_SIZE_INFORMATION size;
+            FILE_FS_FULL_SIZE_INFORMATION full;
+            FILE_FS_FULL_SIZE_INFORMATION_EX ex;
+            Check(F2QueryVolume(&volume, FileFsSizeInformation, &size, sizeof(size), &written) == STATUS_SUCCESS);
+            Check(F2QueryVolume(&volume, FileFsFullSizeInformation, &full, sizeof(full), &written) == STATUS_SUCCESS);
+            Check(F2QueryVolume(&volume, FileFsFullSizeInformationEx, &ex, sizeof(ex), &written) == STATUS_SUCCESS);
+            Check(size.BytesPerSector == logical && full.BytesPerSector == logical && ex.BytesPerSector == logical);
+            Check(size.SectorsPerAllocationUnit * logical == block && full.SectorsPerAllocationUnit * logical == block &&
+                  ex.SectorsPerAllocationUnit * logical == block && ex.ActualTotalAllocationUnits * block == volume.Fs.bytes);
+            Check(sectorCalls == calls);
+        }
+    }
+    /* An unavailable query and a failed device read are different cases. */
+    FILE_FS_SECTOR_SIZE_INFORMATION info;
+    sectorStatus = STATUS_NOT_SUPPORTED;
+    Check(F2GetSectors(&disk, &info) == STATUS_SUCCESS && info.LogicalBytesPerSector == 4096 &&
+          !info.Flags && info.ByteOffsetForSectorAlignment == SSINFO_OFFSET_UNKNOWN &&
+          info.ByteOffsetForPartitionAlignment == SSINFO_OFFSET_UNKNOWN);
+    disk.SectorSize = 0;
+    Check(F2GetSectors(&disk, &info) == STATUS_SUCCESS && info.LogicalBytesPerSector == 512);
+    sectorStatus = STATUS_IO_DEVICE_ERROR;
+    Check(F2GetSectors(&disk, &info) == sectorStatus && info.LogicalBytesPerSector == 512);
+    sectorStatus = STATUS_SUCCESS;
+    reported.PhysicalBytesPerSectorForPerformance = 8192;
+    reported.Flags = SSINFO_FLAGS_NO_SEEK_PENALTY;
+    reported.ByteOffsetForSectorAlignment = SSINFO_OFFSET_UNKNOWN;
+    reported.ByteOffsetForPartitionAlignment = 4096;
+    Check(F2GetSectors(&disk, &info) == STATUS_SUCCESS && info.LogicalBytesPerSector == 4096 &&
+          info.PhysicalBytesPerSectorForPerformance == 8192 && info.PhysicalBytesPerSectorForAtomicity == 4096 &&
+          info.Flags == reported.Flags && info.ByteOffsetForSectorAlignment == SSINFO_OFFSET_UNKNOWN &&
+          info.ByteOffsetForPartitionAlignment == 4096);
+    /* A default sector size on the target object must not veto 4Kn. */
+    disk.SectorSize = 512;
+    Check(F2GetSectors(&disk, &info) == STATUS_SUCCESS && info.LogicalBytesPerSector == 4096);
+    reported.PhysicalBytesPerSectorForAtomicity = 8192;
+    Check(F2GetSectors(&disk, &info) == STATUS_SUCCESS && info.PhysicalBytesPerSectorForAtomicity == 8192 &&
+          info.FileSystemEffectivePhysicalBytesPerSectorForAtomicity == F2_BLOCK);
+    disk.SectorSize = 0;
+    reported.LogicalBytesPerSector = 8192;
+    Check(F2GetSectors(&disk, &info) == STATUS_BAD_DEVICE_TYPE);
+    reported.LogicalBytesPerSector = 4096;
+    reported.PhysicalBytesPerSectorForAtomicity = 512;
+    Check(F2GetSectors(&disk, &info) == STATUS_BAD_DEVICE_TYPE);
+    reported.PhysicalBytesPerSectorForAtomicity = 4096;
+    reported.PhysicalBytesPerSectorForPerformance = 6144;
+    Check(F2GetSectors(&disk, &info) == STATUS_BAD_DEVICE_TYPE);
+    sectorStatus = STATUS_INVALID_DEVICE_REQUEST;
+    disk.SectorSize = 768;
+    Check(F2GetSectors(&disk, &info) == STATUS_BAD_DEVICE_TYPE);
+    disk.SectorSize = 4096;
+    puts("PASS 512n/512e/4Kn across 4/16 KiB units, sector metadata, unsupported queries and device errors.");
+}
+
 static void Attributes(void)
 {
     UNICODE_STRING path = RTL_CONSTANT_STRING(L"\\e\xD83D\xDE42.txt");
@@ -1049,6 +1143,7 @@ int main(void)
     Names();
     DirectoryFormats();
     Directory();
+    Sectors();
     Attributes();
     Paths();
     Casefold();

@@ -8,6 +8,17 @@ It does not parse a partition table, attach a raw image or assign a drive
 letter. For VM tests, [New-TestDisk.py](tests/New-TestDisk.py) wraps a
 fixture in a partitioned VHD.
 
+At mount, the driver queries the storage stack for logical and physical
+sector sizes and alignment. A successful volume verification refreshes
+these values. A change in logical sector size requires a new mount.
+If the query is unsupported, the driver uses the device object's sector
+size (512 bytes if unset) and reports unknown alignment offsets.
+
+On [512e media](tests/HyperV.md), Windows sees 512 logical bytes per sector
+and 4096 physical bytes per sector. A 16 KiB F2FS allocation unit therefore
+contains 32 logical sectors on 512e and four on 4Kn. The lower read path
+uses page-aligned buffers and transfers multiples of 4096 bytes in both cases.
+
 ## From a path to a block
 
 1. [volume.c](volume.c) checks the device length and provides the block read

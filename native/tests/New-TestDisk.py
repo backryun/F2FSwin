@@ -34,9 +34,16 @@ FIRST_USABLE = 2 + TABLE_SECTORS
 HEADS = 16
 
 
-def configure_geometry(partition_length, sectors_per_track):
+def configure_geometry(partition_length, sectors_per_track, *, sector_size=512):
+    global SECTOR, TABLE_SECTORS, FIRST_PARTITION, FIRST_USABLE
     global PARTITION_LENGTH, LAST_PARTITION, SECTORS_PER_TRACK
     global CYLINDERS, TOTAL_SECTORS, DISK_LENGTH, LAST_LBA, LAST_USABLE
+    if sector_size not in (512, 4096) or partition_length % sector_size:
+        raise ValueError("Unsupported GPT sector geometry")
+    SECTOR = sector_size
+    TABLE_SECTORS = COUNT * ENTRY_SIZE // SECTOR
+    FIRST_PARTITION = PARTITION_OFFSET // SECTOR
+    FIRST_USABLE = 2 + TABLE_SECTORS
     PARTITION_LENGTH = partition_length
     LAST_PARTITION = (PARTITION_OFFSET + partition_length) // SECTOR - 1
     SECTORS_PER_TRACK = sectors_per_track
@@ -335,7 +342,7 @@ def protective_mbr():
     mbr = bytearray(SECTOR)
     struct.pack_into("<B3sB3sII", mbr, 446, 0, b"\x00\x02\x00", 0xEE,
                      b"\xff\xff\xff", 1, LAST_LBA)
-    mbr[510:] = b"\x55\xaa"
+    mbr[510:512] = b"\x55\xaa"
     return mbr
 
 
