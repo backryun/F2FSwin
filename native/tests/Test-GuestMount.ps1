@@ -18,6 +18,7 @@ param(
     [Parameter(ParameterSetName='Recovery')][switch]$Recovery,
     [Parameter(ParameterSetName='Orphans')][ValidateSet('Small','Wide','Conflict')][string]$Orphans,
     [Parameter(ParameterSetName='Replay')][switch]$Replay,
+    [Parameter(ParameterSetName='Fsync')][ValidateSet('Small','Wide','BadCrc')][string]$Fsync,
     [Parameter(ParameterSetName='ReplayConflict')][switch]$ReplayConflict,
     [Parameter(ParameterSetName='Links')][switch]$Links,
     [Parameter(ParameterSetName='Lookup')][switch]$Lookup,
@@ -90,6 +91,24 @@ if ($Bulk) {
     $diskBytes = 270950400L
     $partitionBytes = 256MB
     $writeProbe = 'keep.txt'
+} elseif ($Fsync) {
+    switch ($Fsync) {
+        'Small' {
+            $diskId = [guid]'398fdf01-db5b-46aa-9619-cc91bf8ded34'
+            $partId = [guid]'377d022e-f252-467c-a095-6db3383a99d4'
+        }
+        'Wide' {
+            $diskId = [guid]'c8656551-e792-41c8-bf67-718f14c71237'
+            $partId = [guid]'364f80d2-5989-4d98-8719-c43bd1153e94'
+        }
+        'BadCrc' {
+            $diskId = [guid]'ee4ba0c0-60a1-49cb-973f-3f9cbb145696'
+            $partId = [guid]'6cf07592-4010-49b6-b052-c19edb905dc3'
+        }
+    }
+    $diskBytes = 270950400L
+    $partitionBytes = 256MB
+    $writeProbe = 'added.bin'
 } elseif ($Replay -or $ReplayConflict) {
     $diskId = [guid]'be483fed-9679-42d8-9665-06e082c9044f'
     $partId = [guid]'48cf1b03-4e71-4765-83bf-7510d4ab37be'
@@ -219,7 +238,7 @@ if ($part.DriveLetter -ne $Letter) {
 $check = Get-Partition -DriveLetter $Letter
 if ([guid]$check.Guid -ne [guid]$part.Guid -or $check.DiskNumber -ne $part.DiskNumber) { throw 'Drive mapping changed.' }
 $drive = [IO.DriveInfo]::new($root)
-if ($ReplayConflict -or $Readonly16 -eq 'Conflict' -or $Orphans -eq 'Conflict') {
+if ($ReplayConflict -or $Readonly16 -eq 'Conflict' -or $Orphans -eq 'Conflict' -or $Fsync -eq 'BadCrc') {
     # Probe the filesystem after identifying the test partition. A missing
     # drive or a stopped service must never count as a rejected mount.
     if (!('F2RejectedMountProbe' -as [type])) {
@@ -242,7 +261,7 @@ public static class F2RejectedMountProbe {
         if ($code -notin 1005,1393) { throw "Unexpected mount result $code" }
         if ((Get-CimInstance Win32_SystemDriver -Filter "Name='F2FSwin'").State -ne 'Running' -or
             [guid](Get-Partition -DriveLetter $Letter).Guid -ne $partId) { throw 'Lost test volume or service.' }
-        "PASS rejected duplicate claim, attempt $attempt, Win32 $code"
+        "PASS rejected damaged volume, attempt $attempt, Win32 $code"
     }
     return
 }

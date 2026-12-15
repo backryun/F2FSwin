@@ -6,34 +6,51 @@
 #define WARM_NODE 1u
 #define RECOVERY_DIR_LIMIT 4096u
 
-/* Orphans are recorded in unlink order. Sort once without recursion or
- * a second allocation, then use binary search on every lookup. */
-static void sift_orphan(uint32_t *ids, uint32_t root, uint32_t count)
+/* Heap sort keeps stack use constant. Chronological indices break ties
+ * so records for one inode or nid stay in their original log order. */
+enum order { ORPHAN_ID, LOG_INODE, LOG_NID, LOG_POSITION };
+
+static int before(const F2_VOLUME *v, enum order key, uint32_t a, uint32_t b)
+{
+    if (key == ORPHAN_ID) return a < b;
+    const F2_LOG_NODE *x = &v->log[a], *y = &v->log[b];
+    if (key == LOG_NID) {
+        if (x->nid != y->nid) return x->nid < y->nid;
+    } else {
+        if (x->ino != y->ino) return x->ino < y->ino;
+        if (key == LOG_POSITION && (x->flags >> 3) != (y->flags >> 3))
+            return (x->flags >> 3) < (y->flags >> 3);
+    }
+    return a < b;
+}
+
+static void sift_index(const F2_VOLUME *v, enum order key, uint32_t *ids, uint32_t root, uint32_t count)
 {
     uint32_t value = ids[root];
     while (root < count / 2) {
         uint32_t child = root * 2 + 1;
-        if (child + 1 < count && ids[child] < ids[child + 1]) ++child;
-        if (ids[child] <= value) break;
+        if (child + 1 < count && before(v, key, ids[child], ids[child + 1])) ++child;
+        if (!before(v, key, value, ids[child])) break;
         ids[root] = ids[child];
         root = child;
     }
     ids[root] = value;
 }
 
-static void sort_orphans(uint32_t *ids, uint32_t count)
+static void sort_index(const F2_VOLUME *v, enum order key, uint32_t *ids, uint32_t count)
 {
+    if (count < 2) return;
     for (uint32_t i = count / 2; i; --i)
-        sift_orphan(ids, i - 1, count);
+        sift_index(v, key, ids, i - 1, count);
     for (uint32_t i = count - 1; i; --i) {
         uint32_t last = ids[i];
         ids[i] = ids[0];
         ids[0] = last;
-        sift_orphan(ids, 0, i);
+        sift_index(v, key, ids, 0, i);
     }
 }
 
-static int recover_orphans(F2_VOLUME *v, const uint8_t *head, F2_ALLOC_ORPHANS allocate)
+static int recover_orphans(F2_VOLUME *v, const uint8_t *head, F2_GROW grow)
 {
     uint32_t start = v->checkpoint_block + v->payload + 1;
     if (start == v->summary_start) return F2_OK;
@@ -62,7 +79,7 @@ static int recover_orphans(F2_VOLUME *v, const uint8_t *head, F2_ALLOC_ORPHANS a
                 return F2_BAD;
             for (uint32_t i = count; i < slots; ++i)
                 if (le32(list + i * 4)) return F2_BAD;
-            v->orphans = allocate ? allocate(v->context, total) : NULL;
+            v->orphans = grow ? grow(v->context, NULL, 0, total * (uint32_t)sizeof(uint32_t)) : NULL;
             if (!v->orphans) return F2_NO_MEMORY;
         }
         for (uint32_t i = 0; i < count; ++i) {
@@ -73,7 +90,7 @@ static int recover_orphans(F2_VOLUME *v, const uint8_t *head, F2_ALLOC_ORPHANS a
     }
     for (uint32_t i = 1; i < total; ++i)
         if (v->orphans[i] < v->orphans[i - 1]) { sorted = 0; break; }
-    if (!sorted) sort_orphans(v->orphans, total);
+    if (!sorted) sort_index(v, ORPHAN_ID, v->orphans, total);
     for (uint32_t i = 1; i < total; ++i)
         if (v->orphans[i] == v->orphans[i - 1]) return F2_BAD;
 
@@ -93,7 +110,7 @@ static int recover_orphans(F2_VOLUME *v, const uint8_t *head, F2_ALLOC_ORPHANS a
 
 /* A previous clean unmount can still be the latest checkpoint after a
  * remount and crash. Probe its next warm-node slot as well. */
-static int scan_log(F2_VOLUME *v, const uint8_t *head)
+static int scan_log(F2_VOLUME *v, const uint8_t *head, F2_GROW grow)
 {
     uint32_t segment = le32(head + CP_CUR_NODE_SEG + 4 * WARM_NODE);
     uint32_t next = le16(head + CP_CUR_NODE_OFF + 2 * WARM_NODE);
@@ -104,6 +121,7 @@ static int scan_log(F2_VOLUME *v, const uint8_t *head)
         expected |= (uint64_t)le32(head + le32(head + CP_CRC)) << 32;
     uint64_t mask = (v->cp_flags & CP_NOCRC_RECOVERY) ? UINT32_MAX : UINT64_MAX;
     F2_RECOVERY *view = &v->recovery;
+    uint32_t capacity = 0;
     for (;;) {
         if (!is_main(v, block)) return F2_BAD;
         int status = load_page(v, block, CP_OTHER_PAGE);
@@ -131,11 +149,23 @@ static int scan_log(F2_VOLUME *v, const uint8_t *head)
                     current == v->current_data[j].segment) return F2_BAD;
         }
         if (stale) return F2_OK;
-        if (view->count == F2_LOG_NODES) return F2_UNSUPPORTED;
+        if (view->count == F2_LOG_MAX) return F2_UNSUPPORTED;
         if (!(v->cp_flags & CP_CRC_RECOVERY) || (v->cp_flags & CP_NOCRC_RECOVERY) ||
             head[CP_ALLOC_TYPE + DATA_SUMMARIES + WARM_NODE] != ALLOC_LFS)
             return F2_UNSUPPORTED;
-        F2_LOG_NODE *r = &view->log[view->count++];
+        /* A clean mount never allocates a log. Only the records need to
+         * survive growth. Build the trailing indices after the last read. */
+        if (view->count == capacity) {
+            capacity = capacity ? capacity * 2 : 16;
+            if (capacity > F2_LOG_MAX) capacity = F2_LOG_MAX;
+            uint32_t bytes = capacity * (uint32_t)(sizeof(*v->log) + 3 * sizeof(uint32_t));
+            uint32_t used = view->count * (uint32_t)sizeof(*v->log);
+            void *padded = grow ? grow(v->context, v->log, used, bytes) : NULL;
+            if (!padded) return F2_NO_MEMORY;
+            v->log = padded;
+        }
+        F2_LOG_NODE *r = &v->log[view->count++];
+        memset(r, 0, sizeof(*r));
         r->block = block;
         r->nid = le32(footer);
         r->ino = le32(footer + 4);
@@ -166,61 +196,96 @@ static int scan_log(F2_VOLUME *v, const uint8_t *head)
             uint32_t dest = (following - v->main_blk) / BLOCKS_PER_SEGMENT;
             if (dest == segment) return F2_BAD;
             for (uint32_t i = 0; i < view->count; ++i)
-                if ((view->log[i].block - v->main_blk) / BLOCKS_PER_SEGMENT == dest)
+                if ((v->log[i].block - v->main_blk) / BLOCKS_PER_SEGMENT == dest)
                     return F2_BAD;
         }
         block = following;
     }
 }
 
-/* The final fsync for each owner commits the preceding records for that
- * owner only. Keep the last image of each nid in that committed prefix. */
+/* The latest inode can omit the dentry bit set by an earlier fsync. */
+static int inherit_dentry(F2_VOLUME *v, F2_LOG_NODE *r, const F2_LOG_NODE *prior)
+{
+    if (!(prior->flags & LOG_FSYNC)) return F2_UNSUPPORTED;
+    int rc = load_page(v, prior->block, NODE_PAGE);
+    if (rc != F2_OK) return rc;
+    rc = load_page(v, r->block, CP_OTHER_PAGE);
+    if (rc != F2_OK) return rc;
+    const uint8_t *a = v->scratch[NODE_PAGE], *b = v->scratch[CP_OTHER_PAGE];
+    uint32_t n = le32(a + 88);
+    if (crc32(SUPER_MAGIC, a, v->block_size) != prior->crc ||
+        crc32(SUPER_MAGIC, b, v->block_size) != r->crc ||
+        le32(a + 68) != le32(b + 68) || !n || n > 255 ||
+        memcmp(a + 84, b + 84, 8 + n)) return F2_BAD;
+    r->flags |= LOG_DENTRY;
+    return F2_OK;
+}
+
+/* Sort indices, leaving the log in disk order for replay and verification.
+ * Reuse the name index to hold each owner's exclusive commit boundary. */
 static int select_log(F2_VOLUME *v)
 {
     F2_RECOVERY *view = &v->recovery;
-    for (uint32_t i = 0; i < view->count; ++i) {
-        F2_LOG_NODE *r = &view->log[i];
-        uint32_t last = 0;
-        for (uint32_t j = i; j < view->count; ++j) {
-            const F2_LOG_NODE *other = &view->log[j];
-            if (other->ino == r->ino && (other->flags & LOG_FSYNC))
-                last = j + 1;
+    uint32_t count = view->count;
+    v->by_nid = (uint32_t *)(v->log + count);
+    v->by_path = v->by_nid + count;
+    v->by_name = v->by_path + count;
+    uint32_t *limit = v->by_name;
+    for (uint32_t i = 0; i < count; ++i)
+        v->by_nid[i] = v->by_path[i] = i;
+    sort_index(v, LOG_INODE, v->by_path, count);
+    uint32_t last = 0, owner_id = 0;
+    for (uint32_t j = count; j; --j) {
+        uint32_t i = v->by_path[j - 1];
+        const F2_LOG_NODE *r = &v->log[i];
+        if (owner_id != r->ino) {
+            owner_id = r->ino;
+            last = 0;
         }
-        if (!last) continue;
-        int replaced = 0;
-        for (uint32_t j = i + 1; j < last; ++j) {
-            const F2_LOG_NODE *other = &view->log[j];
-            if (other->nid != r->nid) continue;
-            if (r->ino != other->ino || (r->flags >> 3) != (other->flags >> 3))
-                return F2_BAD;
-            replaced = 1;
-        }
-        if (replaced) continue;
-        uint32_t offset = r->flags >> 3;
-        if (offset && (r->flags & LOG_DENTRY)) return F2_UNSUPPORTED;
-        /* Linux records the last fsynced dentry separately. The latest
-         * inode image may have only the fsync bit after another write. */
-        if (!offset && (r->flags & LOG_DENTRY) && !(r->flags & LOG_FSYNC))
-            return F2_UNSUPPORTED;
-        if (!offset && !(r->flags & LOG_DENTRY)) {
-            for (uint32_t j = i; j; --j) {
-                const F2_LOG_NODE *prior = &view->log[j - 1];
-                if (prior->nid != r->nid || !(prior->flags & LOG_DENTRY)) continue;
-                if (!(prior->flags & LOG_FSYNC)) return F2_UNSUPPORTED;
-                int rc = load_page(v, prior->block, NODE_PAGE);
-                if (rc != F2_OK) return rc;
-                rc = load_page(v, r->block, CP_OTHER_PAGE);
-                if (rc != F2_OK) return rc;
-                const uint8_t *a = v->scratch[NODE_PAGE], *b = v->scratch[CP_OTHER_PAGE];
-                uint32_t n = le32(a + 88);
-                if (crc32(SUPER_MAGIC, a, v->block_size) != prior->crc ||
-                    crc32(SUPER_MAGIC, b, v->block_size) != r->crc ||
-                    le32(a + 68) != le32(b + 68) || !n || n > 255 ||
-                    memcmp(a + 84, b + 84, 8 + n)) return F2_BAD;
-                r->flags |= LOG_DENTRY;
-                break;
+        if (!last && (r->flags & LOG_FSYNC)) last = i + 1;
+        limit[i] = last;
+    }
+
+    sort_index(v, LOG_NID, v->by_nid, count);
+    uint32_t selected = 0;
+    const F2_LOG_NODE *dentry = NULL;
+    for (uint32_t j = 0; j < count; ++j) {
+        uint32_t i = v->by_nid[j];
+        F2_LOG_NODE *r = &v->log[i];
+        if (dentry && dentry->nid != r->nid) dentry = NULL;
+        if (r->flags & LOG_DENTRY) dentry = r;
+        if (!limit[i]) continue;
+        if (j + 1 < count && v->by_nid[j + 1] < limit[i]) {
+            const F2_LOG_NODE *next = &v->log[v->by_nid[j + 1]];
+            if (next->nid == r->nid) {
+                if (next->ino != r->ino || (next->flags >> 3) != (r->flags >> 3))
+                    return F2_BAD;
+                continue;
             }
         }
+        if (selected && v->log[v->by_nid[selected - 1]].nid == r->nid) return F2_BAD;
+        if ((r->flags & LOG_DENTRY) && ((r->flags >> 3) || !(r->flags & LOG_FSYNC)))
+            return F2_UNSUPPORTED;
+        if (!(r->flags >> 3) && !(r->flags & LOG_DENTRY) && dentry) {
+            int rc = inherit_dentry(v, r, dentry);
+            if (rc != F2_OK) return rc;
+        }
+        v->by_nid[selected] = v->by_path[selected] = i;
+        ++selected;
+        r->selected = 1;
+    }
+    sort_index(v, LOG_POSITION, v->by_path, selected);
+    for (uint32_t j = 1; j < selected; ++j) {
+        const F2_LOG_NODE *a = &v->log[v->by_path[j - 1]], *b = &v->log[v->by_path[j]];
+        if (a->ino == b->ino && (a->flags >> 3) == (b->flags >> 3)) return F2_BAD;
+    }
+
+    /* Lookups must see the checkpoint until every selected record has
+     * been checked against its original NAT entry and inode layout. */
+    for (uint32_t i = 0; i < count; ++i) {
+        F2_LOG_NODE *r = &v->log[i];
+        if (!r->selected) continue;
+        uint32_t offset = r->flags >> 3;
         uint32_t owner, old;
         int status = checkpoint_nat(v, r->nid, &owner, &old, &r->version);
         if (status != F2_OK) return status;
@@ -266,14 +331,8 @@ static int select_log(F2_VOLUME *v)
                         r->new_roots |= (uint8_t)(1u << k);
             }
         }
-        for (uint32_t j = 0; j < i; ++j) {
-            const F2_LOG_NODE *other = &view->log[j];
-            if (other->selected && other->ino == r->ino && (other->flags >> 3) == offset)
-                return F2_BAD;
-        }
-        if (replayed(v, r->nid)) return F2_BAD;
-        r->selected = 1;
     }
+    view->selected = selected;
     return F2_OK;
 }
 
@@ -308,7 +367,7 @@ static int claim_log_data(F2_VOLUME *v, const F2_LOG_NODE *r, uint32_t block, ui
         if (!active) {
             if (le16(sit) & SIT_COUNT_MASK) return F2_UNSUPPORTED;
             for (uint32_t j = 0; j < view->count; ++j)
-                if ((view->log[j].block - v->main_blk) / BLOCKS_PER_SEGMENT == segment)
+                if ((v->log[j].block - v->main_blk) / BLOCKS_PER_SEGMENT == segment)
                     return F2_BAD;
         }
         if (view->data_count == F2_LOG_DATA_SEGMENTS) return F2_UNSUPPORTED;
@@ -319,7 +378,7 @@ static int claim_log_data(F2_VOLUME *v, const F2_LOG_NODE *r, uint32_t block, ui
         if (v->current_data[i].segment == segment && bit < v->current_data[i].entry_count)
             return F2_BAD;
     if (*claim) return F2_BAD;
-    uint32_t index = (uint32_t)(r - v->recovery.log);
+    uint32_t index = (uint32_t)(r - v->log);
     *claim = ((index + 1) << 16) | slot;
     return F2_OK;
 }
@@ -394,9 +453,10 @@ static int validate_new_root(F2_VOLUME *v, uint32_t ino, unsigned slot, uint32_t
     if (status != F2_OK) return status;
     if (old || replayed(v, nid)) return F2_BAD;
     int found = 0;
-    for (uint32_t j = 0; j < v->recovery.count; ++j) {
-        const F2_LOG_NODE *r = &v->recovery.log[j];
-        if (!r->selected || r->ino != ino || !r->created) continue;
+    for (uint32_t j = log_path_start(v, ino, 0); j < v->recovery.selected; ++j) {
+        const F2_LOG_NODE *r = &v->log[v->by_path[j]];
+        if (r->ino != ino) break;
+        if (!r->created) continue;
         LOG_PATH leaf = {0};
         if (leaf_path(v, r->flags >> 3, &leaf) && leaf.slot == slot) found = 1;
     }
@@ -511,14 +571,15 @@ static int recover_name(F2_VOLUME *v, F2_LOG_NODE *r, uint32_t *budget)
     if (!r->created) return F2_UNSUPPORTED;
     r->parent = parent;
     r->replaced = replaced;
+    v->by_name[v->recovery.names++] = (uint32_t)(r - v->log);
     return F2_OK;
 }
 
-static int recover_view(F2_VOLUME *v, const uint8_t *head, F2_ALLOC_ORPHANS allocate_orphans)
+static int recover_view(F2_VOLUME *v, const uint8_t *head, F2_GROW grow)
 {
-    int status = recover_orphans(v, head, allocate_orphans);
+    int status = recover_orphans(v, head, grow);
     if (status != F2_OK) return status;
-    status = scan_log(v, head);
+    status = scan_log(v, head, grow);
     if (status != F2_OK) return status;
     if (!(v->cp_flags & CP_UNMOUNT) || v->recovery.count) {
         if (!(v->cp_flags & CP_CRC_RECOVERY) || (v->cp_flags & CP_NOCRC_RECOVERY))
@@ -540,14 +601,14 @@ static int recover_view(F2_VOLUME *v, const uint8_t *head, F2_ALLOC_ORPHANS allo
     status = select_log(v);
     if (status != F2_OK) return status;
     for (uint32_t i = 0; i < v->recovery.count; ++i) {
-        F2_LOG_NODE *r = &v->recovery.log[i];
+        F2_LOG_NODE *r = &v->log[i];
         if (!r->selected) continue;
         status = validate_log_node(v, r);
         if (status != F2_OK) return status;
     }
     uint32_t budget = RECOVERY_DIR_LIMIT;
     for (uint32_t i = 0; i < v->recovery.count; ++i) {
-        F2_LOG_NODE *r = &v->recovery.log[i];
+        F2_LOG_NODE *r = &v->log[i];
         if (!r->selected || !(r->flags & LOG_DENTRY)) continue;
         status = recover_name(v, r, &budget);
         if (status != F2_OK) return status;

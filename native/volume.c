@@ -225,17 +225,25 @@ static uint8_t *ReserveWorkspace(void *context, unsigned slot, uint32_t bytes)
     return v->Workspace[slot].Data;
 }
 
-static uint32_t *AllocateOrphans(void *context, uint32_t count)
+static void *GrowRecovery(void *context, void *old, uint32_t used, uint32_t bytes)
 {
     UNREFERENCED_PARAMETER(context);
-    return ExAllocatePool2(POOL_FLAG_NON_PAGED, (SIZE_T)count * sizeof(uint32_t), F2_TAG);
+    void *p = ExAllocatePool2(POOL_FLAG_NON_PAGED, bytes, F2_TAG);
+    if (p && old) {
+        RtlCopyMemory(p, old, used);
+        ExFreePoolWithTag(old, F2_TAG);
+    }
+    return p;
 }
 
-static VOID FreeOrphans(F2_VOLUME *fs)
+static VOID FreeRecovery(F2_VOLUME *fs)
 {
     if (fs->orphans) ExFreePoolWithTag(fs->orphans, F2_TAG);
+    if (fs->log) ExFreePoolWithTag(fs->log, F2_TAG);
     fs->orphans = NULL;
-    fs->recovery.orphan_count = 0;
+    fs->log = NULL;
+    fs->by_nid = fs->by_path = fs->by_name = NULL;
+    fs->recovery.count = fs->recovery.selected = fs->recovery.names = fs->recovery.orphan_count = 0;
 }
 
 /* Both read callbacks complete all lower I/O before returning. After detach the
@@ -245,7 +253,7 @@ static VOID FreeReadBuffers(F2_VCB *v)
     F2DropLinkIndex(v);
     F2DropNames(v);
     FreeWorkspace(v);
-    FreeOrphans(&v->Fs);
+    FreeRecovery(&v->Fs);
     if (v->Scratch) ExFreePoolWithTag(v->Scratch, F2_TAG);
     v->Scratch = NULL;
     v->Fs.scratch = NULL;
@@ -339,7 +347,7 @@ NTSTATUS F2Mount(PDRIVER_OBJECT driver, PIO_STACK_LOCATION stack)
     v->Vpb = vpb;
     v->Capacity = capacity;
     v->Verifying = TRUE;
-    int rc = f2_mount(&v->Fs, ReadBlock, v, capacity, ReserveWorkspace, v->Scratch, AllocateOrphans);
+    int rc = f2_mount(&v->Fs, ReadBlock, v, capacity, ReserveWorkspace, v->Scratch, GrowRecovery);
     v->Verifying = FALSE;
     FreeWorkspace(v); /* The mount-time allocation map is no longer needed. */
     if (rc != F2_OK) {
@@ -400,7 +408,7 @@ NTSTATUS F2Verify(F2_VCB *v, PVPB vpb)
          * backing pages, including when verification returns a retryable error. */
         v->Fs.scratch_valid = 0;
         int rc = f2_mount(check, ReadBlock, v, min(capacity, v->Capacity),
-                          ReserveWorkspace, v->Scratch, AllocateOrphans);
+                          ReserveWorkspace, v->Scratch, GrowRecovery);
         v->Verifying = FALSE;
         if (!v->Fs.decoded) FreeWorkspace(v);
         /* A failed read says nothing about media identity. Keep verification
@@ -420,9 +428,10 @@ NTSTATUS F2Verify(F2_VCB *v, PVPB vpb)
             check->hash = HashBytes;
             check->read_blocks = v->Fs.read_blocks;
             v->Sectors = sectors;
-            FreeOrphans(&v->Fs);
+            FreeRecovery(&v->Fs);
             RtlCopyMemory(&v->Fs, check, sizeof(*check));
             check->orphans = NULL; /* Ownership passed to the live volume. */
+            check->log = NULL;
             KIRQL saved;
             IoAcquireVpbSpinLock(&saved);
             if (vpb->RealDevice->Vpb == vpb && !FlagOn(vpb->Flags, VPB_REMOVE_PENDING))
@@ -432,7 +441,7 @@ NTSTATUS F2Verify(F2_VCB *v, PVPB vpb)
             IoReleaseVpbSpinLock(saved);
         }
     }
-    FreeOrphans(check);
+    FreeRecovery(check);
     ExFreePoolWithTag(check, F2_TAG);
     if (status == STATUS_WRONG_VOLUME) F2Detach(v);
     return status;

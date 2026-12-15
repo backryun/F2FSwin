@@ -625,10 +625,10 @@ static int parse_checkpoint(F2_VOLUME *v, uint32_t address, unsigned slot)
 }
 
 static int check_ro_allocation(F2_VOLUME *v, const uint8_t *head);
-static int recover_view(F2_VOLUME *v, const uint8_t *head, F2_ALLOC_ORPHANS allocate_orphans);
+static int recover_view(F2_VOLUME *v, const uint8_t *head, F2_GROW grow);
 
 int f2_mount(F2_VOLUME *v, F2_READ_BLOCK read_block, void *context, uint64_t capacity,
-             F2_RESERVE reserve, F2_SCRATCH *scratch, F2_ALLOC_ORPHANS allocate_orphans)
+             F2_RESERVE reserve, F2_SCRATCH *scratch, F2_GROW grow)
 {
     memset(v, 0, sizeof(*v));
     if (capacity < 2u * F2_BLOCK)
@@ -677,7 +677,7 @@ int f2_mount(F2_VOLUME *v, F2_READ_BLOCK read_block, void *context, uint64_t cap
     if (v->features & FEATURE_RO) {
         status = check_ro_allocation(v, v->scratch[use_second ? CP_SECOND_PAGE : CP_FIRST_PAGE]);
     } else {
-        status = recover_view(v, v->scratch[use_second ? CP_SECOND_PAGE : CP_FIRST_PAGE], allocate_orphans);
+        status = recover_view(v, v->scratch[use_second ? CP_SECOND_PAGE : CP_FIRST_PAGE], grow);
     }
     if (status != F2_OK)
         return status;
@@ -734,6 +734,8 @@ int f2_same_recovery(const F2_VOLUME *a, const F2_VOLUME *b)
 {
     if (memcmp(&a->recovery, &b->recovery, sizeof(a->recovery)) != 0)
         return 0;
+    if (a->recovery.count && memcmp(a->log, b->log, a->recovery.count * sizeof(*a->log)))
+        return 0;
     return !a->recovery.orphan_count ||
         memcmp(a->orphans, b->orphans, a->recovery.orphan_count * sizeof(uint32_t)) == 0;
 }
@@ -747,16 +749,20 @@ static int is_orphan(const F2_VOLUME *v, uint32_t ino)
         if (v->orphans[mid] < ino) lo = mid + 1;
         else hi = mid;
     }
-    for (uint32_t i = 0; i < v->recovery.count; ++i)
-        if (v->recovery.log[i].replaced == ino) return 1;
+    for (uint32_t i = 0; i < v->recovery.names; ++i)
+        if (v->log[v->by_name[i]].replaced == ino) return 1;
     return 0;
 }
 
 static const F2_LOG_NODE *replayed(const F2_VOLUME *v, uint32_t nid)
 {
-    for (uint32_t i = 0; i < v->recovery.count; ++i) {
-        const F2_LOG_NODE *record = &v->recovery.log[i];
-        if (record->selected && record->nid == nid) return record;
+    uint32_t lo = 0, hi = v->recovery.selected;
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2;
+        const F2_LOG_NODE *record = &v->log[v->by_nid[mid]];
+        if (record->nid == nid) return record;
+        if (record->nid < nid) lo = mid + 1;
+        else hi = mid;
     }
     return NULL;
 }
@@ -1227,11 +1233,24 @@ typedef struct {
 
 /* Fsync writes leaves, not the new intermediate index pages. A leaf
  * validated at mount can supply a path missing from the checkpoint. */
+static uint32_t log_path_start(const F2_VOLUME *v, uint32_t ino, uint32_t offset)
+{
+    uint32_t lo = 0, hi = v->recovery.selected;
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2;
+        const F2_LOG_NODE *r = &v->log[v->by_path[mid]];
+        if (r->ino < ino || (r->ino == ino && (r->flags >> 3) < offset)) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
+}
+
 static uint32_t missing_leaf(const F2_VOLUME *v, uint32_t ino, uint32_t offset)
 {
-    for (uint32_t i = 0; i < v->recovery.count; ++i) {
-        const F2_LOG_NODE *r = &v->recovery.log[i];
-        if (r->selected && r->created && r->ino == ino && (r->flags >> 3) == offset)
+    uint32_t i = log_path_start(v, ino, offset);
+    if (i < v->recovery.selected) {
+        const F2_LOG_NODE *r = &v->log[v->by_path[i]];
+        if (r->created && r->ino == ino && (r->flags >> 3) == offset)
             return r->nid;
     }
     return 0;
@@ -1326,7 +1345,7 @@ static int address_for_page(F2_VOLUME *v, const F2_NODE *node, uint8_t inode_ver
     if (block != 0) {
         uint32_t *claim = recovery_owner(v, block);
         if (claim && *claim) {
-            const F2_LOG_NODE *r = &v->recovery.log[(*claim >> 16) - 1];
+            const F2_LOG_NODE *r = &v->log[(*claim >> 16) - 1];
             if (r->nid != parent_nid || r->ino != node->ino ||
                 (*claim & 0xffffu) != parent_offset || r->version != parent_version)
                 return F2_BAD;
@@ -1784,11 +1803,11 @@ static int directory_scan(F2_VOLUME *v, const F2_NODE *dir, uint64_t *cursor,
                 return F2_BAD;
             if (is_orphan(v, ino)) {
                 uint32_t i;
-                for (i = 0; i < v->recovery.count; ++i) {
-                    const F2_LOG_NODE *r = &v->recovery.log[i];
+                for (i = 0; i < v->recovery.names; ++i) {
+                    const F2_LOG_NODE *r = &v->log[v->by_name[i]];
                     if (r->replaced == ino && r->parent == dir->ino) break;
                 }
-                if (i == v->recovery.count) return F2_BAD;
+                if (i == v->recovery.names) return F2_BAD;
                 continue;
             }
 
@@ -1805,8 +1824,9 @@ static int directory_scan(F2_VOLUME *v, const F2_NODE *dir, uint64_t *cursor,
     /* Append newly committed names after all physical directory slots.
      * The cursor remains monotonic even for holes and skipped log records. */
     uint64_t base = count * slots;
-    for (uint32_t i = 0; i < v->recovery.count; ++i) {
-        const F2_LOG_NODE *r = &v->recovery.log[i];
+    for (uint32_t n = 0; n < v->recovery.names; ++n) {
+        uint32_t i = v->by_name[n];
+        const F2_LOG_NODE *r = &v->log[i];
         if (r->parent != dir->ino || base + i < position)
             continue;
         uint32_t address;

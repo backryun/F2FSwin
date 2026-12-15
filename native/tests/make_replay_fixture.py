@@ -103,9 +103,13 @@ def log_blocks(raw):
     block = main + segment * 512 + struct.unpack_from("<H", raw, base + 70)[0]
     stamp = raw[base:base + 4] + raw[base + 4092:base + 4096]
     chain = []
-    while raw[block * 4096 + 4084:block * 4096 + 4092] == stamp:
-        if block in chain or len(chain) >= 768:
+    seen = set()
+    while True:
+        if block in seen or not main <= block < len(raw) // 4096:
             raise ValueError("Unexpected fsync chain")
+        if raw[block * 4096 + 4084:block * 4096 + 4092] != stamp:
+            break
+        seen.add(block)
         chain.append(block)
         block = struct.unpack_from("<I", raw, block * 4096 + 4092)[0]
     if len(chain) <= 128 or len({(b - main) // 512 for b in chain}) < 2:

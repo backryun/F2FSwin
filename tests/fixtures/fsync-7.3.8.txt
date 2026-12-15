@@ -1,0 +1,53 @@
+SPDX-License-Identifier: GPL-3.0-only
+
+Long fsync chains on Linux 7.3.8
+
+Both 256 MiB images have 512-byte logical sectors, 512 blocks per segment,
+feature mask 0x968 and checkpoint flags 0x44. The selected pack starts at
+block 1024. The first page after the 1,052 matching records has a different
+checkpoint stamp.
+
+Block     Guest kernel                 Warm-node block ranges (inclusive)
+4096      7.3.8-0-virt x86_64          4610..5119, 6656..7167, 7680..7709
+16384     7.3.8+deb14-arm64-16k        4610..5119, 6144..6655, 7168..7197
+
+The Linux helper creates first.bin and second.bin with step zero, fsyncs
+each and calls syncfs. It writes steps 1 through 1050 to first.bin except
+for multiples of three, which go to second.bin. Each write is followed by
+fsync. Steps 1051 and 1052 create and overwrite added.bin. Only the first
+of those two inode records has the dentry bit. The guest resets via SysRq
+without unmounting. The 4 KiB image uses data blocks for the files while
+the 16 KiB image keeps them inline.
+
+A read-only boot with ro,norecovery shows only the two step-zero files.
+A writable Linux boot replays a separate copy. Each file is 4,096 bytes.
+The first eight bytes are the decimal step with leading zeroes, followed
+by a NUL and 4,087 repetitions of the byte 65 + (step mod 26).
+
+SHA-256 of Linux file data
+
+dd2d0fdc48196a7552e38981e4d8df7a6123dbe4d6f7f78fe90374d3dccc793a  step 0
+5ad4d2954e95a0fd2cc8b33a96c18b43dbccb7ba029f851b36de33048dc82355  first.bin   step 1049
+60c955786bcd2eef6c5d536a9415d8f08871d78cece74132338d60e807bed811  second.bin  step 1050
+51bd29046c7387a57a53bbd519047894ae6fd836a7e67e8393da973a6bbda905  added.bin   step 1052
+
+SHA-256 of uncompressed reset images
+
+9c3f6af10135d2c45bd3bb31aa5aef641000b942120cd0d3479ae3f8bcc4f2f6  fsync-4096-7.3.8.img
+c0053e4732e7cdee06eead7fff929896ea4eb434da51afd753aff6a22b6a04de  fsync-16384-7.3.8.img
+
+Reproduction
+
+Use the guest runtimes, block sizes and fresh regular files described in
+orphans-7.3.8.txt. Format each image with f2fs-tools 1.17.0 and the labels
+FSYNC-4096 and FSYNC-16384. Compile native/tests/long_fsync.c as a static
+Linux executable for each guest. From the repository root, run once per
+block size with a fresh work directory.
+
+  uv run --no-sync -- python -I native/tests/make_orphan_fixture.py \
+    --long-fsync --base "base-$b.img" --qemu "$qemu_system" \
+    --share "$qemu_share" --runtime "$runtime" --helper "$helper" \
+    --work "fsync-$b"
+
+Timestamps and UUIDs vary between runs. The Hyper-V rejection case flips
+one checksum bit at byte 368 of block 7709 on a private 4 KiB image copy.

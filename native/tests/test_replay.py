@@ -114,14 +114,15 @@ def check_limit(lib, raw, chain):
         image.mutate(block * BLOCK_SIZE, template.modified[chain[0]])
         if i == 0:
             assert image.modified[block] == original
-    # A matching 769th page exceeds the bounded view. Replacing it with
-    # a stale tail must allow exactly 768 records through the same path.
-    with opened(lib, image, UNSUPPORTED):
-        pass
+    # Both sides of the former fixed array boundary must now replay.
+    with opened(lib, image) as vol:
+        assert lib.replay_count(vol.handle) == 769
+        compare(vol, False)
     image.flip(blocks[-1] * BLOCK_SIZE + 4088)
     with opened(lib, image) as vol:
         compare(vol, False)
-    print("PASS 768 records across three segments and refusal at 769.")
+        assert lib.replay_count(vol.handle) == 768
+    print("PASS 768 and 769 records across three segments.")
 
 
 def check_data_limit(lib, raw, chain):
@@ -143,6 +144,7 @@ def check_data_limit(lib, raw, chain):
 if __name__ == "__main__":
     dll = c.CDLL(str(Path(sys.argv[1]).resolve()))
     bind(dll)
+    dll.replay_count.argtypes = [c.c_void_p]
     data = fixture(STEM)
     digest = "d068df318c5cc982281ce829cf2cc94b0c955bfcebd0d41f2743ebc99d9a345b"
     assert hashlib.sha256(data).hexdigest() == digest

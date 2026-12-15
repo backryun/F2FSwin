@@ -352,6 +352,36 @@ RECOVERY = DiskLayout(
     UUID("01a276df-ca6c-74b9-89b0-2bc6323681a7"),
     GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
 )
+FSYNC4 = DiskLayout(
+    "fsync-4096-7.3.8",
+    Fixture(FIXTURES / "fsync-4096-7.3.8.img.xz",
+            "9c3f6af10135d2c45bd3bb31aa5aef641000b942120cd0d3479ae3f8bcc4f2f6",
+            "F2FS Fsync 4K"),
+    UUID("398fdf01-db5b-46aa-9619-cc91bf8ded34"),
+    UUID("377d022e-f252-467c-a095-6db3383a99d4"),
+    UUID("dab5221b-690f-4335-8769-8f484fe4ff32"),
+    GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
+)
+FSYNC16 = DiskLayout(
+    "fsync-16384-7.3.8",
+    Fixture(FIXTURES / "fsync-16384-7.3.8.img.xz",
+            "c0053e4732e7cdee06eead7fff929896ea4eb434da51afd753aff6a22b6a04de",
+            "F2FS Fsync 16K"),
+    UUID("c8656551-e792-41c8-bf67-718f14c71237"),
+    UUID("364f80d2-5989-4d98-8719-c43bd1153e94"),
+    UUID("fa1dd1ed-cba9-411f-a617-a0c30a111a02"),
+    GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
+)
+FSYNC_BAD = DiskLayout(
+    "fsync-bad",
+    Fixture(FSYNC4.fixture.path,
+            "f555d76ac0335785fb8133b6e6adc5c8727af0401e9206a41f2f4f421548105e",
+            "F2FS Fsync Bad CRC"),
+    UUID("ee4ba0c0-60a1-49cb-973f-3f9cbb145696"),
+    UUID("6cf07592-4010-49b6-b052-c19edb905dc3"),
+    UUID("d333788b-f5ba-4151-8f86-cc2fa1ac089a"),
+    GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
+)
 REPLAY = DiskLayout(
     "replay-7.3.8",
     Fixture(FIXTURES / "replay-7.3.8.img.gz",
@@ -451,6 +481,13 @@ def write_disk(path, layout=READ_ONLY):
                 disk.write(block)
                 remaining -= len(block)
             validate(not source.read(1), "fixture length")
+        if layout == FSYNC_BAD:
+            # Corrupt only the last inode checksum, beyond the old 768-record limit.
+            validate(original.hexdigest() == FSYNC4.fixture.sha256, "fsync source SHA-256")
+            location = PARTITION_OFFSET + 7709 * 4096 + 368
+            validate(read_at(disk, location, 1) == b"\x78", "last inode checksum")
+            disk.seek(location)
+            disk.write(b"\x79")
         if layout == ORPHANS_CONFLICT:
             # Repeat the first orphan in the final block of the private copy.
             validate(original.hexdigest() == ORPHANS4.fixture.sha256, "orphan source SHA-256")
@@ -642,6 +679,12 @@ def main():
                          help="16K multi-block orphan checkpoint")
     options.add_argument("--orphans-conflict", dest="layout", action="store_const", const=ORPHANS_CONFLICT,
                          help="duplicate orphan across checkpoint blocks")
+    options.add_argument("--fsync4", dest="layout", action="store_const", const=FSYNC4,
+                         help="4K multi-segment fsync log with 1052 records")
+    options.add_argument("--fsync16", dest="layout", action="store_const", const=FSYNC16,
+                         help="16K multi-segment fsync log with 1052 records")
+    options.add_argument("--fsync-bad", dest="layout", action="store_const", const=FSYNC_BAD,
+                         help="damaged final inode in a long fsync log")
     options.add_argument("--packed-ssa", dest="layout", action="store_const", const=PACKED_SSA,
                          help="Create a 256 MiB F2FS packed SSA test partition with 16 KiB blocks.")
     options.add_argument("--plain-ssa", dest="layout", action="store_const", const=PLAIN_SSA,
@@ -680,7 +723,7 @@ def main():
     args = parser.parse_args()
     layout = args.layout
     if layout in (PACKED_SSA, PLAIN_SSA, WIDE, COMBINED, READONLY16, READONLY16_PACKED,
-                  READONLY16_CONFLICT, ORPHANS4, ORPHANS16, ORPHANS_CONFLICT):
+                  READONLY16_CONFLICT, ORPHANS4, ORPHANS16, ORPHANS_CONFLICT, FSYNC4, FSYNC16, FSYNC_BAD):
         # The larger fixtures require 63 sectors per track under the VHD CHS rules.
         configure_geometry(256 * MIB, 63)
     else:

@@ -42,9 +42,10 @@ typedef int (*F2_READ_BLOCKS)(void *context, uint64_t block, uint32_t count, uin
  * Only a compressed verity file needs both slots at the same time. */
 enum { F2_WORK_MAIN, F2_WORK_PROOF, F2_WORK_COUNT };
 typedef uint8_t *(*F2_RESERVE)(void *context, unsigned slot, uint32_t size);
-/* One independent, aligned allocation per mount candidate. The caller
- * releases volume->orphans on failure, replacement or detach. */
-typedef uint32_t *(*F2_ALLOC_ORPHANS)(void *context, uint32_t count);
+/* Grow an independent mount allocation, preserving used bytes. On
+ * failure the old pointer remains owned by the candidate. The caller
+ * releases both orphans and log on failure, replacement or detach. */
+typedef void *(*F2_GROW)(void *context, void *old, uint32_t used, uint32_t bytes);
 /* Kernel callers wrap the codec in a stack callout. Return 1 on success,
  * 0 for invalid frame data, or -1 if the callout could not be run. */
 typedef int (*F2_DECODE_ZSTD)(const uint8_t *, uint32_t, uint8_t *, uint32_t, void *, uint32_t);
@@ -73,7 +74,7 @@ typedef struct {
 /* Bounded replay state, copied with the volume on media verification.
  * A record identifies a pinned page on the read-only device, not a buffer
  * in the scratch cache shared with a candidate mount. */
-#define F2_LOG_NODES 768u
+#define F2_LOG_MAX UINT16_MAX /* One-based record number in the high half of a claim. */
 #define F2_LOG_DATA_SEGMENTS 10u
 typedef struct {
     uint32_t block, nid, ino, flags, crc, parent, replaced;
@@ -81,8 +82,7 @@ typedef struct {
 } F2_LOG_NODE;
 
 typedef struct {
-    uint32_t count, orphan_count;
-    F2_LOG_NODE log[F2_LOG_NODES];
+    uint32_t count, selected, names, orphan_count;
     /* One 1-based log index and one slot number per new data block. */
     uint32_t node_segment[3], data_count, data_segment[F2_LOG_DATA_SEGMENTS];
     uint32_t owner[F2_LOG_DATA_SEGMENTS][512];
@@ -117,6 +117,8 @@ typedef struct {
     F2_READ_BLOCKS read_blocks; /* Install after a successful mount. */
     F2_HASH hash;
     uint32_t *orphans; /* Sorted inode numbers, separate from reusable workspace. */
+    F2_LOG_NODE *log; /* One allocation with three trailing arrays of log indices. */
+    uint32_t *by_nid, *by_path, *by_name;
     F2_RECOVERY recovery;
 } F2_VOLUME;
 
@@ -128,7 +130,7 @@ typedef struct {
 } F2_ENTRY;
 
 int f2_mount(F2_VOLUME *v, F2_READ_BLOCK read_block, void *context, uint64_t capacity,
-             F2_RESERVE reserve, F2_SCRATCH *scratch, F2_ALLOC_ORPHANS allocate_orphans);
+             F2_RESERVE reserve, F2_SCRATCH *scratch, F2_GROW grow);
 int f2_same_recovery(const F2_VOLUME *a, const F2_VOLUME *b);
 int f2_inode(F2_VOLUME *v, uint32_t ino, F2_NODE *out);
 /* Read raw, aligned xattr entries with no header or terminator. Supply

@@ -92,8 +92,17 @@ or in a segment that was empty and inactive at the checkpoint. Each
 belongs to one node and slot. Existing blocks must retain their checkpoint
 owner and slot. The driver checks the log again on media verification.
 
-The in-memory view holds up to 768 log records and claims on ten data
-segments. The orphan list must fit in the checkpoint pack. Name checks
+The log grows on demand. A mount with no matching records allocates
+no log. The driver sorts indices by inode and node ID to find each
+file's last fsync and the last committed image of each node. It keeps
+the original record order for directory entries and media verification.
+The [Linux reset images](../tests/fixtures/fsync-7.3.8.txt) each have
+1,052 records spanning three node segments.
+
+Each data block claim stores a one-based, 16-bit log index. A chain
+longer than 65,535 records fails the mount, including superseded and
+uncommitted records. New data blocks can span up to ten data segments.
+The orphan list must fit in the checkpoint pack. Name checks
 are limited to 4,096 directory scan steps in total and parents up to
 256 blocks. If a required update cannot be represented, mounting fails.
 This includes arbitrary renames, creation in casefolded directories,

@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""Create a Linux 7.3.8 orphan checkpoint and compare two independent boots.
+"""Create a Linux 7.3.8 crash image and compare two independent boots.
 
-Use a fresh 256 MiB base image and a static hold_orphans.c for each guest.
-See tests/fixtures/orphans-7.3.8.txt for the runtime and format options.
+Use a fresh 256 MiB base image and a static hold_orphans.c or long_fsync.c
+for each guest. See tests/fixtures/{orphans,fsync}-7.3.8.txt.
 """
 
 import argparse
@@ -49,6 +49,16 @@ $bb mkdir -p /mnt/f2fs
     return runtime / "Image", files, setup
 
 
+def update(step):
+    return f"{step:08d}".encode() + b"\0" + bytes([65 + step % 26]) * (4096 - 9)
+
+
+def fsync_files(replayed):
+    if not replayed:
+        return {"first.bin": update(0), "second.bin": update(0)}
+    return {"first.bin": update(1049), "second.bin": update(1050), "added.bin": update(1052)}
+
+
 def generate(args):
     work = args.work.resolve()
     work.mkdir(parents=True)
@@ -60,10 +70,11 @@ def generate(args):
         raise ValueError("Unexpected F2FS block size")
     block = 1 << bits
     wide = block == 16384
+    label = "FSYNC" if args.long_fsync else "ORPHAN"
     if (args.base.stat().st_size != 256 << 20 or
-            not sb[124:188].startswith(f"ORPHAN-{block}\0".encode("utf-16le"))):
-        raise ValueError("Expected a freshly formatted orphan test image")
-    stem = f"orphans-{block}-7.3.8"
+            not sb[124:188].startswith(f"{label}-{block}\0".encode("utf-16le"))):
+        raise ValueError("Expected a freshly formatted test image")
+    stem = f"{'fsync' if args.long_fsync else 'orphans'}-{block}-7.3.8"
     image = work / f"{stem}.img"
     shutil.copyfile(args.base, image)
     kernel, files, setup = runtime_files(args.runtime.resolve(), work, wide)
@@ -94,9 +105,18 @@ $bb dd if=/after of=added.txt bs=4096 conv=fsync
 $bb echo 'RESET NOW'
 echo b >/proc/sysrq-trigger
 """
-    log = boot("write", image, """
+    prepare = """
 $bb mount -t f2fs -o rw,mode=lfs,background_gc=off /dev/vda /mnt/f2fs
 cd /mnt/f2fs
+"""
+    if args.long_fsync:
+        log = boot("write", image, prepare + """
+/long || $bb poweroff -f
+echo 'RESET NOW'
+echo b >/proc/sysrq-trigger
+""", extra={"long": (EXEC, args.helper.read_bytes())})
+    else:
+        log = boot("write", image, prepare + """
 $bb cp /keep keep.txt
 export bb
 /hold "$bb" || $bb poweroff -f
@@ -121,9 +141,12 @@ $bb umount /mnt/f2fs
 echo READ-COMPLETE
 $bb poweroff -f
 """, readonly)
-        expected = {"keep.txt": KEEP}
-        if not readonly:
-            expected["added.txt"] = AFTER
+        if args.long_fsync:
+            expected = fsync_files(not readonly)
+        else:
+            expected = {"keep.txt": KEEP}
+            if not readonly:
+                expected["added.txt"] = AFTER
         hashes = {name: sha for sha, name in re.findall(r"^([a-f0-9]{64})  (.+)$", log, re.M)}
         if ("READ-COMPLETE" not in log or digest(image) != original or
                 hashes != {name: hashlib.sha256(data).hexdigest() for name, data in expected.items()}):
@@ -136,6 +159,7 @@ $bb poweroff -f
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--long-fsync", action="store_true", help="Use the long_fsync.c helper")
     for option in ("qemu", "share", "runtime", "base", "helper", "work"):
         parser.add_argument("--" + option, type=Path, required=True)
     generate(parser.parse_args())
