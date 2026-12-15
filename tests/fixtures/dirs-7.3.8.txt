@@ -1,0 +1,58 @@
+SPDX-License-Identifier: GPL-3.0-only
+
+Large directory replay on Linux 7.3.8
+
+Both reset images use 512-byte logical sectors, 512 blocks per segment,
+feature mask 0x968 and checkpoint flags 0x44. The selected pack starts at
+block 1024. Directory many has inode 4. Its logical size includes holes.
+
+Block  Image    Guest kernel             Directory blocks   Allocated   Warm nodes
+4096   256 MiB  7.3.8-0-virt x86_64      2045               1486        16658..16661
+16384  512 MiB  7.3.8+deb14-arm64-16k    509                376         16713..16716
+
+The guest writes 10,000 files numbered 0 through 9999. Each file name
+uses the format row-%05u-%0176u.txt with the number in both fields.
+Its contents are "record %05u" followed by LF. The guest writes two
+more files and calls syncfs. It then unlinks and recreates replace.txt,
+creates three more files and resets without unmounting. Each new file
+is fsynced before the next operation.
+
+Name                Checkpoint   After replay    TEA hash
+replace.txt         before       after           87cbc8a7
+file-058145.txt     original     original        fae2e2ad
+file-062009.txt     absent       new             fae2e2ad
+file-028019.txt     absent       alpha           8d625c9b
+file-075349.txt     absent       beta            8d625c9b
+
+All present files end in LF. The first collision spans the checkpoint
+and the log. The second pair consists of two distinct logged names.
+A Linux boot with ro,norecovery checks all 10,002 checkpoint files.
+A writable boot on a separate copy checks all 10,005 recovered files.
+The helper verifies each name and its complete contents, then counts
+directory entries. Neither comparison changes the original reset image.
+
+SHA-256 of uncompressed reset images
+
+5f9b59726f41ac2590cbbe95d52256859785028244c5dd0335e35cd4a6d237fd  dirs-4096-7.3.8.img
+4332b213c52a814c6467d2bf657c22dad1dd48f813bb5e5a5b3c295bb52c0f85  dirs-16384-7.3.8.img
+
+Reproduction
+
+Use the QEMU runtimes described in orphans-7.3.8.txt. Compile
+native/tests/dir_replay.c as a static Linux executable for each guest.
+Use a new regular file of the size above for each block size and
+f2fs-tools 1.17.0. Set b, qemu_system, qemu_share, runtime and helper
+for the corresponding guest and run from the repository root.
+
+  mkfs.f2fs -f -t 0 -b "$b" -l "DIRS-$b" \
+    -O extra_attr,inode_checksum,sb_checksum,inode_crtime,flexible_inline_xattr \
+    "base-$b.img"
+  uv run --no-sync -- python -I native/tests/make_orphan_fixture.py \
+    --dirs --base "base-$b.img" --qemu "$qemu_system" \
+    --share "$qemu_share" --runtime "$runtime" --helper "$helper" \
+    --work "dirs-$b"
+
+Timestamps, UUIDs and allocation can vary. The Hyper-V conflict case
+only changes a disposable copy of the pinned 4 KiB image. The checkpoint
+entry for file-058145.txt at block 34304, byte offset 2164, points at
+new inode 10009 instead of 10007. Its name and hash stay untouched.

@@ -742,7 +742,20 @@ int f2_same_recovery(const F2_VOLUME *a, const F2_VOLUME *b)
         memcmp(a->orphans, b->orphans, a->recovery.orphan_count * sizeof(uint32_t)) == 0;
 }
 
-static int is_orphan(const F2_VOLUME *v, uint32_t ino)
+static const F2_LOG_NODE *replacement(const F2_VOLUME *v, uint32_t ino)
+{
+    uint32_t lo = 0, hi = v->recovery.replacements;
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2;
+        const F2_LOG_NODE *r = &v->log[v->by_replaced[mid]];
+        if (r->replaced == ino) return r;
+        if (r->replaced < ino) lo = mid + 1;
+        else hi = mid;
+    }
+    return NULL;
+}
+
+static int checkpoint_orphan(const F2_VOLUME *v, uint32_t ino)
 {
     uint32_t lo = 0, hi = v->recovery.orphan_count;
     while (lo < hi) {
@@ -751,9 +764,12 @@ static int is_orphan(const F2_VOLUME *v, uint32_t ino)
         if (v->orphans[mid] < ino) lo = mid + 1;
         else hi = mid;
     }
-    for (uint32_t i = 0; i < v->recovery.names; ++i)
-        if (v->log[v->by_name[i]].replaced == ino) return 1;
     return 0;
+}
+
+static int is_orphan(const F2_VOLUME *v, uint32_t ino)
+{
+    return checkpoint_orphan(v, ino) || replacement(v, ino) != NULL;
 }
 
 static const F2_LOG_NODE *replayed(const F2_VOLUME *v, uint32_t nid)
@@ -1718,8 +1734,53 @@ typedef struct {
     uint32_t length, hash;
 } F2_PROBE;
 
+/* Hash matches are candidates. Read the pinned log page in a slot that
+ * cannot displace the current directory or one of its indirect nodes. */
+static int logged_name(F2_VOLUME *v, const F2_LOG_NODE *r, unsigned slot,
+                       const uint8_t **name, uint32_t *length)
+{
+    uint32_t address;
+    int status = map_node(v, r->ino, r->ino, 0, slot, &address, NULL);
+    if (status != F2_OK) return status;
+    const uint8_t *p = v->scratch[slot];
+    *length = le32(p + 88);
+    if (address != r->block || !*length || *length > 255 || le32(p + 84) != r->parent)
+        return F2_BAD;
+    *name = p + 92;
+    return F2_OK;
+}
+
+static int find_logged_name(F2_VOLUME *v, uint32_t count, uint32_t parent,
+                            const F2_PROBE *probe, uint32_t *index)
+{
+    uint32_t lo = 0, hi = count;
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2;
+        const F2_LOG_NODE *r = &v->log[v->by_hash[mid]];
+        if (r->parent < parent || (r->parent == parent && r->name_hash < probe->hash))
+            lo = mid + 1;
+        else hi = mid;
+    }
+    for (; lo < count; ++lo) {
+        const F2_LOG_NODE *r = &v->log[v->by_hash[lo]];
+        if (r->parent != parent || r->name_hash != probe->hash) break;
+        const uint8_t *name;
+        uint32_t length;
+        int status = logged_name(v, r, CP_OTHER_PAGE, &name, &length);
+        if (status != F2_OK) return status;
+        if (length == probe->length && !memcmp(name, probe->name, length)) {
+            *index = v->by_hash[lo];
+            return F2_OK;
+        }
+    }
+    return F2_END;
+}
+
+static int check_checkpoint_name(F2_VOLUME *v, uint32_t parent, uint32_t pending,
+                                 const F2_ENTRY *entry);
+
 static int directory_scan(F2_VOLUME *v, const F2_NODE *dir, uint64_t *cursor,
-                          const F2_PROBE *probe, F2_ENTRY *out)
+                          const F2_PROBE *probe, F2_ENTRY *out, uint32_t pending)
 {
     if (dir->kind != F2_DIR || dir->unsupported || dir->size > DIR_MAX_BYTES)
         return F2_UNSUPPORTED;
@@ -1805,13 +1866,15 @@ static int directory_scan(F2_VOLUME *v, const F2_NODE *dir, uint64_t *cursor,
             uint32_t ino = le32(record + 4);
             if (!valid_nid(v, ino) || ino == dir->ino)
                 return F2_BAD;
-            if (is_orphan(v, ino)) {
-                uint32_t i;
-                for (i = 0; i < v->recovery.names; ++i) {
-                    const F2_LOG_NODE *r = &v->log[v->by_name[i]];
-                    if (r->replaced == ino && r->parent == dir->ino) break;
-                }
-                if (i == v->recovery.names) return F2_BAD;
+            if (checkpoint_orphan(v, ino)) return F2_BAD;
+            const F2_LOG_NODE *r = replacement(v, ino);
+            if (r) {
+                if (r->parent != dir->ino) return F2_BAD;
+                const uint8_t *current;
+                uint32_t size;
+                status = logged_name(v, r, CP_OTHER_PAGE, &current, &size);
+                if (status != F2_OK) return status;
+                if (size != length || memcmp(current, name, length)) return F2_BAD;
                 continue;
             }
 
@@ -1820,30 +1883,41 @@ static int directory_scan(F2_VOLUME *v, const F2_NODE *dir, uint64_t *cursor,
             out->type = record[10];
             memcpy(out->name, name, length);
             out->name[length] = 0;
+            /* During replay keep the inode and indirect traversal live
+             * across entries. The name check uses only CP_OTHER_PAGE. */
+            if (pending) {
+                status = check_checkpoint_name(v, dir->ino, pending, out);
+                if (status != F2_OK) return status;
+                continue;
+            }
             *cursor = page * slots + slot;
             return F2_OK;
         }
     }
+    if (pending) return F2_OK;
     if (probe) return F2_END;
     /* Append newly committed names after all physical directory slots.
      * The cursor remains monotonic even for holes and skipped log records. */
     uint64_t base = count * slots;
-    for (uint32_t n = 0; n < v->recovery.names; ++n) {
-        uint32_t i = v->by_name[n];
+    uint32_t lo = 0, hi = v->recovery.names;
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2, i = v->by_name[mid];
+        uint32_t parent = v->log[i].parent;
+        if (parent < dir->ino || (parent == dir->ino && base + i < position)) lo = mid + 1;
+        else hi = mid;
+    }
+    if (lo < v->recovery.names) {
+        uint32_t i = v->by_name[lo];
         const F2_LOG_NODE *r = &v->log[i];
-        if (r->parent != dir->ino || base + i < position)
-            continue;
-        uint32_t address;
-        status = map_node(v, r->ino, r->ino, 0, NODE_PAGE, &address, NULL);
+        if (r->parent != dir->ino) return F2_END;
+        const uint8_t *name;
+        uint32_t length;
+        status = logged_name(v, r, CP_OTHER_PAGE, &name, &length);
         if (status != F2_OK) return status;
-        const uint8_t *p = v->scratch[NODE_PAGE];
-        uint32_t length = le32(p + 88);
-        if (address != r->block || length == 0 || length > 255 || le32(p + 84) != dir->ino)
-            return F2_BAD;
         out->ino = r->ino;
         out->length = (uint16_t)length;
         out->type = F2_DENTRY_REGULAR; /* Replay accepts regular files only. */
-        memcpy(out->name, p + 92, length);
+        memcpy(out->name, name, length);
         out->name[length] = 0;
         *cursor = base + i + 1;
         return F2_OK;
@@ -1853,17 +1927,35 @@ static int directory_scan(F2_VOLUME *v, const F2_NODE *dir, uint64_t *cursor,
 
 int f2_next(F2_VOLUME *v, const F2_NODE *dir, uint64_t *cursor, F2_ENTRY *out)
 {
-    return directory_scan(v, dir, cursor, NULL, out);
+    return directory_scan(v, dir, cursor, NULL, out, 0);
 }
 
 int f2_lookup_exact(F2_VOLUME *v, const F2_NODE *dir, const uint8_t *name, uint32_t length,
                     const uint8_t *key, uint32_t key_length, F2_ENTRY *out)
 {
     if (!name || !key || !length || length > 255 || !key_length || key_length > 255) return F2_BAD;
-    if (dir->inline_data || dir->size <= 2u * v->block_size || v->recovery.count) return F2_END;
+    if (dir->inline_data || dir->size <= 2u * v->block_size) return F2_END;
     F2_PROBE probe = {name, length, directory_hash(key, key_length)};
+    if (v->recovery.names) {
+        if (dir->kind != F2_DIR || dir->unsupported || dir->size > DIR_MAX_BYTES)
+            return F2_UNSUPPORTED;
+        uint32_t index;
+        int status = find_logged_name(v, v->recovery.names, dir->ino, &probe, &index);
+        if (status == F2_OK) {
+            uint8_t version;
+            status = load_inode_page(v, dir, &version);
+            if (status != F2_OK) return status;
+            out->ino = v->log[index].ino;
+            out->length = (uint16_t)length;
+            out->type = F2_DENTRY_REGULAR;
+            memcpy(out->name, name, length);
+            out->name[length] = 0;
+            return F2_OK;
+        }
+        if (status != F2_END) return status;
+    }
     uint64_t cursor = 0;
-    return directory_scan(v, dir, &cursor, &probe, out);
+    return directory_scan(v, dir, &cursor, &probe, out, 0);
 }
 
 /* Uses this translation unit's private NAT, SIT, inode and directory helpers. */

@@ -76,7 +76,7 @@ typedef struct {
  * in the scratch cache shared with a candidate mount. */
 #define F2_LOG_MAX UINT16_MAX /* One-based record number in the high half of a claim. */
 typedef struct {
-    uint32_t block, nid, ino, flags, crc, parent, replaced;
+    uint32_t block, nid, ino, flags, crc, parent, replaced, name_hash;
     uint8_t version, selected, created, new_roots;
 } F2_LOG_NODE;
 
@@ -88,7 +88,7 @@ typedef struct {
 
 typedef struct {
     uint32_t count, selected, names, orphan_count;
-    uint32_t node_segment[3], run_count;
+    uint32_t node_segment[3], run_count, replacements;
 } F2_RECOVERY;
 
 typedef struct {
@@ -120,8 +120,8 @@ typedef struct {
     F2_READ_BLOCKS read_blocks; /* Install after a successful mount. */
     F2_HASH hash;
     uint32_t *orphans; /* Sorted inode numbers, separate from reusable workspace. */
-    F2_LOG_NODE *log; /* One allocation with three trailing arrays of log indices. */
-    uint32_t *by_nid, *by_path, *by_name;
+    F2_LOG_NODE *log; /* One allocation with five trailing arrays of log indices. */
+    uint32_t *by_nid, *by_path, *by_name, *by_hash, *by_replaced;
     F2_DATA_RUN *runs;
     uint32_t *by_block; /* Trailing index into runs, ordered by physical block. */
     F2_RECOVERY recovery;

@@ -2,7 +2,7 @@
 """Create a Linux 7.3.8 crash image and compare two independent boots.
 
 Use a fresh base image and a static Linux helper for each guest.
-See tests/fixtures/{orphans,fsync,claims}-7.3.8.txt.
+See tests/fixtures/{orphans,fsync,claims,dirs}-7.3.8.txt.
 """
 
 import argparse
@@ -83,8 +83,8 @@ def generate(args):
         raise ValueError("Unexpected F2FS block size")
     block = 1 << bits
     wide = block == 16384
-    label = "CLAIMS" if args.claims else "FSYNC" if args.long_fsync else "ORPHAN"
-    size = (512 if args.claims and wide else 256) << 20
+    label = "DIRS" if args.dirs else "CLAIMS" if args.claims else "FSYNC" if args.long_fsync else "ORPHAN"
+    size = (512 if (args.claims or args.dirs) and wide else 256) << 20
     if (args.base.stat().st_size != size or
             not sb[124:188].startswith(f"{label}-{block}\0".encode("utf-16le"))):
         raise ValueError("Expected a freshly formatted test image")
@@ -123,9 +123,9 @@ echo b >/proc/sysrq-trigger
 $bb mount -t f2fs -o rw,mode=lfs,background_gc=off /dev/vda /mnt/f2fs
 cd /mnt/f2fs
 """
-    if args.long_fsync or args.claims:
-        log = boot("write", image, prepare + """
-/long || $bb poweroff -f
+    if args.long_fsync or args.claims or args.dirs:
+        log = boot("write", image, prepare + f"""
+/long {"create" if args.dirs else ""} || $bb poweroff -f
 echo 'RESET NOW'
 $bb usleep 100000
 echo b >/proc/sysrq-trigger
@@ -145,17 +145,23 @@ export bb
         if not readonly:
             shutil.copyfile(image, disk)
         opts = "ro,norecovery" if readonly else "rw"
+        checks = f"/long {stage} || $bb poweroff -f" if args.dirs else "$bb ls -lai\n$bb sha256sum *"
         log = boot(stage, disk, f"""
 $bb mount -t f2fs -o {opts} /dev/vda /mnt/f2fs
 cd /mnt/f2fs
 test ! -e unlinked.tmp
-$bb ls -lai
-$bb sha256sum *
+{checks}
 cd /
 $bb umount /mnt/f2fs
 echo READ-COMPLETE
 $bb poweroff -f
-""", readonly)
+""", readonly, {"long": (EXEC, args.helper.read_bytes())} if args.dirs else None)
+        if args.dirs:
+            marker = f"Verified {10002 if readonly else 10005} files"
+            if "READ-COMPLETE" not in log or digest(image) != original or marker not in log:
+                raise RuntimeError(f"Unexpected {stage} result in {work}")
+            print(block, stage, marker, flush=True)
+            continue
         if args.claims:
             expected = claims_hashes(block, not readonly)
         else:
@@ -177,6 +183,7 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--long-fsync", action="store_true", help="Use the long_fsync.c helper")
     mode.add_argument("--claims", action="store_true", help="Use the claim_data.c helper")
+    mode.add_argument("--dirs", action="store_true", help="Use the dir_replay.c helper")
     for option in ("qemu", "share", "runtime", "base", "helper", "work"):
         parser.add_argument("--" + option, type=Path, required=True)
     generate(parser.parse_args())

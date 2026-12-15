@@ -247,6 +247,8 @@ static VOID FreeRecovery(F2_VOLUME *fs)
     fs->orphans = NULL;
     fs->log = NULL;
     fs->by_nid = fs->by_path = fs->by_name = NULL;
+    fs->by_hash = fs->by_replaced = NULL;
+    fs->recovery.replacements = 0;
     fs->recovery.count = fs->recovery.selected = fs->recovery.names = fs->recovery.orphan_count = 0;
 }
 

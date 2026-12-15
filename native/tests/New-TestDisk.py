@@ -352,6 +352,36 @@ RECOVERY = DiskLayout(
     UUID("01a276df-ca6c-74b9-89b0-2bc6323681a7"),
     GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
 )
+DIRS4 = DiskLayout(
+    "dirs-4096-7.3.8",
+    Fixture(FIXTURES / "dirs-4096-7.3.8.img.xz",
+            "5f9b59726f41ac2590cbbe95d52256859785028244c5dd0335e35cd4a6d237fd",
+            "F2FS Directory Replay 4K"),
+    UUID("b220092b-3e5c-4326-86aa-7a405b15348d"),
+    UUID("f7564138-8b05-4def-91f6-86516600671a"),
+    UUID("1c9ed97d-676a-483b-a30f-8101b5f3e0f1"),
+    GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
+)
+DIRS16 = DiskLayout(
+    "dirs-16384-7.3.8",
+    Fixture(FIXTURES / "dirs-16384-7.3.8.img.xz",
+            "4332b213c52a814c6467d2bf657c22dad1dd48f813bb5e5a5b3c295bb52c0f85",
+            "F2FS Directory Replay 16K"),
+    UUID("05e5b933-5cb9-4ad9-94c3-c64490ccbc05"),
+    UUID("3c46ca32-a110-4d63-99aa-6879fc1a7dbc"),
+    UUID("fde6ceae-9f05-4fd3-8e14-eb44c20d6c76"),
+    GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
+)
+DIRS_CONFLICT = DiskLayout(
+    "dirs-conflict",
+    Fixture(DIRS4.fixture.path,
+            "1dc1b3d624371dbdd800646b0203ca6fd7bcb10b45c57269fb0550b0375ceae5",
+            "F2FS Directory Replay Conflict"),
+    UUID("b81fbab6-a87d-4cab-9b5e-f48f3bab5af6"),
+    UUID("f5d21e09-332c-4c0f-bd59-2b956323d7e3"),
+    UUID("b368d51b-4ac6-410a-b0e7-e484723f9b52"),
+    GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
+)
 CLAIMS4 = DiskLayout(
     "claims-4096-7.3.8",
     Fixture(FIXTURES / "claims-4096-7.3.8.img.xz",
@@ -511,6 +541,14 @@ def write_disk(path, layout=READ_ONLY):
                 disk.write(block)
                 remaining -= len(block)
             validate(not source.read(1), "fixture length")
+        if layout == DIRS_CONFLICT:
+            # A checkpoint entry under a different name points to the
+            # newly logged inode of replace.txt.
+            validate(original.hexdigest() == DIRS4.fixture.sha256, "directory source SHA-256")
+            location = PARTITION_OFFSET + 34304 * 4096 + 2164 + 4
+            validate(read_at(disk, location, 4) == struct.pack("<I", 10007), "original file inode")
+            disk.seek(location)
+            disk.write(struct.pack("<I", 10009))
         if layout == CLAIMS_CONFLICT:
             # The last direct leaf now claims the first block of bulk.bin again.
             validate(original.hexdigest() == CLAIMS4.fixture.sha256, "claims source SHA-256")
@@ -716,6 +754,12 @@ def main():
                          help="16K multi-block orphan checkpoint")
     options.add_argument("--orphans-conflict", dest="layout", action="store_const", const=ORPHANS_CONFLICT,
                          help="duplicate orphan across checkpoint blocks")
+    options.add_argument("--dirs4", dest="layout", action="store_const", const=DIRS4,
+                         help="4K replay in a directory with 10002 checkpoint entries")
+    options.add_argument("--dirs16", dest="layout", action="store_const", const=DIRS16,
+                         help="16K replay in a directory with 10002 checkpoint entries")
+    options.add_argument("--dirs-conflict", dest="layout", action="store_const", const=DIRS_CONFLICT,
+                         help="unexpected checkpoint alias for a newly logged inode")
     options.add_argument("--claims4", dest="layout", action="store_const", const=CLAIMS4,
                          help="4K fsync data across fourteen segments")
     options.add_argument("--claims16", dest="layout", action="store_const", const=CLAIMS16,
@@ -765,11 +809,11 @@ def main():
     parser.set_defaults(layout=READ_ONLY)
     args = parser.parse_args()
     layout = args.layout
-    if layout == CLAIMS16:
+    if layout in (CLAIMS16, DIRS16):
         configure_geometry(512 * MIB, 63)
     elif layout in (PACKED_SSA, PLAIN_SSA, WIDE, COMBINED, READONLY16, READONLY16_PACKED,
                     READONLY16_CONFLICT, ORPHANS4, ORPHANS16, ORPHANS_CONFLICT, FSYNC4, FSYNC16, FSYNC_BAD,
-                    CLAIMS4, CLAIMS_CONFLICT):
+                    CLAIMS4, CLAIMS_CONFLICT, DIRS4, DIRS_CONFLICT):
         # The larger fixtures require 63 sectors per track under the VHD CHS rules.
         configure_geometry(256 * MIB, 63)
     else:

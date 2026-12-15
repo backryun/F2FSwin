@@ -95,6 +95,8 @@ TEST_API int mount_image(F2_VOLUME *volume, F2_READ_BLOCK read_block, uint64_t b
         volume->orphans = NULL;
         volume->log = NULL;
         volume->by_nid = volume->by_path = volume->by_name = NULL;
+        volume->by_hash = volume->by_replaced = NULL;
+        volume->recovery.replacements = 0;
         volume->recovery.count = volume->recovery.selected = volume->recovery.names = 0;
         volume->recovery.orphan_count = 0;
     }

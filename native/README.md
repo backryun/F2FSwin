@@ -114,9 +114,18 @@ their own index. Each range stores a one-based, 16-bit log index.
 A chain longer than 65,535 records fails the mount, including superseded
 and uncommitted records.
 
-The orphan list must fit in the checkpoint pack. Name checks
-are limited to 4,096 directory scan steps in total and parents up to
-256 blocks. If a required update cannot be represented, mounting fails.
+For name recovery the driver groups committed records by parent and
+TEA hash. It scans each affected checkpoint directory once, recomputes
+hashes from the names and checks the original bytes on a match. This
+also finds conflicting inode references outside the expected bucket.
+The [Linux reset images](../tests/fixtures/dirs-7.3.8.txt) exercise
+10,005 files after replay, including two pairs of colliding names.
+
+To bound mount work, all distinct parents examined during replay
+share a 256 MiB limit on logical directory data. Holes count toward
+the limit and an inline directory counts as one block. The orphan list
+must fit in the checkpoint pack. If a required update cannot be
+represented, mounting fails.
 This includes arbitrary renames, creation in casefolded directories,
 and logged updates involving external xattrs, encryption, compression
 or fs-verity. Files already in the checkpoint retain their usual support.
@@ -194,10 +203,11 @@ mounted on Linux and Windows are 256 MiB each.
 ## File name lookup
 
 When a directory spans more than two filesystem blocks, [the parser](f2core.c)
-uses the F2FS TEA hash to select one bucket at each level. A hit requires
-the stored hash, length and original UTF-8 bytes to match. A miss falls
-back to the directory cursor. Inline entries and volumes with replay
-records use the cursor directly. A read error stops the lookup.
+checks the recovered name index first, then uses the F2FS TEA hash to
+select one on-disk bucket at each level. A hit requires the hash, length
+and original UTF-8 bytes to match. A miss falls back to the directory
+cursor. Small and inline directories use the cursor directly. A read
+error stops the lookup.
 
 For ordinary directories, a different Windows spelling can select a
 different bucket. During a full scan [the driver](path.c) can index one

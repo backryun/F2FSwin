@@ -4,18 +4,23 @@
 #define LOG_FSYNC 2u
 #define LOG_DENTRY 4u
 #define WARM_NODE 1u
-#define RECOVERY_DIR_LIMIT 4096u
 
 /* Heap sort keeps stack use constant. Chronological indices break ties
  * so records for one inode or nid stay in their original log order. */
-enum order { ORPHAN_ID, LOG_INODE, LOG_NID, LOG_POSITION, DATA_BLOCK };
+enum order { ORPHAN_ID, LOG_INODE, LOG_NID, LOG_POSITION, DATA_BLOCK,
+             LOG_PARENT, LOG_HASH, LOG_REPLACED };
 
 static int before(const F2_VOLUME *v, enum order key, uint32_t a, uint32_t b)
 {
     if (key == ORPHAN_ID) return a < b;
     if (key == DATA_BLOCK) return v->runs[a].first < v->runs[b].first;
     const F2_LOG_NODE *x = &v->log[a], *y = &v->log[b];
-    if (key == LOG_NID) {
+    if (key == LOG_PARENT || key == LOG_HASH) {
+        if (x->parent != y->parent) return x->parent < y->parent;
+        if (key == LOG_HASH && x->name_hash != y->name_hash) return x->name_hash < y->name_hash;
+    } else if (key == LOG_REPLACED) {
+        if (x->replaced != y->replaced) return x->replaced < y->replaced;
+    } else if (key == LOG_NID) {
         if (x->nid != y->nid) return x->nid < y->nid;
     } else {
         if (x->ino != y->ino) return x->ino < y->ino;
@@ -159,7 +164,7 @@ static int scan_log(F2_VOLUME *v, const uint8_t *head, F2_GROW grow)
         if (view->count == capacity) {
             capacity = capacity ? capacity * 2 : 16;
             if (capacity > F2_LOG_MAX) capacity = F2_LOG_MAX;
-            uint32_t bytes = capacity * (uint32_t)(sizeof(*v->log) + 3 * sizeof(uint32_t));
+            uint32_t bytes = capacity * (uint32_t)(sizeof(*v->log) + 5 * sizeof(uint32_t));
             uint32_t used = view->count * (uint32_t)sizeof(*v->log);
             void *padded = grow ? grow(v->context, v->log, used, bytes) : NULL;
             if (!padded) return F2_NO_MEMORY;
@@ -231,6 +236,8 @@ static int select_log(F2_VOLUME *v)
     v->by_nid = (uint32_t *)(v->log + count);
     v->by_path = v->by_nid + count;
     v->by_name = v->by_path + count;
+    v->by_hash = v->by_name + count;
+    v->by_replaced = v->by_hash + count;
     uint32_t *limit = v->by_name;
     for (uint32_t i = 0; i < count; ++i)
         v->by_nid[i] = v->by_path[i] = i;
@@ -570,10 +577,9 @@ static int validate_log_node(F2_VOLUME *v, F2_LOG_NODE *r, RUN_BUILDER *builder)
     return F2_OK;
 }
 
-/* A committed dentry can supersede a checkpoint entry after unlink and
- * recreation. Only hide one verified, single-link regular file in the
- * same directory. Never infer another link or a cross-directory move. */
-static int recover_name(F2_VOLUME *v, F2_LOG_NODE *r, uint32_t *budget)
+/* Build the index before publishing any names. In particular, a previous
+ * replacement must not hide a checkpoint entry from a later validation. */
+static int prepare_name(F2_VOLUME *v, F2_LOG_NODE *r)
 {
     uint32_t address;
     int status = map_node(v, r->ino, r->ino, 0, CP_OTHER_PAGE, &address, NULL);
@@ -587,40 +593,123 @@ static int recover_name(F2_VOLUME *v, F2_LOG_NODE *r, uint32_t *budget)
         return F2_BAD;
     for (uint32_t i = 0; i < length; ++i)
         if (!name[i] || name[i] == '/') return F2_BAD;
-    F2_NODE dir;
-    status = f2_inode(v, parent, &dir);
-    if (status != F2_OK) return status;
-    if (dir.kind != F2_DIR || dir.unsupported || dir.casefold ||
-        dir.size > 256u * v->block_size)
-        return F2_UNSUPPORTED;
-    uint64_t cursor = 0;
-    uint32_t replaced = 0;
-    for (;;) {
-        F2_ENTRY entry;
-        if (!*budget) return F2_UNSUPPORTED;
-        --*budget;
-        status = f2_next(v, &dir, &cursor, &entry);
-        if (status == F2_END) break;
-        if (status != F2_OK) return status;
-        if (length == entry.length && !memcmp(entry.name, name, length)) {
-            if (!r->created && r->ino == entry.ino) return F2_OK;
-            if (!r->created || replaced || replayed(v, entry.ino)) return F2_UNSUPPORTED;
-            F2_NODE old;
-            status = f2_inode(v, entry.ino, &old);
-            if (status != F2_OK) return status;
-            const uint8_t *prior = v->scratch[INODE_PAGE];
-            if (old.kind != F2_FILE || old.unsupported || old.links != 1 ||
-                le32(prior + 84) != parent || le32(prior + 88) != length ||
-                memcmp(prior + 92, name, length))
-                return F2_UNSUPPORTED;
-            replaced = entry.ino;
-        }
-        if (entry.ino == r->ino) return F2_UNSUPPORTED;
-    }
-    if (!r->created) return F2_UNSUPPORTED;
     r->parent = parent;
-    r->replaced = replaced;
-    v->by_name[v->recovery.names++] = (uint32_t)(r - v->log);
+    r->name_hash = directory_hash(name, length);
+    return F2_OK;
+}
+
+/* Recompute the hash from each checkpoint name. A misplaced dentry, a
+ * stale stored hash or a second reference to a new inode must not be
+ * missed by probing just the bucket where a name ought to be. */
+static int check_checkpoint_name(F2_VOLUME *v, uint32_t parent, uint32_t pending,
+                                 const F2_ENTRY *entry)
+{
+    const F2_LOG_NODE *owner = replayed(v, entry->ino);
+    if (owner && (owner->created || owner->nid != owner->ino)) return F2_BAD;
+    F2_PROBE probe = {entry->name, entry->length, directory_hash(entry->name, entry->length)};
+    uint32_t index;
+    int status = find_logged_name(v, pending, parent, &probe, &index);
+    if (status == F2_END)
+        return owner && (owner->flags & LOG_DENTRY) ? F2_UNSUPPORTED : F2_OK;
+    if (status != F2_OK) return status;
+    F2_LOG_NODE *r = &v->log[index];
+    if (r->replaced) return F2_BAD;
+    if (r->created ? owner != NULL : owner != r) return F2_UNSUPPORTED;
+    /* A match to the original inode needs no new entry. Clear that
+     * temporary marker after the complete parent has been checked. */
+    r->replaced = entry->ino;
+    return F2_OK;
+}
+
+static int check_parent(F2_VOLUME *v, uint32_t parent, uint32_t count, uint64_t *remaining)
+{
+    F2_NODE dir;
+    int status = f2_inode(v, parent, &dir);
+    if (status != F2_OK) return status;
+    if (dir.kind != F2_DIR || dir.unsupported || dir.casefold || dir.size > DIR_MAX_BYTES)
+        return F2_UNSUPPORTED;
+    /* Charge each distinct parent once, including holes and inline data. */
+    uint64_t bytes = dir.inline_data ? v->block_size :
+        ((dir.size + v->block_size - 1) / v->block_size) * v->block_size;
+    if (bytes > *remaining) return F2_UNSUPPORTED;
+    *remaining -= bytes;
+    F2_ENTRY entry;
+    uint64_t cursor = 0;
+    return directory_scan(v, &dir, &cursor, NULL, &entry, count);
+}
+
+static int check_replacement(F2_VOLUME *v, const F2_LOG_NODE *r)
+{
+    const uint8_t *name;
+    uint32_t length;
+    int status = logged_name(v, r, CP_OTHER_PAGE, &name, &length);
+    if (status != F2_OK) return status;
+    F2_NODE old;
+    status = f2_inode(v, r->replaced, &old);
+    if (status != F2_OK) return status;
+    const uint8_t *prior = v->scratch[INODE_PAGE];
+    if (old.kind != F2_FILE || old.unsupported || old.links != 1 ||
+        le32(prior + 84) != r->parent || le32(prior + 88) != length ||
+        memcmp(prior + 92, name, length))
+        return F2_UNSUPPORTED;
+    return F2_OK;
+}
+
+static int recover_names(F2_VOLUME *v)
+{
+    uint32_t count = 0;
+    for (uint32_t i = 0; i < v->recovery.count; ++i) {
+        F2_LOG_NODE *r = &v->log[i];
+        if (!r->selected || !(r->flags & LOG_DENTRY)) continue;
+        int status = prepare_name(v, r);
+        if (status != F2_OK) return status;
+        v->by_hash[count++] = i;
+    }
+    if (!count) return F2_OK;
+    sort_index(v, LOG_HASH, v->by_hash, count);
+    uint32_t previous = 0;
+    uint64_t remaining = DIR_MAX_BYTES;
+    for (uint32_t j = 0; j < count; ++j) {
+        const F2_LOG_NODE *r = &v->log[v->by_hash[j]];
+        if (previous != r->parent) {
+            int status = check_parent(v, r->parent, count, &remaining);
+            if (status != F2_OK) return status;
+            previous = r->parent;
+        } else if (r->name_hash == v->log[v->by_hash[j - 1]].name_hash) {
+            const uint8_t *name;
+            uint32_t length, index;
+            int status = logged_name(v, r, NODE_PAGE, &name, &length);
+            if (status != F2_OK) return status;
+            F2_PROBE probe = {name, length, r->name_hash};
+            status = find_logged_name(v, j, r->parent, &probe, &index);
+            if (status != F2_END) return status == F2_OK ? F2_UNSUPPORTED : status;
+        }
+    }
+
+    uint32_t names = 0, replacements = 0;
+    for (uint32_t j = 0; j < count; ++j) {
+        uint32_t i = v->by_hash[j];
+        F2_LOG_NODE *r = &v->log[i];
+        if (!r->created) {
+            if (r->replaced != r->ino) return F2_UNSUPPORTED;
+            r->replaced = 0;
+            continue;
+        }
+        if (r->replaced) {
+            int status = check_replacement(v, r);
+            if (status != F2_OK) return status;
+            v->by_replaced[replacements++] = i;
+        }
+        v->by_hash[names] = v->by_name[names] = i;
+        ++names;
+    }
+    sort_index(v, LOG_REPLACED, v->by_replaced, replacements);
+    for (uint32_t i = 1; i < replacements; ++i)
+        if (v->log[v->by_replaced[i - 1]].replaced == v->log[v->by_replaced[i]].replaced)
+            return F2_BAD;
+    sort_index(v, LOG_PARENT, v->by_name, names);
+    v->recovery.replacements = replacements;
+    v->recovery.names = names;
     return F2_OK;
 }
 
@@ -658,12 +747,5 @@ static int recover_view(F2_VOLUME *v, const uint8_t *head, F2_GROW grow)
     }
     status = index_runs(v, builder.count);
     if (status != F2_OK) return status;
-    uint32_t budget = RECOVERY_DIR_LIMIT;
-    for (uint32_t i = 0; i < v->recovery.count; ++i) {
-        F2_LOG_NODE *r = &v->log[i];
-        if (!r->selected || !(r->flags & LOG_DENTRY)) continue;
-        status = recover_name(v, r, &budget);
-        if (status != F2_OK) return status;
-    }
-    return F2_OK;
+    return recover_names(v);
 }
