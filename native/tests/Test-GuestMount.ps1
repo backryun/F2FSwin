@@ -16,6 +16,7 @@ param(
     [Parameter(ParameterSetName='Wide')][switch]$Wide,
     [Parameter(ParameterSetName='Combined')][switch]$Combined,
     [Parameter(ParameterSetName='Recovery')][switch]$Recovery,
+    [Parameter(ParameterSetName='Orphans')][ValidateSet('Small','Wide','Conflict')][string]$Orphans,
     [Parameter(ParameterSetName='Replay')][switch]$Replay,
     [Parameter(ParameterSetName='ReplayConflict')][switch]$ReplayConflict,
     [Parameter(ParameterSetName='Links')][switch]$Links,
@@ -71,6 +72,24 @@ if ($Bulk) {
     $diskId = [guid]'01a276df-ca60-7409-b86b-923548ade020'
     $partId = [guid]'01a276df-ca6c-7ce2-afc7-c018acacec4b'
     $writeProbe = 'added.txt'
+} elseif ($Orphans) {
+    switch ($Orphans) {
+        'Small' {
+            $diskId = [guid]'4959f9cd-4996-490b-9900-eb757dfc75ee'
+            $partId = [guid]'51f55abc-e4f1-468f-b8ff-58e640327d9e'
+        }
+        'Wide' {
+            $diskId = [guid]'837a4d05-ef21-4fc1-9203-bff0142787a1'
+            $partId = [guid]'24d848ad-d4ff-4805-80f7-58c56bc3537c'
+        }
+        'Conflict' {
+            $diskId = [guid]'a202618a-743c-4f18-a65b-3c5481df0cf9'
+            $partId = [guid]'18a92894-03dc-4186-9dde-328721df791e'
+        }
+    }
+    $diskBytes = 270950400L
+    $partitionBytes = 256MB
+    $writeProbe = 'keep.txt'
 } elseif ($Replay -or $ReplayConflict) {
     $diskId = [guid]'be483fed-9679-42d8-9665-06e082c9044f'
     $partId = [guid]'48cf1b03-4e71-4765-83bf-7510d4ab37be'
@@ -200,7 +219,7 @@ if ($part.DriveLetter -ne $Letter) {
 $check = Get-Partition -DriveLetter $Letter
 if ([guid]$check.Guid -ne [guid]$part.Guid -or $check.DiskNumber -ne $part.DiskNumber) { throw 'Drive mapping changed.' }
 $drive = [IO.DriveInfo]::new($root)
-if ($ReplayConflict -or $Readonly16 -eq 'Conflict') {
+if ($ReplayConflict -or $Readonly16 -eq 'Conflict' -or $Orphans -eq 'Conflict') {
     # Probe the filesystem after identifying the test partition. A missing
     # drive or a stopped service must never count as a rejected mount.
     if (!('F2RejectedMountProbe' -as [type])) {

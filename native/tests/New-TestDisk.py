@@ -272,6 +272,36 @@ READONLY16_CONFLICT = DiskLayout(
     UUID("f77c2c57-9bed-447e-ac1b-930ed4b65427"),
     GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
 )
+ORPHANS4 = DiskLayout(
+    "orphans-4096-7.3.8",
+    Fixture(FIXTURES / "orphans-4096-7.3.8.img.xz",
+            "cba97ab4a9eef98320b4288979b50be5ae23388eeb8e36583df7455e0c7e7fac",
+            "F2FS Orphans 4K"),
+    UUID("4959f9cd-4996-490b-9900-eb757dfc75ee"),
+    UUID("51f55abc-e4f1-468f-b8ff-58e640327d9e"),
+    UUID("44cd855b-1d9c-4a2b-88ea-20a6cb428fe2"),
+    GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
+)
+ORPHANS16 = DiskLayout(
+    "orphans-16384-7.3.8",
+    Fixture(FIXTURES / "orphans-16384-7.3.8.img.xz",
+            "344fbb410cfd48dd7687c63dfbc12c2962e5e51bf6191679edc88ef2b72f8363",
+            "F2FS Orphans 16K"),
+    UUID("837a4d05-ef21-4fc1-9203-bff0142787a1"),
+    UUID("24d848ad-d4ff-4805-80f7-58c56bc3537c"),
+    UUID("877d3d39-d21b-49dd-bed8-2d97a3a34803"),
+    GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
+)
+ORPHANS_CONFLICT = DiskLayout(
+    "orphans-conflict",
+    Fixture(ORPHANS4.fixture.path,
+            "95d261fb98b8bcf4c54f7cfa4d340e15e956cb69cc1d187c37b40f90a29256e8",
+            "F2FS Orphans Conflict"),
+    UUID("a202618a-743c-4f18-a65b-3c5481df0cf9"),
+    UUID("18a92894-03dc-4186-9dde-328721df791e"),
+    UUID("21f47dc8-23a1-4847-9ce7-4db03629105c"),
+    GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
+)
 PACKED_SSA = DiskLayout(
     "packed-ssa",
     Fixture(FIXTURES / "packed-ssa.img.gz",
@@ -421,6 +451,13 @@ def write_disk(path, layout=READ_ONLY):
                 disk.write(block)
                 remaining -= len(block)
             validate(not source.read(1), "fixture length")
+        if layout == ORPHANS_CONFLICT:
+            # Repeat the first orphan in the final block of the private copy.
+            validate(original.hexdigest() == ORPHANS4.fixture.sha256, "orphan source SHA-256")
+            location = PARTITION_OFFSET + 1027 * 4096
+            validate(read_at(disk, location, 4) == struct.pack("<I", 2045), "last orphan")
+            disk.seek(location)
+            disk.write(struct.pack("<I", 5))
         if layout == READONLY16_CONFLICT:
             # In this private copy, make the direct node claim bulk.bin's
             # first inode-resident address a second time.
@@ -599,6 +636,12 @@ def main():
                          help="Use packed checkpoint summaries on a 16 KiB read-only layout.")
     options.add_argument("--readonly16-conflict", dest="layout", action="store_const", const=READONLY16_CONFLICT,
                          help="Duplicate a data address on a disposable 16 KiB read-only layout.")
+    options.add_argument("--orphans4", dest="layout", action="store_const", const=ORPHANS4,
+                         help="4K multi-block orphan checkpoint")
+    options.add_argument("--orphans16", dest="layout", action="store_const", const=ORPHANS16,
+                         help="16K multi-block orphan checkpoint")
+    options.add_argument("--orphans-conflict", dest="layout", action="store_const", const=ORPHANS_CONFLICT,
+                         help="duplicate orphan across checkpoint blocks")
     options.add_argument("--packed-ssa", dest="layout", action="store_const", const=PACKED_SSA,
                          help="Create a 256 MiB F2FS packed SSA test partition with 16 KiB blocks.")
     options.add_argument("--plain-ssa", dest="layout", action="store_const", const=PLAIN_SSA,
@@ -636,7 +679,8 @@ def main():
     parser.set_defaults(layout=READ_ONLY)
     args = parser.parse_args()
     layout = args.layout
-    if layout in (PACKED_SSA, PLAIN_SSA, WIDE, COMBINED, READONLY16, READONLY16_PACKED, READONLY16_CONFLICT):
+    if layout in (PACKED_SSA, PLAIN_SSA, WIDE, COMBINED, READONLY16, READONLY16_PACKED,
+                  READONLY16_CONFLICT, ORPHANS4, ORPHANS16, ORPHANS_CONFLICT):
         # The larger fixtures require 63 sectors per track under the VHD CHS rules.
         configure_geometry(256 * MIB, 63)
     else:

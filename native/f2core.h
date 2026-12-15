@@ -42,6 +42,9 @@ typedef int (*F2_READ_BLOCKS)(void *context, uint64_t block, uint32_t count, uin
  * Only a compressed verity file needs both slots at the same time. */
 enum { F2_WORK_MAIN, F2_WORK_PROOF, F2_WORK_COUNT };
 typedef uint8_t *(*F2_RESERVE)(void *context, unsigned slot, uint32_t size);
+/* One independent, aligned allocation per mount candidate. The caller
+ * releases volume->orphans on failure, replacement or detach. */
+typedef uint32_t *(*F2_ALLOC_ORPHANS)(void *context, uint32_t count);
 /* Kernel callers wrap the codec in a stack callout. Return 1 on success,
  * 0 for invalid frame data, or -1 if the callout could not be run. */
 typedef int (*F2_DECODE_ZSTD)(const uint8_t *, uint32_t, uint8_t *, uint32_t, void *, uint32_t);
@@ -72,7 +75,6 @@ typedef struct {
  * in the scratch cache shared with a candidate mount. */
 #define F2_LOG_NODES 768u
 #define F2_LOG_DATA_SEGMENTS 10u
-#define F2_ORPHANS 1020u
 typedef struct {
     uint32_t block, nid, ino, flags, crc, parent, replaced;
     uint8_t version, selected, created, new_roots;
@@ -81,7 +83,6 @@ typedef struct {
 typedef struct {
     uint32_t count, orphan_count;
     F2_LOG_NODE log[F2_LOG_NODES];
-    uint32_t orphan[F2_ORPHANS];
     /* One 1-based log index and one slot number per new data block. */
     uint32_t node_segment[3], data_count, data_segment[F2_LOG_DATA_SEGMENTS];
     uint32_t owner[F2_LOG_DATA_SEGMENTS][512];
@@ -98,7 +99,7 @@ typedef struct {
     uint16_t encoding_flags;
     F2_NODE root;
     uint8_t uuid[16];
-    /* Parser implementation may extend below this line. No dynamic storage. */
+    /* Parser-private fields. All backing storage belongs to the caller. */
     uint32_t cp, nat, sit, ssa, nat_bytes, sit_bytes, main_blk, seed, payload;
     uint32_t nat_bitmap_start, sit_bitmap_start, sit_journal_count;
     uint32_t summary_start;
@@ -115,6 +116,7 @@ typedef struct {
     uint32_t decoded_ino, decoded_block, decoded_pages, decoded_mode;
     F2_READ_BLOCKS read_blocks; /* Install after a successful mount. */
     F2_HASH hash;
+    uint32_t *orphans; /* Sorted inode numbers, separate from reusable workspace. */
     F2_RECOVERY recovery;
 } F2_VOLUME;
 
@@ -126,7 +128,8 @@ typedef struct {
 } F2_ENTRY;
 
 int f2_mount(F2_VOLUME *v, F2_READ_BLOCK read_block, void *context, uint64_t capacity,
-             F2_RESERVE reserve, F2_SCRATCH *scratch);
+             F2_RESERVE reserve, F2_SCRATCH *scratch, F2_ALLOC_ORPHANS allocate_orphans);
+int f2_same_recovery(const F2_VOLUME *a, const F2_VOLUME *b);
 int f2_inode(F2_VOLUME *v, uint32_t ino, F2_NODE *out);
 /* Read raw, aligned xattr entries with no header or terminator. Supply
  * F2_XATTR_MAX bytes of caller-owned scratch and discard it on error. */

@@ -1,0 +1,59 @@
+SPDX-License-Identifier: GPL-3.0-only
+
+Multi-block orphan checkpoints from Linux 7.3.8
+
+The two 256 MiB images capture unclean shutdowns. They have 512-byte logical
+sectors, 512 blocks per segment, feature mask 0x968 and no checkpoint payload.
+The newest checkpoint starts at block 1024 with flags 0x46. The first orphan
+block is at 1025. All entries refer to regular files with zero links.
+
+Block size   Kernel                   Label          Orphan IDs   Entries per block
+4096         7.3.8-0-virt x86_64      ORPHAN-4096    5..2045      1020 + 1020 + 1
+16384        7.3.8+deb14-arm64-16k    ORPHAN-16384   5..4097      4092 + 1
+
+The guest writes keep.txt (inode 4), creates and unlinks unlinked.tmp once
+per orphan, and keeps every descriptor open through syncfs. It then creates
+added.txt, fsyncs it and resets with SysRq b. The original image is attached
+read-only on the second boot. With ro,norecovery only keep.txt is visible.
+On the third boot Linux recovers a separate writable copy. The directory
+contains keep.txt and added.txt (inode 2046 or 4098 respectively).
+
+SHA-256 of recovered files
+
+e492b43ff536c18b75457e1080ecf1a017d67023d3521596e209ac0656988968  keep.txt   (25 bytes)
+98f9b141c809a046bd100f839680d6f088bd46f59f272e47b6f0faf702c4b30f  added.txt  (34 bytes)
+
+SHA-256 of uncompressed reset images
+
+cba97ab4a9eef98320b4288979b50be5ae23388eeb8e36583df7455e0c7e7fac  orphans-4096-7.3.8.img
+344fbb410cfd48dd7687c63dfbc12c2962e5e51bf6191679edc88ef2b72f8363  orphans-16384-7.3.8.img
+
+Reproducing the workload
+
+Use two fresh regular files in an empty directory. For each block size b
+(4096 and 16384), use f2fs-tools 1.17.0 to prepare the base image.
+
+  truncate -s 256M "base-$b.img"
+  mkfs.f2fs -f -t 0 -b "$b" -l "ORPHAN-$b" \
+    -O extra_attr,inode_checksum,sb_checksum,inode_crtime,flexible_inline_xattr \
+    "base-$b.img"
+
+Build native/tests/hold_orphans.c as a static Linux executable for each
+guest architecture. For example, use zig cc -target x86_64-linux-musl
+or zig cc -target aarch64-linux-musl with -O2 -static. The helper runs
+inside the disposable guest and expects its /after-sync script.
+
+For x86_64, the runtime directory holds linux-virt-7.3.8-r0.apk and
+busybox-static.apk as used by make_lz4_fixture.py. For aarch64, supply
+the 16 KiB Debian Image, a static busybox and uncompressed virtio_mmio,
+virtio_blk, lz4hc_compress and f2fs .ko files as in make_wide_fixture.py.
+Run from the repository root with a fresh work directory for each image.
+
+  uv run --no-sync -- python -I native/tests/make_orphan_fixture.py \
+    --base "base-$b.img" --qemu "$qemu_system" --share "$qemu_share" \
+    --runtime "$runtime" --helper "$helper" --work "work-$b"
+
+UUIDs and timestamps vary. The hashes above identify the checked-in images.
+The malformed Hyper-V case is constructed by New-TestDisk.py in a private
+copy of the 4096-byte image. It replaces inode 2045 at block 1027 with 5,
+duplicating the first ID from block 1025.

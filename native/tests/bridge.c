@@ -45,10 +45,34 @@ TEST_API void workspace_limit(F2_VOLUME *volume, uint32_t limit)
     v->limit = limit;
 }
 
+static uint32_t *allocate_orphans(void *context, uint32_t count)
+{
+    TEST_VOLUME *v = context;
+    size_t bytes = count * sizeof(uint32_t);
+    return bytes <= v->limit ? malloc(bytes) : NULL;
+}
+
+TEST_API const uint32_t *orphan_index(const F2_VOLUME *volume, uint32_t *count)
+{
+    *count = volume->recovery.orphan_count;
+    return volume->orphans;
+}
+
+TEST_API int same_recovery(const F2_VOLUME *a, const F2_VOLUME *b)
+{
+    return f2_same_recovery(a, b);
+}
+
 TEST_API int mount_image(F2_VOLUME *volume, F2_READ_BLOCK read_block, uint64_t bytes)
 {
     TEST_VOLUME *v = (TEST_VOLUME *)volume;
-    int status = f2_mount(volume, read_block, v, bytes, reserve_test, &v->scratch);
+    free(volume->orphans);
+    int status = f2_mount(volume, read_block, v, bytes, reserve_test, &v->scratch, allocate_orphans);
+    if (status != F2_OK) {
+        free(volume->orphans);
+        volume->orphans = NULL;
+        volume->recovery.orphan_count = 0;
+    }
     v->fs.decode_zstd = f2_zstd_decode;
     v->fs.hash = hash_test;
     return status;
@@ -73,6 +97,7 @@ TEST_API F2_VOLUME *new_volume(void)
 TEST_API void delete_volume(F2_VOLUME *volume)
 {
     if (volume) {
+        free(volume->orphans);
         for (unsigned i = 0; i < F2_WORK_COUNT; ++i)
             free(((TEST_VOLUME *)volume)->buffer[i]);
     }

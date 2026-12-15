@@ -69,7 +69,15 @@ flag set, the driver checks the next warm-node slot for a matching
 checkpoint version and CRC. For each inode the last fsync mark commits
 the preceding records for that inode. A later uncommitted update does
 not replace the committed one. New names appear after the directory's
-on-disk entries. Unlinked inodes on the orphan list stay inaccessible.
+on-disk entries.
+
+Files unlinked while still open can leave an orphan list spanning
+several checkpoint blocks. Each 4 KiB block holds up to 1,020 inode
+numbers and each 16 KiB block up to 4,092. The driver checks their order
+by block number, rejects repeated IDs and verifies each unlinked inode.
+It keeps a sorted index using four bytes per ID and compares the full
+index on media verification. The [Linux reset images](../tests/fixtures/orphans-7.3.8.txt)
+exercise both block sizes with an fsync after the checkpoint.
 
 Replay supports ordinary single-link files with inline data, sparse holes
 and direct, indirect or double-indirect addressing. A logged leaf can
@@ -84,8 +92,8 @@ or in a segment that was empty and inactive at the checkpoint. Each
 belongs to one node and slot. Existing blocks must retain their checkpoint
 owner and slot. The driver checks the log again on media verification.
 
-The in-memory view holds up to 768 log records, claims on ten data
-segments and one orphan block with up to 1,020 entries. Name checks
+The in-memory view holds up to 768 log records and claims on ten data
+segments. The orphan list must fit in the checkpoint pack. Name checks
 are limited to 4,096 directory scan steps in total and parents up to
 256 blocks. If a required update cannot be represented, mounting fails.
 This includes arbitrary renames, creation in casefolded directories,

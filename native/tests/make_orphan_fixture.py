@@ -1,0 +1,141 @@
+# SPDX-License-Identifier: GPL-3.0-only
+"""Create a Linux 7.3.8 orphan checkpoint and compare two independent boots.
+
+Use a fresh 256 MiB base image and a static hold_orphans.c for each guest.
+See tests/fixtures/orphans-7.3.8.txt for the runtime and format options.
+"""
+
+import argparse
+import hashlib
+import lzma
+from pathlib import Path
+import re
+import shutil
+import stat
+import struct
+import subprocess
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from make_lz4_fixture import SETUP, initramfs, kernel_files
+from make_recovery_fixture import digest
+from make_wide_fixture import MODULES
+
+KEEP = b"F2FS checkpoint survivor\n"
+AFTER = b"Recovered after orphan checkpoint\n"
+REGULAR = stat.S_IFREG | 0o644
+EXEC = stat.S_IFREG | 0o755
+
+
+def runtime_files(runtime, work, wide):
+    if not wide:
+        kernel, files = kernel_files(runtime)
+        path = work / "vmlinuz"
+        path.write_bytes(kernel)
+        return path, files, SETUP.replace("262144", "524288")
+    files = {"bin/busybox": (EXEC, (runtime / "busybox").read_bytes())}
+    for name in MODULES:
+        files[f"mods/{name}.ko"] = (REGULAR, (runtime / f"{name}.ko").read_bytes())
+    setup = """#!/bin/busybox sh
+set -eu
+bb=/bin/busybox
+$bb mount -t proc proc /proc
+$bb mount -t sysfs sys /sys
+$bb mount -t devtmpfs devtmpfs /dev
+$bb uname -r | $bb grep '^7[.]3[.]8'
+$bb grep -m 1 '^KernelPageSize: *16 kB' /proc/self/smaps
+$bb mkdir -p /mnt/f2fs
+""" + "".join(f"$bb insmod /mods/{name}.ko\n" for name in MODULES)
+    return runtime / "Image", files, setup
+
+
+def generate(args):
+    work = args.work.resolve()
+    work.mkdir(parents=True)
+    with args.base.open("rb") as base:
+        base.seek(1024)
+        sb = base.read(3072)
+    bits = struct.unpack_from("<I", sb, 16)[0]
+    if bits not in (12, 14):
+        raise ValueError("Unexpected F2FS block size")
+    block = 1 << bits
+    wide = block == 16384
+    if (args.base.stat().st_size != 256 << 20 or
+            not sb[124:188].startswith(f"ORPHAN-{block}\0".encode("utf-16le"))):
+        raise ValueError("Expected a freshly formatted orphan test image")
+    stem = f"orphans-{block}-7.3.8"
+    image = work / f"{stem}.img"
+    shutil.copyfile(args.base, image)
+    kernel, files, setup = runtime_files(args.runtime.resolve(), work, wide)
+    console = "ttyAMA0 earlycon=pl011,0x09000000" if wide else "ttyS0"
+    device = "virtio-blk-device" if wide else "virtio-blk-pci"
+
+    def boot(stage, disk, script, readonly=False, extra=None):
+        initramfs(work / "boot.gz", files | (extra or {}), setup + f"""
+test "$($bb cat /sys/class/block/vda/size)" = 524288
+test "$($bb cat /sys/class/block/vda/ro)" = {int(readonly)}
+test ! -e /dev/vdb
+""" + script)
+        log = work / f"{stage}.log"
+        with log.open("xb") as out:
+            subprocess.run([
+                args.qemu.resolve(), "-L", args.share.resolve(), "-machine", "virt" if wide else "pc",
+                "-cpu", "max", "-accel", "tcg", "-m", "1024", "-nodefaults", "-display", "none",
+                "-serial", "stdio", "-monitor", "none", "-no-reboot", "-nic", "none",
+                "-kernel", kernel, "-initrd", "boot.gz", "-append",
+                f"console={console} rdinit=/init panic=1 loglevel=5", "-drive",
+                f"if=none,id=d,file={disk.name},format=raw,readonly={'on' if readonly else 'off'}",
+                "-device", f"{device},drive=d",
+            ], cwd=work, stdout=out, stderr=subprocess.STDOUT, timeout=150, check=True)
+        return log.read_text(errors="replace")
+
+    after = b"""set -eu
+$bb dd if=/after of=added.txt bs=4096 conv=fsync
+$bb echo 'RESET NOW'
+echo b >/proc/sysrq-trigger
+"""
+    log = boot("write", image, """
+$bb mount -t f2fs -o rw,mode=lfs,background_gc=off /dev/vda /mnt/f2fs
+cd /mnt/f2fs
+$bb cp /keep keep.txt
+export bb
+/hold "$bb" || $bb poweroff -f
+""", extra={"hold": (EXEC, args.helper.read_bytes()), "after-sync": (REGULAR, after),
+            "keep": (REGULAR, KEEP), "after": (REGULAR, AFTER)})
+    if "RESET NOW" not in log or "sysrq: Resetting" not in log:
+        raise RuntimeError(f"Missing guest reset in {work / 'write.log'}")
+    original = digest(image)
+    for stage, readonly in (("checkpoint", True), ("replay", False)):
+        disk = image if readonly else work / "recovered.img"
+        if not readonly:
+            shutil.copyfile(image, disk)
+        opts = "ro,norecovery" if readonly else "rw"
+        log = boot(stage, disk, f"""
+$bb mount -t f2fs -o {opts} /dev/vda /mnt/f2fs
+cd /mnt/f2fs
+test ! -e unlinked.tmp
+$bb ls -lai
+$bb sha256sum *
+cd /
+$bb umount /mnt/f2fs
+echo READ-COMPLETE
+$bb poweroff -f
+""", readonly)
+        expected = {"keep.txt": KEEP}
+        if not readonly:
+            expected["added.txt"] = AFTER
+        hashes = {name: sha for sha, name in re.findall(r"^([a-f0-9]{64})  (.+)$", log, re.M)}
+        if ("READ-COMPLETE" not in log or digest(image) != original or
+                hashes != {name: hashlib.sha256(data).hexdigest() for name, data in expected.items()}):
+            raise RuntimeError(f"Unexpected {stage} result in {work}")
+        print(block, stage, hashes, flush=True)
+    with image.open("rb") as src, lzma.open(work / f"{stem}.img.xz", "xb", preset=1) as dst:
+        shutil.copyfileobj(src, dst)
+    print(stem, original, flush=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    for option in ("qemu", "share", "runtime", "base", "helper", "work"):
+        parser.add_argument("--" + option, type=Path, required=True)
+    generate(parser.parse_args())

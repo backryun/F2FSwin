@@ -2,6 +2,25 @@
 
 시험 결과의 SHA-256과 수치는 각 절에 명시된 당시 빌드를 기준으로 한다.
 
+## 여러 블록에 걸친 고아 inode 목록 · 2026년 12월 15일
+
+SDK·WDK 10.0.28000.3231로 빌드한 서명 전 SYS의 SHA-256은 `f64cad7ddc17ed1350ac47ca92cc5f4777da244623ebafba68091c70310274fb`이다. Windows 11 x64 게스트에서 `f2fswin.sys`에만 한 번의 부팅 동안 Driver Verifier 표준 검사를 적용했다.
+
+[New-TestDisk.py](New-TestDisk.py)로 네 VHD를 만들고 복사본을 연결한 뒤 게스트에서 `.\Test-GuestOrphans.ps1 -VMId $VMId -Letter T`를 실행했다.
+
+| 생성 옵션 | 드라이브 | 결과 |
+| --- | --- | --- |
+| `--orphans4` | T | 4 KiB 블록 3개에 있던 고아 inode 2,041개 모두 열기 거부 |
+| `--orphans16` | U | 16 KiB 블록 2개에 있던 고아 inode 4,093개 모두 열기 거부 |
+| `--orphans-conflict` | V | 마지막 번호를 첫 번호로 바꾼 사본의 마운트 2회 모두 Win32 오류 1393 |
+| `--recovery` | W | 기존 단일 블록 표본의 파일 4개 해시와 희소 구간 경계 일치 |
+
+[Linux 7.3.8 리셋 표본](../../tests/fixtures/orphans-7.3.8.txt) 두 개에서 `OpenFileById`는 고아 inode마다 Win32 오류 2를 반환했다. 각 볼륨의 정상 파일 두 개는 ID로 열렸고, 디렉터리를 두 번 열거한 결과도 같았다. 체크포인트에 있던 `keep.txt`와 이후 fsync로 추가한 `added.txt`를 게스트 임시 폴더로 복사해 Linux 복구 결과와 크기와 SHA-256을 대조했다. 정상 볼륨 세 개 모두 쓰기용 열기가 거부됐다.
+
+네 VHD의 기록량은 0바이트였고 디스크별 누적 오류 수는 연결 직후와 분리 직전 모두 3이었다. 분리 후 `--verify-copy`로 GPT, 파티션, 푸터와 전체 SHA-256이 원본과 일치함을 확인했다. 게스트 시스템 이벤트 41·1001·6008은 시험 중 0건이었다. 패키지와 시험 인증서를 제거한 뒤 보안 부팅 복원, 테스트 서명 해제와 Verifier 대상 해제를 확인했다.
+
+목록 순서 변경, 마지막 블록이 가득 찬 경우, 메모리 부족과 읽기 오류 후의 재시도는 [사용자 모드 시험](test_orphans.py)에서 다룬다.
+
 ## SSA 없는 16 KiB 읽기 전용 이미지 · 2026년 12월 15일
 
 [Linux 7.3.8 ARM64에서 확인한 두 이미지](../../tests/fixtures/readonly16-7.3.8.txt)와 기존 [4 KiB 이미지](../../tests/fixtures/readonly-7.3.8.txt)를 Windows 11 x64 게스트에서 읽었다. SDK·WDK 10.0.28000.3231로 빌드한 서명 전 SYS의 SHA-256은 `3c83e06a5e2f4437ce7cc25e877b96e370842e9a9a07d414e2ac09cc0c3cb10c`이다. 한 부팅 동안 `f2fswin.sys`에만 Driver Verifier 표준 검사를 적용했다.

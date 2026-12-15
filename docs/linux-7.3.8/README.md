@@ -66,7 +66,7 @@
 | [D01](disk.md#d01) | `parse_super` | 다중 장치 경로가 있으면 거부. 보조 장치 매핑은 13단계 |
 | [D02](disk.md#d02) | `parse_super` | 위치·기하·기능·UUID·레이블, 설정된 경우 CRC. 복사본 복구 쓰기 없음 |
 | [D03](disk.md#d03) | `checkpoint_copy`, `parse_checkpoint` | 앞뒤 CRC와 세대·오프셋·비트맵·저널. 가속용 NAT bits는 공간만 검사 |
-| [D04](disk.md#d04) | `recover_orphans` | 고아 목록 한 블록에서 최대 1,020개의 중복·번호·링크 수·inode를 검사하고 접근을 막는다. |
+| [D04](disk.md#d04) | `recover_orphans` | [여러 블록에 걸친 고아 목록](../../tests/fixtures/orphans-7.3.8.txt)의 순번, 개수, 중복과 각 inode의 링크 수를 검사한다. 4 KiB에서 2,041개, 16 KiB에서 4,093개의 파일 ID 접근 차단을 확인했다. |
 | [D05](disk.md#d05) | `address_for_page` | 선택적 extent 가속은 생략. 노드 트리를 따라 위치를 찾음 |
 | [D06](disk.md#d06) | `map_node`, `scan_log` | NID, 소유 inode, 예상 트리 위치. warm-node 체인의 체크포인트 버전·CRC, 다음 로그 주소, 세그먼트 전환 위치와 할당 상태를 검사한다. |
 | [D07](disk.md#d07) | `f2_inode` | 파일 종류·크기·시간·추가 필드·인라인 영역·CRC. 소유권과 정책 변환은 12단계 |

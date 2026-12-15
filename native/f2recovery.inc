@@ -6,30 +6,88 @@
 #define WARM_NODE 1u
 #define RECOVERY_DIR_LIMIT 4096u
 
-static int recover_orphans(F2_VOLUME *v)
+/* Orphans are recorded in unlink order. Sort once without recursion or
+ * a second allocation, then use binary search on every lookup. */
+static void sift_orphan(uint32_t *ids, uint32_t root, uint32_t count)
+{
+    uint32_t value = ids[root];
+    while (root < count / 2) {
+        uint32_t child = root * 2 + 1;
+        if (child + 1 < count && ids[child] < ids[child + 1]) ++child;
+        if (ids[child] <= value) break;
+        ids[root] = ids[child];
+        root = child;
+    }
+    ids[root] = value;
+}
+
+static void sort_orphans(uint32_t *ids, uint32_t count)
+{
+    for (uint32_t i = count / 2; i; --i)
+        sift_orphan(ids, i - 1, count);
+    for (uint32_t i = count - 1; i; --i) {
+        uint32_t last = ids[i];
+        ids[i] = ids[0];
+        ids[0] = last;
+        sift_orphan(ids, 0, i);
+    }
+}
+
+static int recover_orphans(F2_VOLUME *v, const uint8_t *head, F2_ALLOC_ORPHANS allocate)
 {
     uint32_t start = v->checkpoint_block + v->payload + 1;
     if (start == v->summary_start) return F2_OK;
-    if (v->summary_start - start != 1) return F2_UNSUPPORTED;
-    int status = load_page(v, start, CP_OTHER_PAGE);
-    if (status != F2_OK) return status;
-    const uint8_t *list = v->scratch[CP_OTHER_PAGE];
-    const uint8_t *tail = list + v->block_size - 16;
-    uint32_t count = le32(tail + 8);
-    if (le32(tail) || le16(tail + 4) != 1 || le16(tail + 6) != 1 ||
-        !count || count > (v->block_size - 16) / 4 || le32(tail + 12))
-        return F2_BAD;
-    if (count > F2_ORPHANS) return F2_UNSUPPORTED;
-    for (uint32_t i = 0; i < count; ++i) {
-        uint32_t ino = le32(list + i * 4), block;
-        if (ino <= 3 || is_orphan(v, ino)) return F2_BAD;
-        status = map_node(v, ino, ino, 0, INODE_PAGE, &block, NULL);
+    /* parse_checkpoint bounds the whole pack to one 512-block segment.
+     * Only the last block can be partial. Check its trailer first to
+     * allocate exactly enough space for the complete index. */
+    uint32_t blocks = v->summary_start - start;
+    uint32_t slots = (v->block_size - 16) / 4;
+    uint32_t total = 0;
+    int sorted = 1;
+    for (uint32_t index = blocks; index; --index) {
+        int status = load_page(v, start + index - 1, CP_OTHER_PAGE);
+        if (status != F2_OK) return status;
+        const uint8_t *list = v->scratch[CP_OTHER_PAGE];
+        const uint8_t *tail = list + v->block_size - 16;
+        uint32_t count = le32(tail + 8);
+        if (le32(tail) || le16(tail + 4) != index || le16(tail + 6) != blocks ||
+            !count || count > slots || (index != blocks && count != slots) || le32(tail + 12))
+            return F2_BAD;
+        uint32_t base = (index - 1) * slots;
+        if (index == blocks) {
+            total = base + count;
+            /* At least the root inode must remain linked. */
+            if (total >= le32(head + 148) || total >= le32(head + 144) ||
+                total >= v->main_end - v->main_blk)
+                return F2_BAD;
+            for (uint32_t i = count; i < slots; ++i)
+                if (le32(list + i * 4)) return F2_BAD;
+            v->orphans = allocate ? allocate(v->context, total) : NULL;
+            if (!v->orphans) return F2_NO_MEMORY;
+        }
+        for (uint32_t i = 0; i < count; ++i) {
+            uint32_t ino = le32(list + i * 4);
+            if (ino <= 3 || !valid_nid(v, ino)) return F2_BAD;
+            v->orphans[base + i] = ino;
+        }
+    }
+    for (uint32_t i = 1; i < total; ++i)
+        if (v->orphans[i] < v->orphans[i - 1]) { sorted = 0; break; }
+    if (!sorted) sort_orphans(v->orphans, total);
+    for (uint32_t i = 1; i < total; ++i)
+        if (v->orphans[i] == v->orphans[i - 1]) return F2_BAD;
+
+    /* Publish the count only after validation. map_node must still be
+     * able to read the unlinked inodes while checking their identities. */
+    for (uint32_t i = 0; i < total; ++i) {
+        uint32_t ino = v->orphans[i], block;
+        int status = map_node(v, ino, ino, 0, INODE_PAGE, &block, NULL);
         if (status != F2_OK) return status;
         F2_NODE node;
         status = parse_inode(v, ino, block, v->scratch[INODE_PAGE], 1, &node);
         if (status != F2_OK) return status;
-        v->recovery.orphan[v->recovery.orphan_count++] = ino;
     }
+    v->recovery.orphan_count = total;
     return F2_OK;
 }
 
@@ -456,9 +514,9 @@ static int recover_name(F2_VOLUME *v, F2_LOG_NODE *r, uint32_t *budget)
     return F2_OK;
 }
 
-static int recover_view(F2_VOLUME *v, const uint8_t *head)
+static int recover_view(F2_VOLUME *v, const uint8_t *head, F2_ALLOC_ORPHANS allocate_orphans)
 {
-    int status = recover_orphans(v);
+    int status = recover_orphans(v, head, allocate_orphans);
     if (status != F2_OK) return status;
     status = scan_log(v, head);
     if (status != F2_OK) return status;

@@ -625,10 +625,10 @@ static int parse_checkpoint(F2_VOLUME *v, uint32_t address, unsigned slot)
 }
 
 static int check_ro_allocation(F2_VOLUME *v, const uint8_t *head);
-static int recover_view(F2_VOLUME *v, const uint8_t *head);
+static int recover_view(F2_VOLUME *v, const uint8_t *head, F2_ALLOC_ORPHANS allocate_orphans);
 
 int f2_mount(F2_VOLUME *v, F2_READ_BLOCK read_block, void *context, uint64_t capacity,
-             F2_RESERVE reserve, F2_SCRATCH *scratch)
+             F2_RESERVE reserve, F2_SCRATCH *scratch, F2_ALLOC_ORPHANS allocate_orphans)
 {
     memset(v, 0, sizeof(*v));
     if (capacity < 2u * F2_BLOCK)
@@ -677,7 +677,7 @@ int f2_mount(F2_VOLUME *v, F2_READ_BLOCK read_block, void *context, uint64_t cap
     if (v->features & FEATURE_RO) {
         status = check_ro_allocation(v, v->scratch[use_second ? CP_SECOND_PAGE : CP_FIRST_PAGE]);
     } else {
-        status = recover_view(v, v->scratch[use_second ? CP_SECOND_PAGE : CP_FIRST_PAGE]);
+        status = recover_view(v, v->scratch[use_second ? CP_SECOND_PAGE : CP_FIRST_PAGE], allocate_orphans);
     }
     if (status != F2_OK)
         return status;
@@ -730,10 +730,23 @@ static int checkpoint_nat(F2_VOLUME *v, uint32_t nid, uint32_t *ino, uint32_t *b
     return F2_OK;
 }
 
+int f2_same_recovery(const F2_VOLUME *a, const F2_VOLUME *b)
+{
+    if (memcmp(&a->recovery, &b->recovery, sizeof(a->recovery)) != 0)
+        return 0;
+    return !a->recovery.orphan_count ||
+        memcmp(a->orphans, b->orphans, a->recovery.orphan_count * sizeof(uint32_t)) == 0;
+}
+
 static int is_orphan(const F2_VOLUME *v, uint32_t ino)
 {
-    for (uint32_t i = 0; i < v->recovery.orphan_count; ++i)
-        if (v->recovery.orphan[i] == ino) return 1;
+    uint32_t lo = 0, hi = v->recovery.orphan_count;
+    while (lo < hi) {
+        uint32_t mid = lo + (hi - lo) / 2;
+        if (v->orphans[mid] == ino) return 1;
+        if (v->orphans[mid] < ino) lo = mid + 1;
+        else hi = mid;
+    }
     for (uint32_t i = 0; i < v->recovery.count; ++i)
         if (v->recovery.log[i].replaced == ino) return 1;
     return 0;
