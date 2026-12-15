@@ -117,7 +117,17 @@ def check_invalid(dll, raw, first):
     reject(2, lambda n: struct.pack_into("<I", n, 84, 7))
     reject(2, lambda n: struct.pack_into("<I", n, 88, 256))
     reject(2, lambda n: n.__setitem__(92, ord("/")))
-    reject(2, lambda n: struct.pack_into("<I8s", n, 88, 8, b"keep.txt"))
+    # Replacing an unmodified single-link file is supported. An inode
+    # already selected by the same replay must never be displaced.
+    reject(2, lambda n: struct.pack_into("<I10s", n, 88, 10, b"edited.bin"))
+    replacement = Image(raw)
+    rewrite_inode(replacement, Node(block=first + 2),
+                  lambda n: struct.pack_into("<I8s", n, 88, 8, b"keep.txt"))
+    with opened(dll, replacement) as vol:
+        expected = dict(RECOVERED)
+        expected["keep.txt"] = expected.pop("added.txt")
+        compare(vol, expected)
+        assert dll.f2_inode(vol.handle, 5, c.byref(Node())) == BAD
     reject(2, lambda n: n.__setitem__(FOOTER + 8, 3))
     reject(3, lambda n: struct.pack_into("<I", n, 4052, 0))
     for offset in (368, 396, FOOTER + 4):

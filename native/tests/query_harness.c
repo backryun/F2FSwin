@@ -843,6 +843,8 @@ static void ExtendedAttributes(void)
 
 int main(void)
 {
+    static F2_SCRATCH scratch;
+    volume.Scratch = &scratch;
     volume.Target = &disk;
     fcb.Node.kind = F2_DIR;
     Names();

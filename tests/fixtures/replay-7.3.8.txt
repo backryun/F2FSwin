@@ -1,0 +1,52 @@
+SPDX-License-Identifier: GPL-3.0-only
+
+replay-7.3.8.img.gz
+
+Alpine 7.3.8-0-virt x86_64 in a disposable QEMU guest wrote a 128 MiB
+F2FS image with 4 KiB blocks, LFS allocation and background GC off.
+The guest changed packed.zst from 64 KiB of C to 64 KiB of D and
+renamed sub/old.txt to sub/renamed.txt before the compressed file's
+fsync. It then overwrote loop.bin 145 times, replaced sub/replace.txt,
+created sub/extra.txt and wrote indirect and double-indirect leaves
+in an existing and a new sparse file. SysRq b reset the guest.
+
+The last checkpoint is at block 512, flags 0x44. The 155 log pages
+occupy blocks 5108 through 5119, then 6144 through 6286. The final
+fresh.bin inode lacks the dentry bit, which is set in the earlier record.
+The last two data leaves of fresh.bin use blocks 6788 and 6789.
+
+Independent boots used ro,norecovery on the original and normal Linux
+recovery on a writable clone. Both saw the updated compressed file and
+the renamed entry. The original showed five files. The clone showed seven
+and the new contents of sub/replace.txt and large.bin. The script checks
+file sizes, complete small files and four sample blocks per sparse file.
+The sample at block 2350100 of large.bin is beyond EOF.
+
+After Linux recovery
+sub/extra.txt              9 e8878ce8503031612320f6ed36429ff8ccdf2ebb142db53678735d83817c2ac4
+sub/renamed.txt            9 d8894974bde23fc30b671ea014eaf400bf50f7355f6ff85995959f0f2b5fdea0
+sub/replace.txt            9 e8878ce8503031612320f6ed36429ff8ccdf2ebb142db53678735d83817c2ac4
+packed.zst             65536 dcb3cceeb89595b15abac3233c5871a9dc8d5e4af56443c0c5085386c9b50439
+loop.bin                4096 a3c255caf361412ed2cd90ecff6437ed02630ad54940e9024642e13cfc104c52
+large.bin         9421209609 sample at blocks 3100, 4100, 2300100, 2350100
+fresh.bin         9626009609 sample at blocks 3100, 4100, 2300100, 2350100
+
+Block contents in sample order
+large.bin    zero page, NEW DATA plus LF and zero padding, NEW DATA plus LF, EOF
+fresh.bin    NEW DATA plus LF and zero padding, zero page, zero page, NEW DATA plus LF
+
+SHA-256
+d068df318c5cc982281ce829cf2cc94b0c955bfcebd0d41f2743ebc99d9a345b  replay-7.3.8.img
+fe9b73aa5a3f18e2770044b1a3b851c4665acb689a15be510505a42a252b1fc0  replay-7.3.8.img.gz
+
+Reproduction
+
+Use the runtime and tools from verity-7.3.8.txt and an unused directory.
+UUIDs, inode numbers, timestamps, log locations and hashes can vary.
+The guest must reach a segment boundary for the generator to succeed.
+
+uv run --no-sync -- python -I native/tests/make_replay_fixture.py --runtime $runtime --tools $tools --workdir .lab/replay-rebuild
+
+New-TestDisk.py --replay wraps the original. Its --replay-conflict option
+creates a separate test disk, changing only slot 710 of node block 6286
+from 6789 to 6788, which is already claimed by node block 6284.

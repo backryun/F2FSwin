@@ -62,16 +62,18 @@ typedef struct {
 /* Caller-owned, off the kernel stack and outside the device extension. */
 typedef struct {
     uint8_t page[F2_CACHE_PAGES][F2_MAX_BLOCK];
+    uint8_t xattrs[F2_XATTR_MAX]; /* Serialized with the page cache. */
 } F2_SCRATCH;
 
 /* Bounded replay state, copied with the volume on media verification.
  * A record identifies a pinned page on the read-only device, not a buffer
  * in the scratch cache shared with a candidate mount. */
-#define F2_LOG_NODES 128u
+#define F2_LOG_NODES 768u
+#define F2_LOG_DATA_SEGMENTS 10u
 #define F2_ORPHANS 1020u
 typedef struct {
-    uint32_t block, nid, ino, flags, crc, parent;
-    uint8_t version, selected, created, dentry;
+    uint32_t block, nid, ino, flags, crc, parent, replaced;
+    uint8_t version, selected, created, new_roots;
 } F2_LOG_NODE;
 
 typedef struct {
@@ -79,7 +81,8 @@ typedef struct {
     F2_LOG_NODE log[F2_LOG_NODES];
     uint32_t orphan[F2_ORPHANS];
     /* One 1-based log index and one slot number per new data block. */
-    uint32_t owner[3][512];
+    uint32_t node_segment[3], data_count, data_segment[F2_LOG_DATA_SEGMENTS];
+    uint32_t owner[F2_LOG_DATA_SEGMENTS][512];
 } F2_RECOVERY;
 
 typedef struct {

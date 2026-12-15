@@ -53,20 +53,33 @@ the preceding records for that inode. A later uncommitted update does
 not replace the committed one. New names appear after the directory's
 on-disk entries. Unlinked inodes on the orphan list stay inaccessible.
 
-Replay supports ordinary, single-link files with inline data or directly
-addressed pages, including the first two direct nodes and sparse holes.
-It requires inode checksums for logged inodes. A new block must lie in
-the unused part of a current sequential data segment. Existing blocks
-must retain their checkpoint owner and slot. The driver checks the log
-again on media verification.
+Replay supports ordinary single-link files with inline data, sparse holes
+and direct, indirect or double-indirect addressing. A logged leaf can
+fill a missing branch in memory. Existing branches must still identify
+the same leaf. Inode records require checksums. A committed name can
+replace a deleted single-link regular file in the same directory when
+its checkpoint inode confirms the old name and parent.
 
-The view holds at most 128 records in one warm-node segment and one
-orphan block with up to 1,020 entries. Name checks are limited to 4,096
-directory scan steps in total and parents up to 256 blocks. Unsupported
-replay cases include name replacement, creation in a casefolded directory,
-indirect tree updates, external xattrs, encryption, compression and
-fs-verity. Files already in the checkpoint retain their usual read support.
-If a required update cannot be represented, mounting fails.
+The warm-node chain may enter an empty segment at a segment boundary.
+New data blocks must be in a current sequential segment's unused suffix
+or in a segment that was empty and inactive at the checkpoint. Each
+belongs to one node and slot. Existing blocks must retain their checkpoint
+owner and slot. The driver checks the log again on media verification.
+
+The in-memory view holds up to 768 log records, claims on ten data
+segments and one orphan block with up to 1,020 entries. Name checks
+are limited to 4,096 directory scan steps in total and parents up to
+256 blocks. If a required update cannot be represented, mounting fails.
+This includes arbitrary renames, creation in casefolded directories,
+and logged updates involving external xattrs, encryption, compression
+or fs-verity. Files already in the checkpoint retain their usual support.
+
+Linux 7.3.8 selects a checkpoint for compressed files in
+`need_do_checkpoint()` in `fs/f2fs/file.c`. In the
+[multi-segment reset image](../tests/fixtures/replay-7.3.8.txt), the
+updated Zstd file and a rename were visible even with `ro,norecovery`.
+[Replay tests](tests/test_replay.py) check the subsequent new names,
+replacement and sparse writes using a separately recovered Linux copy.
 
 [Linux reset images](../tests/fixtures/recovery-7.3.8.txt) cover an open
 file unlinked before the crash and a remount that left the clean flag

@@ -71,7 +71,7 @@ static NTSTATUS LoadEa(F2_VCB *v, const F2_NODE *node, PULONG used)
     *used = 0;
     if (node->unsupported || (!node->xattr_words && !node->xattr_nid))
         return STATUS_SUCCESS;
-    int code = f2_xattrs(&v->Fs, node, v->Xattrs, sizeof(v->Xattrs), &bytes);
+    int code = f2_xattrs(&v->Fs, node, v->Scratch->xattrs, sizeof(v->Scratch->xattrs), &bytes);
     if (code != F2_OK) return F2Status(v, code);
     *used = bytes;
     return STATUS_SUCCESS;
@@ -84,7 +84,7 @@ NTSTATUS F2EaSize(F2_VCB *v, const F2_NODE *node, PULONG size)
     *size = 0;
     NTSTATUS status = LoadEa(v, node, &used);
     if (!NT_SUCCESS(status)) return status;
-    while (NextEa(v->Xattrs, used, &offset, &ea))
+    while (NextEa(v->Scratch->xattrs, used, &offset, &ea))
         *size += Aligned(EA_HEADER + ea.Length + 1u + ea.ValueLength);
     return STATUS_SUCCESS;
 }
@@ -202,10 +202,10 @@ static NTSTATUS NamedEa(F2_VCB *v, ULONG used, PFILE_GET_EA_INFORMATION list,
 
     EA ea;
     ULONG offset = 0;
-    while (NextEa(v->Xattrs, used, &offset, &ea)) {
+    while (NextEa(v->Scratch->xattrs, used, &offset, &ea)) {
         EA_MATCH *match = FindRequest(table, base, ea.Name, ea.Length);
         if (match) {
-            match->Value = (USHORT)(ea.Value - v->Xattrs);
+            match->Value = (USHORT)(ea.Value - v->Scratch->xattrs);
             match->Bytes = ea.ValueLength;
         }
     }
@@ -222,7 +222,7 @@ static NTSTATUS NamedEa(F2_VCB *v, ULONG used, PFILE_GET_EA_INFORMATION list,
         for (USHORT i = 0; i < count; ++i) {
             EA_MATCH *match = &table->Matches[i];
             PFILE_GET_EA_INFORMATION p = (PFILE_GET_EA_INFORMATION)(base + match->Request);
-            if (!AppendEa(out, (PUCHAR)p->EaName, p->EaNameLength, v->Xattrs + match->Value, match->Bytes)) {
+            if (!AppendEa(out, (PUCHAR)p->EaName, p->EaNameLength, v->Scratch->xattrs + match->Value, match->Bytes)) {
                 status = STATUS_BUFFER_OVERFLOW;
                 break;
             }
@@ -264,7 +264,7 @@ NTSTATUS F2QueryEa(F2_VCB *v, F2_CCB *ccb, UCHAR flags, ULONG index,
     }
     ULONG offset = 0, visible = 0;
     EA ea;
-    while (NextEa(v->Xattrs, used, &offset, &ea)) {
+    while (NextEa(v->Scratch->xattrs, used, &offset, &ea)) {
         if (visible++ < skip) continue;
         if (!AppendEa(&out, ea.Name, ea.Length, ea.Value, ea.ValueLength))
             return out.Used ? STATUS_BUFFER_OVERFLOW : STATUS_BUFFER_TOO_SMALL;

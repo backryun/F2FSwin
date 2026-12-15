@@ -730,6 +730,8 @@ static int is_orphan(const F2_VOLUME *v, uint32_t ino)
 {
     for (uint32_t i = 0; i < v->recovery.orphan_count; ++i)
         if (v->recovery.orphan[i] == ino) return 1;
+    for (uint32_t i = 0; i < v->recovery.count; ++i)
+        if (v->recovery.log[i].replaced == ino) return 1;
     return 0;
 }
 
@@ -748,8 +750,8 @@ static uint32_t *recovery_owner(F2_VOLUME *v, uint32_t address)
 {
     if (!v->recovery.count || !is_main(v, address)) return NULL;
     uint32_t relative = address - v->main_blk;
-    for (unsigned i = 0; i < DATA_SUMMARIES; ++i) {
-        if (v->current_data[i].segment == relative / BLOCKS_PER_SEGMENT)
+    for (uint32_t i = 0; i < v->recovery.data_count; ++i) {
+        if (v->recovery.data_segment[i] == relative / BLOCKS_PER_SEGMENT)
             return &v->recovery.owner[i][relative % BLOCKS_PER_SEGMENT];
     }
     return NULL;
@@ -1206,6 +1208,18 @@ typedef struct {
     uint8_t version;
 } F2_PATH_NODE;
 
+/* Fsync writes leaves, not the new intermediate index pages. A leaf
+ * validated at mount can supply a path missing from the checkpoint. */
+static uint32_t missing_leaf(const F2_VOLUME *v, uint32_t ino, uint32_t offset)
+{
+    for (uint32_t i = 0; i < v->recovery.count; ++i) {
+        const F2_LOG_NODE *r = &v->recovery.log[i];
+        if (r->selected && r->created && r->ino == ino && (r->flags >> 3) == offset)
+            return r->nid;
+    }
+    return 0;
+}
+
 static int address_for_page(F2_VOLUME *v, const F2_NODE *node, uint8_t inode_version,
     F2_PATH_NODE cached[3], uint64_t page_index, uint32_t *address)
 {
@@ -1249,7 +1263,22 @@ static int address_for_page(F2_VOLUME *v, const F2_NODE *node, uint8_t inode_ver
         path[depth - 1] = (uint32_t)(index % direct);
         parent_offset = path[depth - 1];
         block = le32(inode + INODE_NIDS(v) + 4 * slot);
-        for (uint32_t i = 0; i < depth && block != 0; ++i) {
+        if (block && depth > 1 && v->recovery.count) {
+            const F2_LOG_NODE *root = replayed(v, node->ino);
+            if (root && (root->new_roots & (1u << slot))) block = 0;
+        }
+        for (uint32_t i = 0; i < depth; ++i) {
+            if (!block) {
+                if (depth == 1 || !v->recovery.count) break;
+                i = depth - 1;
+                if (!cached[i].nid && cached[i].offset == offsets[i]) break;
+                block = missing_leaf(v, node->ino, offsets[i]);
+                if (!block) {
+                    cached[i].nid = 0;
+                    cached[i].offset = offsets[i];
+                    break;
+                }
+            }
             parent_nid = block;
             /* Avoid alternating between NAT and SIT pages for every 4 KiB.
              * Reuse only a fully validated node at the same logical offset.
@@ -1682,8 +1711,17 @@ int f2_next(F2_VOLUME *v, const F2_NODE *dir, uint64_t *cursor, F2_ENTRY *out)
                     return F2_BAD;
             }
             uint32_t ino = le32(record + 4);
-            if (!valid_nid(v, ino) || ino == dir->ino || is_orphan(v, ino))
+            if (!valid_nid(v, ino) || ino == dir->ino)
                 return F2_BAD;
+            if (is_orphan(v, ino)) {
+                uint32_t i;
+                for (i = 0; i < v->recovery.count; ++i) {
+                    const F2_LOG_NODE *r = &v->recovery.log[i];
+                    if (r->replaced == ino && r->parent == dir->ino) break;
+                }
+                if (i == v->recovery.count) return F2_BAD;
+                continue;
+            }
 
             out->ino = ino;
             out->length = length;
@@ -1698,7 +1736,7 @@ int f2_next(F2_VOLUME *v, const F2_NODE *dir, uint64_t *cursor, F2_ENTRY *out)
     uint64_t base = count * slots;
     for (uint32_t i = 0; i < v->recovery.count; ++i) {
         const F2_LOG_NODE *r = &v->recovery.log[i];
-        if (!r->dentry || r->parent != dir->ino || base + i < position)
+        if (r->parent != dir->ino || base + i < position)
             continue;
         uint32_t address;
         status = map_node(v, r->ino, r->ino, 0, NODE_PAGE, &address, NULL);

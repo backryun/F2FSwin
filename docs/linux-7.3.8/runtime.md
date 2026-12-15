@@ -64,7 +64,7 @@ Linux `v7.3.8`의 `fs/f2fs/` 하위 31개 파일을 기준으로 정리했습니
 | `namei.c` | pathname에서 inode 찾기, create/link/unlink, symlink·directory·special·tmpfile 생성, rename/cross-rename, 이름·온도와 새 파일의 압축 플래그 정책입니다. [VFS 이름 조회][lookup] · [이름 변경][rename] | 일반 파일·하위 폴더를 조회합니다. 링크의 대상 경로 이동과 특수 파일은 지원하지 않습니다. |
 | `node.c` | NAT 조회·갱신, 하위 노드 탐색, nid 예약·캐시, inode/노드 I/O, truncate, fsync 노드 표식과 복구, NAT 저널/비트맵 쓰기입니다. [노드 주소·하위 경로][node-map] · [NAT 갱신·초기화][node-manager] | NAT와 저널, node footer, direct/indirect/double-indirect를 읽습니다. |
 | `node.h` | NAT 메모리 자료형·활성 버전 주소 계산, footer/노드 식별 도우미, nid·NAT 캐시 상태입니다. [NAT 자료형][node-header] · [NAT 주소 선택][nat-address] | 읽기에 필요한 주소식과 검증만 적용합니다. |
-| `recovery.c` | 체크포인트 이후의 fsync 노드 체인 검사·수집, orphan 이외의 inode/dentry/xattr/블록 매핑 재구성, 필요 공간 산정입니다. [롤포워드][recover] | [복구 코드](../../native/f2recovery.inc)에서 inode별 마지막 fsync까지 반영합니다. 한 세그먼트 안의 노드 기록 최대 128개를 처리합니다. |
+| `recovery.c` | 체크포인트 이후의 fsync 노드 체인 검사·수집, orphan 이외의 inode/dentry/xattr/블록 매핑 재구성, 필요 공간 산정입니다. [롤포워드][recover] | [복구 코드](../../native/f2recovery.inc)에서 inode별 마지막 fsync까지 반영합니다. 세그먼트 경계를 넘어 노드 기록 최대 768개와 데이터 세그먼트 최대 10개의 새 블록을 처리합니다. |
 | `segment.c` | SIT·free/dirty/prefree 상태, 활성 로그·요약과 저널, 데이터·노드 블록 할당, flush·discard, atomic commit, zoned 포인터 검사입니다. [블록 할당][allocation] · [요약 복원][summaries] | 일반/compact 요약의 NAT·SIT 저널을 읽고 참조된 블록의 SIT 유효성을 검사합니다. 동적 공간 관리는 필요하지 않습니다. |
 | `segment.h` | 세그먼트·섹션·SIT 주소와 비트, curseg/free/dirty 구조체, 요약 레이아웃·저널 도우미입니다. [세그먼트 자료형][segment-header] | 지원 레이아웃의 주소식을 계산하는 데 사용합니다. |
 | `shrinker.c` | 볼륨 간 메모리 회수 목록, NAT/nid/extent 캐시 축소와 inode 캐시 기부를 담당합니다. [캐시 회수][shrinker] | Windows 커널 자원과 파서 캐시의 자체 한도를 사용합니다. |

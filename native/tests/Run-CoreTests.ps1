@@ -27,6 +27,7 @@ $tests = @(
     'test_core.py'
     'test_linux738.py'
     'test_recovery.py'
+    'test_replay.py'
     'test_readonly.py'
     'test_packed.py'
     'test_wide.py'

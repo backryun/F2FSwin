@@ -14,6 +14,8 @@ param(
     [Parameter(ParameterSetName='Wide')][switch]$Wide,
     [Parameter(ParameterSetName='Combined')][switch]$Combined,
     [Parameter(ParameterSetName='Recovery')][switch]$Recovery,
+    [Parameter(ParameterSetName='Replay')][switch]$Replay,
+    [Parameter(ParameterSetName='ReplayConflict')][switch]$ReplayConflict,
     [Parameter(ParameterSetName='Links')][switch]$Links,
     [Parameter(ParameterSetName='Control')][switch]$WritableBacking,
     [Parameter(ParameterSetName='Clusters')][switch]$Clusters,
@@ -64,6 +66,14 @@ if ($Bulk) {
     $diskId = [guid]'01a276df-ca60-7409-b86b-923548ade020'
     $partId = [guid]'01a276df-ca6c-7ce2-afc7-c018acacec4b'
     $writeProbe = 'added.txt'
+} elseif ($Replay -or $ReplayConflict) {
+    $diskId = [guid]'be483fed-9679-42d8-9665-06e082c9044f'
+    $partId = [guid]'48cf1b03-4e71-4765-83bf-7510d4ab37be'
+    if ($ReplayConflict) {
+        $diskId = [guid]'46a0aca8-55bd-47a4-8ef5-1f935942b1bc'
+        $partId = [guid]'d71f2965-657d-44d5-9256-03953de08158'
+    }
+    $writeProbe = 'sub\replace.txt'
 } elseif ($ReadonlyLayout) {
     $diskId = [guid]'8a6c813b-a026-49ef-bd8e-1902e7429bf2'
     $partId = [guid]'e39d9700-09b4-4183-a558-40cd9012b0e9'
@@ -146,6 +156,33 @@ if ($part.DriveLetter -ne $Letter) {
 $check = Get-Partition -DriveLetter $Letter
 if ([guid]$check.Guid -ne [guid]$part.Guid -or $check.DiskNumber -ne $part.DiskNumber) { throw 'Drive mapping changed.' }
 $drive = [IO.DriveInfo]::new($root)
+if ($ReplayConflict) {
+    # Probe the filesystem after identifying the test partition. A missing
+    # drive or a stopped service must never count as a rejected mount.
+    if (!('F2ReplayProbe' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class F2ReplayProbe {
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    static extern bool GetVolumeInformation(string root, IntPtr label, int capacity,
+        IntPtr serial, IntPtr maximum, IntPtr flags, IntPtr fs, int size);
+    public static int Probe(string root) {
+        return GetVolumeInformation(root, IntPtr.Zero, 0, IntPtr.Zero, IntPtr.Zero,
+            IntPtr.Zero, IntPtr.Zero, 0) ? 0 : Marshal.GetLastWin32Error();
+    }
+}
+'@
+    }
+    foreach ($attempt in 1,2) {
+        $code = [F2ReplayProbe]::Probe($root)
+        if ($code -notin 1005,1393) { throw "Unexpected mount result $code" }
+        if ((Get-CimInstance Win32_SystemDriver -Filter "Name='F2FSwin'").State -ne 'Running' -or
+            [guid](Get-Partition -DriveLetter $Letter).Guid -ne $partId) { throw 'Lost test volume or service.' }
+        "PASS rejected duplicate claim, attempt $attempt, Win32 $code"
+    }
+    return
+}
 if ($drive.DriveFormat -cne 'F2FS') { throw ('Unexpected filesystem: ' + $drive.DriveFormat) }
 # Request write access on an existing file only. No creation, truncation, deletion or actual write.
 $stream = $null

@@ -274,6 +274,26 @@ RECOVERY = DiskLayout(
     UUID("01a276df-ca6c-74b9-89b0-2bc6323681a7"),
     GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
 )
+REPLAY = DiskLayout(
+    "replay-7.3.8",
+    Fixture(FIXTURES / "replay-7.3.8.img.gz",
+            "d068df318c5cc982281ce829cf2cc94b0c955bfcebd0d41f2743ebc99d9a345b",
+            "F2FS Multi-segment Replay"),
+    UUID("be483fed-9679-42d8-9665-06e082c9044f"),
+    UUID("48cf1b03-4e71-4765-83bf-7510d4ab37be"),
+    UUID("b414a4a3-e5eb-4318-a161-6e5f0b4011ab"),
+    GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
+)
+REPLAY_CONFLICT = DiskLayout(
+    "replay-conflict-7.3.8",
+    Fixture(REPLAY.fixture.path,
+            "e8515fb51650cd2c70fc73cf9c62196a4be7d333f868d83282028a173a5b7955",
+            "F2FS Duplicate Replay Claim"),
+    UUID("46a0aca8-55bd-47a4-8ef5-1f935942b1bc"),
+    UUID("d71f2965-657d-44d5-9256-03953de08158"),
+    UUID("4f4e1c90-2ff9-4e5e-96ad-8544d1739416"),
+    GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
+)
 LINKS_READ_ONLY = DiskLayout(
     "links-7.3.8",
     Fixture(FIXTURES / "links-7.3.8.img.gz",
@@ -342,6 +362,14 @@ def write_disk(path, layout=READ_ONLY):
                 disk.write(block)
                 remaining -= len(block)
             validate(not source.read(1), "fixture length")
+        if layout == REPLAY_CONFLICT:
+            validate(original.hexdigest() == REPLAY.fixture.sha256, "replay source SHA-256")
+            # The last double-indirect leaf claims the first indirect
+            # leaf's block. Only change the private copy under construction.
+            location = PARTITION_OFFSET + 6286 * 4096 + 710 * 4
+            validate(read_at(disk, location, 4) == struct.pack("<I", 6789), "original leaf")
+            disk.seek(location)
+            disk.write(struct.pack("<I", 6788))
         if layout == LZ4_BAD_HEADERS:
             # Only the new, unpublished disk receives these changes. The
             # physical offsets are specific to the exact pinned fixture.
@@ -506,6 +534,10 @@ def main():
                          help="Create a 16 KiB F2FS volume with fs-verity on compressed files.")
     options.add_argument("--recovery", dest="layout", action="store_const", const=RECOVERY,
                          help="Wrap the unmodified Linux crash image with orphan and fsync records.")
+    options.add_argument("--replay", dest="layout", action="store_const", const=REPLAY,
+                         help="Create the multi-segment Linux 7.3.8 crash disk.")
+    options.add_argument("--replay-conflict", dest="layout", action="store_const", const=REPLAY_CONFLICT,
+                         help="Create a separate disk with a conflicting recovery block claim.")
     options.add_argument("--links", dest="layout", action="store_const", const=LINKS_READ_ONLY,
                          help="Create a read-only Linux 7.3.8 disk with hard and symbolic links.")
     options.add_argument("--lz4", dest="layout", action="store_const", const=LZ4_READ_ONLY,

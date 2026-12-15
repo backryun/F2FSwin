@@ -49,12 +49,12 @@
 | 08 | Windows 이름 변환, 열거·재개, 파일·볼륨 정보 | 조회 코드 하네스에서 12개 디렉터리 형식과 짧은 버퍼를 확인했다. [Windows 탐색기](../../native/tests/HyperV.md)에서 한글 폴더를 열었고 게스트 검사에서 한 디렉터리의 240개 파일을 모두 열거했다. |
 | 09 | 커널 마운트, 읽기, 쓰기 차단, 정리·제거 | Windows 11 게스트에서 기존 276개와 Zstd 비교 표본 16개 읽기·복사, 희소 구간, 변경 요청 5종 거부, 읽기 취소 12건과 VHD 10개 해시 불변을 확인. [T:와 문자 없는 경로의 잠금·분리](../../native/tests/HyperV.md), 읽기 전용 매핑 유지 중 잠금 거부와 해제 후 재마운트, 열린 파일이 있는 VHD 분리·재연결 통과 |
 | 10 | SSA 역참조, 현재 세그먼트 요약, 타 파일 오연결 | 이미지 통과. 일반 SSA와 현재 세그먼트의 일반·compact 요약을 확인. 다른 파일이나 다른 슬롯의 유효 블록 거부. 2페이지 compact SSR은 합성 검사 |
-| 11 | 7.3.8 기록 표본, 서명과 Windows 검증 VM | Linux·C·테스트 서명한 Windows 드라이버에서 일반 파일 7개와 압축 시험 디스크 3개의 파일 22개 해시 일치. [Hyper-V 시험](../../native/tests/HyperV.md)에서 Driver Verifier 표준 검사와 대조군 병렬 읽기 64회 수행. 손상 볼륨의 커널 마운트 거부, 장기 부하와 배포용 서명은 남아 있다. |
+| 11 | 7.3.8 기록 표본, 서명과 Windows 검증 VM | Linux·C·테스트 서명한 Windows 드라이버에서 일반 파일 7개와 압축 시험 디스크 3개의 파일 22개 해시 일치. [Hyper-V 시험](../../native/tests/HyperV.md)에서 Driver Verifier 표준 검사와 대조군 병렬 읽기 64회 수행. 블록 소유권이 충돌하는 복구 표본의 마운트 거부도 확인했다. 장기 부하와 배포용 서명은 남아 있다. |
 | 12 | xattr·ACL·소유권, 하드 링크, 심볼릭 링크, casefold | 부분. [`user.*` 확장 속성 조회, 하드 링크의 파일 ID·공유 모드, 볼륨 내부 심볼릭 링크, `+F` 디렉터리의 Unicode 12.1 이름 조회](../../native/tests/HyperV.md)를 검증했다. 하드 링크 전체 이름 열거, Linux 권한 적용, 암호화된 이름 조회는 미지원 |
 | 13 | 특수 RO, packed SSA, 큰 페이지, 다중 장치·존 | 부분. [Linux 7.3.8 특수 RO 이미지](../../tests/fixtures/readonly-7.3.8.txt)는 SSA가 없고 main 영역이 72 GiB 이하인 경우 지원한다. [파서 시험](../../native/tests/test_readonly.py)에서 중복·누락 주소와 간접·이중 간접 트리를 검사했다. [16 KiB packed SSA](../../native/tests/test_packed.py)의 4개 슬롯을 검증했다. 16 KiB 일반 SSA, 다중 장치·존은 미지원 |
 | 14 | LZO, LZ4, Zstd, LZO-RLE | 네 가지 형식의 읽기를 [Windows 게스트](../../native/tests/HyperV.md)에서 확인. [miniLZO 2.10과 RLE 확장](../../native/vendor/minilzo/README.md), [LZ4 v1.11.1](../../native/vendor/lz4/README.md), [Zstd v1.6.0](../../native/vendor/zstd/README.md)을 사용한다. 4 KiB 볼륨에서 최대 1 MiB, [16 KiB 볼륨](../../tests/fixtures/wide-7.3.8.txt)에서 최대 4 MiB 클러스터를 읽는다. LZ4HC와 일반 구간 혼합, 선택적 체크섬도 지원한다. 압축 쓰기는 미지원 |
 | 15 | fs-verity, fscrypt | 부분. [fs-verity v1 검증](../../native/README.md#fs-verity)은 압축 파일에도 적용한다. [4 KiB·16 KiB 시험](../../native/tests/test_combined.py)에서 압축 해제 후 1·2·4·8·16 KiB 단위로 검증했다. 내장 서명과 fscrypt는 미지원 |
-| 16 | 비정상 종료의 읽기 전용 복구 뷰 | 부분. [Linux 강제 리셋 표본](../../tests/fixtures/recovery-7.3.8.txt)에서 고아 inode 제외, 일반 파일 갱신·생성, 인라인 및 직접 노드 복구를 검증했다. [로그 길이와 주소 배치 제한](../../native/README.md#read-only-recovery)이 있다. 원본에는 쓰지 않는다. |
+| 16 | 비정상 종료의 읽기 전용 복구 뷰 | 부분. [강제 리셋 표본](../../tests/fixtures/recovery-7.3.8.txt)으로 고아 inode 제외와 인라인·직접 노드를, [여러 세그먼트에 걸친 표본](../../tests/fixtures/replay-7.3.8.txt)으로 간접·이중 간접 영역의 생성과 갱신, 같은 이름의 단일 링크 파일 교체를 확인했다. [복구 한도](../../native/README.md#read-only-recovery)를 넘으면 마운트를 거부한다. |
 | 별도 | 파일 생성·변경, 할당, 체크포인트 저장, GC, TRIM, 크기 변경, 원자 쓰기 | 읽기 전용 범위에서 실행하지 않는다. Linux 작동 원리는 모듈 문서에서 분류 |
 
 ## 구조체별 구현 위치와 남은 작업
@@ -68,7 +68,7 @@
 | [D03](disk.md#d03) | `checkpoint_copy`, `parse_checkpoint` | 앞뒤 CRC와 세대·오프셋·비트맵·저널. 가속용 NAT bits는 공간만 검사 |
 | [D04](disk.md#d04) | `recover_orphans` | 고아 목록 한 블록에서 최대 1,020개의 중복·번호·링크 수·inode를 검사하고 접근을 막는다. |
 | [D05](disk.md#d05) | `address_for_page` | 선택적 extent 가속은 생략. 노드 트리를 따라 위치를 찾음 |
-| [D06](disk.md#d06) | `map_node`, `scan_log` | NID, 소유 inode, 예상 트리 위치. warm-node 세그먼트 안에서 체크포인트 버전·CRC와 다음 로그 주소를 검사한다. |
+| [D06](disk.md#d06) | `map_node`, `scan_log` | NID, 소유 inode, 예상 트리 위치. warm-node 체인의 체크포인트 버전·CRC, 다음 로그 주소, 세그먼트 전환 위치와 할당 상태를 검사한다. |
 | [D07](disk.md#d07) | `f2_inode` | 파일 종류·크기·시간·추가 필드·인라인 영역·CRC. 소유권과 정책 변환은 12단계 |
 | [D08](disk.md#d08) | `address_for_page` | 직접 노드의 데이터 주소, 빈 슬롯과 예약 주소 |
 | [D09](disk.md#d09) | `address_for_page` | 간접·이중 간접 인덱스와 자식 NID |
