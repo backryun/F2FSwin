@@ -27,6 +27,8 @@
 #define F2_DIR 2u
 #define F2_SPECIAL 3u
 #define F2_SYMLINK 4u
+#define F2_DENTRY_REGULAR 1u
+#define F2_DENTRY_SYMLINK 7u
 #define F2_SYMLINK_MAX (F2_BLOCK - 1u)
 #define F2_ENCODING_STRICT 1u
 #define F2_ENCODING_NO_COMPAT_FALLBACK 2u
@@ -120,6 +122,7 @@ typedef struct {
     uint32_t ino;
     uint16_t length;
     uint8_t name[256]; /* exact UTF-8 bytes followed by NUL, no dot entries */
+    uint8_t type; /* F2FS dentry type hint. Always validate an inode before opening it. */
 } F2_ENTRY;
 
 int f2_mount(F2_VOLUME *v, F2_READ_BLOCK read_block, void *context, uint64_t capacity,
@@ -137,3 +140,7 @@ int f2_read_cancellable(F2_VOLUME *v, const F2_NODE *node, uint64_t offset, uint
                         uint32_t length, uint32_t *done, const volatile uint8_t *cancel);
 /* Opaque resumable cursor, 0 initially. Returns F2_END after the final entry. */
 int f2_next(F2_VOLUME *v, const F2_NODE *dir, uint64_t *cursor, F2_ENTRY *out);
+/* Probe only the buckets selected by the on-disk hash. F2_END is a hint
+ * to fall back to the normal name comparison and recovery view. */
+int f2_lookup_exact(F2_VOLUME *v, const F2_NODE *dir, const uint8_t *name, uint32_t length,
+                    const uint8_t *key, uint32_t key_length, F2_ENTRY *out);

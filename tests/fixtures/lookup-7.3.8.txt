@@ -1,0 +1,31 @@
+SPDX-License-Identifier: GPL-3.0-only
+
+lookup-7.3.8.img.gz
+
+Linux 7.3.8-0-virt created this synthetic 128 MiB image in a disposable
+QEMU guest. The volume label is F2FS-LOOKUP. It has 4 KiB filesystem
+blocks, inode and superblock checksums and inline data. A second boot
+mounted it read-only with norecovery and checked the numbered files,
+the entry count, the Unicode path and the shared inode.
+
+The directory many (inode 4) has 126 logical pages, six hash levels,
+directory level zero and 8,196 entries excluding dots.
+
+  many/document-10000.txt through many/document-18191.txt
+      Each file holds the five decimal digits in its name and a newline.
+  many/ReadMe.txt and many/README.txt
+      The contents are "upper" and "lower", each followed by a newline.
+  many/한글-lookup.txt
+      The contents are "original" followed by a newline.
+  shared.bin, sub/alias.bin and many/other.bin
+      Inode 8201 has three names. The contents are "shared" followed by
+      a newline. Parent IDs are 3, 8200 and 4 respectively.
+
+Reproduce with native/tests/make_lookup_fixture.py using the same
+--runtime and --tools as make_link_fixture.py and a new --workdir.
+A new filesystem UUID, timestamps and checkpoint version change the
+image digest on each run. Test-GuestLookup.ps1 expects the IDs above.
+
+SHA-256 of the published image
+c221927dcfee6c7461ccef2132ff7670fedfda48fbb7b68c5899945f5272e4cc  lookup-7.3.8.img
+8be030d98221218a217f486b5c2b6262e57f278ac5b18a12b40180d529aa9dd7  lookup-7.3.8.img.gz

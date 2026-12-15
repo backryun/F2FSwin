@@ -304,6 +304,16 @@ REPLAY_CONFLICT = DiskLayout(
     UUID("4f4e1c90-2ff9-4e5e-96ad-8544d1739416"),
     GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
 )
+LOOKUP = DiskLayout(
+    "lookup-7.3.8",
+    Fixture(FIXTURES / "lookup-7.3.8.img.gz",
+            "c221927dcfee6c7461ccef2132ff7670fedfda48fbb7b68c5899945f5272e4cc",
+            "F2FS Lookup"),
+    UUID("bf4491d3-4d4c-4303-b78a-747935600ad9"),
+    UUID("12713ce5-4db3-4404-b092-036d91afc86a"),
+    UUID("54069119-ade2-49dd-9130-0034773b0176"),
+    GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
+)
 LINKS_READ_ONLY = DiskLayout(
     "links-7.3.8",
     Fixture(FIXTURES / "links-7.3.8.img.gz",
@@ -550,6 +560,8 @@ def main():
                          help="Create the multi-segment Linux 7.3.8 crash disk.")
     options.add_argument("--replay-conflict", dest="layout", action="store_const", const=REPLAY_CONFLICT,
                          help="Create a separate disk with a conflicting recovery block claim.")
+    options.add_argument("--lookup", dest="layout", action="store_const", const=LOOKUP,
+                         help="Create a large Linux 7.3.8 directory with three aliases.")
     options.add_argument("--links", dest="layout", action="store_const", const=LINKS_READ_ONLY,
                          help="Create a read-only Linux 7.3.8 disk with hard and symbolic links.")
     options.add_argument("--lz4", dest="layout", action="store_const", const=LZ4_READ_ONLY,

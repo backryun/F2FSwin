@@ -48,13 +48,13 @@ Linux `v7.3.8`의 `fs/f2fs/` 하위 31개 파일을 기준으로 정리했습니
 | `compress.c` | 코덱별 워크스페이스·컨텍스트, 클러스터 압축·해제, 압축 BIO 완료, 부분 변경 처리, 압축 페이지 캐시, 메모리풀입니다. [코덱][compress] · [압축 해제][decompress] | LZO·LZO-RLE·LZ4·LZ4HC·Zstd 클러스터를 읽습니다. 4 KiB 볼륨에서는 16 KiB~1 MiB, 16 KiB 볼륨에서는 64 KiB~4 MiB입니다. 길이와 선택적 CRC32를 확인한 뒤 동기적으로 해제합니다. |
 | `data.c` | 논리 블록 매핑·할당, folio/BIO 읽기·readahead·쓰기, BIO 암호화 문맥과 압축/verity 완료, in-place/out-of-place 정책, iomap 및 swap mapping입니다. [매핑][map-blocks] · [읽기][read-data] · [쓰기 정책][ipu] | 파일 범위를 데이터 블록으로 변환해 동기 읽기하고 hole을 0으로 채웁니다. |
 | `debug.c` | SIT, 장치별·볼륨별 상태, 미사용 공간과 메모리 비용을 수집하고 debugfs 상태 화면으로 출력합니다. [통계 스냅샷][debug] | Linux debugfs 화면과 메모리 통계는 이식하지 않습니다. |
-| `dir.c` | 파일명 준비·비교, 해시 버킷 검색, inline fallback, 항목 삽입/삭제, 빈 디렉터리 검사, readdir를 처리합니다. [이름 준비][filename] · [검색·열거][find-directory] | 비트맵과 슬롯을 검사해 선형 조회·열거합니다. |
+| `dir.c` | 파일명 준비·비교, 해시 버킷 검색, inline fallback, 항목 삽입/삭제, 빈 디렉터리 검사, readdir를 처리합니다. [이름 준비][filename] · [검색·열거][find-directory] | 큰 디렉터리는 해시 버킷에서 정확한 이름을 먼저 찾습니다. 일치 항목이 없으면 비트맵과 슬롯을 순회합니다. |
 | `extent_cache.c` | read/age extent tree의 생성·검색, 연속 범위 병합, 덮어쓴 범위의 분할·무효화, 메모리 압력 시 회수입니다. [extent 갱신][extent] | F2FS extent cache 이식 없이 노드 주소를 조회합니다. |
 | `f2fs.h` | 볼륨·inode·관리자의 공통 메모리 표현, 정책 enum, 락/필드 포맷 도우미, VFS 접점과 모듈 간 함수 선언입니다. [공통 런타임 상태][sb-info] | 필요한 상태만 Windows의 FCB·CCB·VCB 및 C 구조체로 표현합니다. |
 | `file.c` | 파일 open/read/write, mmap·fsync·seek, truncate, fallocate, direct/buffered I/O 선택, Linux 파일 제어 인터페이스를 연결합니다. [파일 쓰기·동기화][fsync] · [읽기 경로][read-file] | 파일 읽기와 속성 조회가 해당됩니다. Linux VFS·mmap·direct I/O 동작을 재현하지 않습니다. |
 | `gc.c` | GC 스레드 스케줄, foreground/background 정책, victim 비용 계산, age 기반 후보, 노드·데이터 이동, 범위 회수와 resize입니다. [victim 선택][victim] · [블록 이동][gc-move] | 세그먼트 이동·회수·resize를 실행하지 않습니다. |
 | `gc.h` | GC 목록·victim 자료형, 정책·기본값과 GC 제어 도우미입니다. [GC 후보 상태][gc-header] | 읽기에는 필요하지 않습니다. |
-| `hash.c` | 이름을 TEA 기반으로 해시합니다. 이름 준비 단계의 fold/encryption 정책을 적용한 바이트열을 해시 버킷 lookup에서 활용합니다. [이름 해시][hash] | 선형 조회여서 해시 계산이 필요하지 않습니다. |
+| `hash.c` | 이름을 TEA 기반으로 해시합니다. 이름 준비 단계의 fold/encryption 정책을 적용한 바이트열을 해시 버킷 lookup에서 활용합니다. [이름 해시][hash] | TEA 해시로 단계마다 후보 버킷을 고르고, 원래 이름의 바이트까지 대조합니다. |
 | `inline.c` | 인라인 파일과 디렉터리의 적합성, 데이터·항목 read/write, 인라인에서 정상 블록으로 변환, 인라인 복구·fiemap입니다. [인라인 읽기][read-inline] · [인라인 디렉터리][inline-directory] | 인라인 데이터와 dentry를 직접 읽습니다. |
 | `inode.c` | inode on-disk 읽기·직렬화, layout sanity, inode checksum/시각/플래그, dirty inode 기록, eviction과 불필요 inode 정리입니다. [inode 검사·전개][read-inode] | 주소·크기·속성·체크섬과 inode footer를 검증합니다. |
 | `iostat.c` | I/O 유형별 읽기/쓰기 양, latency와 bio count, 제출·완료의 연결과 주기별 집계입니다. [I/O 기록·완료][iostat] | Linux 통계 없이 읽을 수 있습니다. |

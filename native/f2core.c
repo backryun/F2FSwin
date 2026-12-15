@@ -1653,7 +1653,37 @@ static int entry_bit(const uint8_t *p, uint32_t bit)
     return (p[bit / 8] & (1u << (bit % 8))) != 0;
 }
 
-int f2_next(F2_VOLUME *v, const F2_NODE *dir, uint64_t *cursor, F2_ENTRY *out)
+/* F2FS TEA directory hash. Each group starts with four words filled
+ * with the remaining byte count. Bytes shift into the low end. */
+static uint32_t directory_hash(const uint8_t *key, uint32_t length)
+{
+    uint32_t x = 0x67452301u, y = 0xefcdab89u;
+    while (length) {
+        uint32_t words[4], n = length < 16 ? length : 16;
+        for (unsigned i = 0; i < 4; ++i) words[i] = length * 0x01010101u;
+        for (unsigned i = 0; i < n; ++i)
+            words[i / 4] = (words[i / 4] << 8) | key[i];
+        uint32_t a = x, b = y, round = 0;
+        for (unsigned i = 0; i < 16; ++i) {
+            round += 0x9e3779b9u;
+            a += ((b << 4) + words[0]) ^ (b + round) ^ ((b >> 5) + words[1]);
+            b += ((a << 4) + words[2]) ^ (a + round) ^ ((a >> 5) + words[3]);
+        }
+        x += a;
+        y += b;
+        key += n;
+        length -= n;
+    }
+    return x;
+}
+
+typedef struct {
+    const uint8_t *name;
+    uint32_t length, hash;
+} F2_PROBE;
+
+static int directory_scan(F2_VOLUME *v, const F2_NODE *dir, uint64_t *cursor,
+                          const F2_PROBE *probe, F2_ENTRY *out)
 {
     if (dir->kind != F2_DIR || dir->unsupported || dir->size > DIR_MAX_BYTES)
         return F2_UNSUPPORTED;
@@ -1673,8 +1703,27 @@ int f2_next(F2_VOLUME *v, const F2_NODE *dir, uint64_t *cursor, F2_ENTRY *out)
     uint64_t position = *cursor;
     uint32_t slot = (uint32_t)(position % slots);
 
+    uint32_t level = 0, depth = 0, bias = 0;
+    uint64_t base_page = 0, bucket_end = 0;
+    if (probe) {
+        const uint8_t *inode = v->scratch[INODE_PAGE];
+        depth = le32(inode + 72);
+        bias = inode[347];
+        if (!depth || depth > 63) return F2_END;
+    }
     F2_PATH_NODE cached[3] = {0};
     for (uint64_t page = position / slots; page < count; ++page, slot = 0) {
+        if (probe && page >= bucket_end) {
+            if (level >= depth) return F2_END;
+            uint32_t shift = level + bias;
+            uint32_t buckets = 1u << (shift < 31 ? shift : 30u);
+            uint32_t width = level < 31 ? 2u : 4u;
+            page = base_page + (uint64_t)(probe->hash % buckets) * width;
+            if (page >= count) return F2_END;
+            bucket_end = page + width;
+            base_page += (uint64_t)buckets * width;
+            ++level;
+        }
         const uint8_t *p;
         if (dir->inline_data) {
             p = v->scratch[INODE_PAGE] + dir->data_start;
@@ -1707,6 +1756,9 @@ int f2_next(F2_VOLUME *v, const F2_NODE *dir, uint64_t *cursor, F2_ENTRY *out)
             }
             const uint8_t *name = p + names + slot * NAME_SLOT;
             slot += used;
+            if (probe && (length != probe->length || le32(record) != probe->hash ||
+                          memcmp(name, probe->name, length) != 0))
+                continue;
             if ((length == 1 && name[0] == '.') ||
                 (length == 2 && name[0] == '.' && name[1] == '.'))
                 continue;
@@ -1729,12 +1781,14 @@ int f2_next(F2_VOLUME *v, const F2_NODE *dir, uint64_t *cursor, F2_ENTRY *out)
 
             out->ino = ino;
             out->length = length;
+            out->type = record[10];
             memcpy(out->name, name, length);
             out->name[length] = 0;
             *cursor = page * slots + slot;
             return F2_OK;
         }
     }
+    if (probe) return F2_END;
     /* Append newly committed names after all physical directory slots.
      * The cursor remains monotonic even for holes and skipped log records. */
     uint64_t base = count * slots;
@@ -1751,12 +1805,28 @@ int f2_next(F2_VOLUME *v, const F2_NODE *dir, uint64_t *cursor, F2_ENTRY *out)
             return F2_BAD;
         out->ino = r->ino;
         out->length = (uint16_t)length;
+        out->type = F2_DENTRY_REGULAR; /* Replay accepts regular files only. */
         memcpy(out->name, p + 92, length);
         out->name[length] = 0;
         *cursor = base + i + 1;
         return F2_OK;
     }
     return F2_END;
+}
+
+int f2_next(F2_VOLUME *v, const F2_NODE *dir, uint64_t *cursor, F2_ENTRY *out)
+{
+    return directory_scan(v, dir, cursor, NULL, out);
+}
+
+int f2_lookup_exact(F2_VOLUME *v, const F2_NODE *dir, const uint8_t *name, uint32_t length,
+                    const uint8_t *key, uint32_t key_length, F2_ENTRY *out)
+{
+    if (!name || !key || !length || length > 255 || !key_length || key_length > 255) return F2_BAD;
+    if (dir->inline_data || dir->size <= 2u * v->block_size || v->recovery.count) return F2_END;
+    F2_PROBE probe = {name, length, directory_hash(key, key_length)};
+    uint64_t cursor = 0;
+    return directory_scan(v, dir, &cursor, &probe, out);
 }
 
 /* Uses this translation unit's private NAT, SIT, inode and directory helpers. */

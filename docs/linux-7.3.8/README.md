@@ -86,7 +86,7 @@
 | [D21](disk.md#d21) | 생략 | 누적 쓰기 통계는 파일 읽기에 사용하지 않음 |
 | [D22](disk.md#d22) | `parse_checkpoint` | compact와 일반 요약에서 NAT·SIT 저널의 위치 구분 |
 | [D23](disk.md#d23) | `parse_data_segments`, `check_data_owner`, `check_ro_allocation` | 일반 SSA, LFS·SSR 현재 세그먼트와 SSA 없는 RO 형식의 할당 검사. 16 KiB 블록에서 일반 SSA는 블록 전체를 쓰고 packed SSA는 세그먼트 번호로 4 KiB 요약을 고른다 |
-| [D24](disk.md#d24) | `f2_next` | inode 번호, 이름 길이와 연속 슬롯 검사. 이름 해시를 이용한 가속 생략 |
+| [D24](disk.md#d24) | `f2_next`, `f2_lookup_exact` | TEA 해시로 후보 블록을 찾고 이름 바이트, inode 번호, 길이와 연속 슬롯을 검사한다. [Linux 표본의 8,196개 항목](../../tests/fixtures/lookup-7.3.8.txt)을 순차 열거 결과와 대조했다. |
 | [D25](disk.md#d25) | `f2_next` | 인라인·블록 디렉터리의 할당 비트맵과 이름 배열, 재개 커서 |
 | [D26](disk.md#d26) | `f2_xattrs` | 인라인과 외부 노드의 결합 영역에서 헤더 매직과 참조 수 검사 |
 | [D27](disk.md#d27) | `f2_xattrs` · [Windows EA](../../native/ea.c) | 이름·값 경계와 중복 검사. 영역에 걸친 값도 복원하고 `user.*`만 Windows에 공개 |

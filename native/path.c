@@ -22,6 +22,76 @@ typedef struct {
     USHORT Length;
 } F2_SPELLING;
 
+/* A non-casefolded F2FS hash cannot locate other Windows spellings.
+ * Keep a single complete large-directory index per volume, built only
+ * during an otherwise necessary scan. Small parents do not evict it. */
+#define NAME_BUCKETS 4096u
+#define NAME_PAGE_BYTES 65536u
+typedef struct _CHILD_ROW {
+    struct _CHILD_ROW *Next;
+    ULONG Ino;
+    USHORT Bytes;
+    WCHAR Name[1];
+} CHILD_ROW;
+typedef struct _CHILD_PAGE {
+    struct _CHILD_PAGE *Older;
+    ULONG Used;
+} CHILD_PAGE;
+typedef struct _F2_NAMES {
+    ULONG Ino, Pages;
+    CHILD_PAGE *Page;
+    CHILD_ROW *Bucket[NAME_BUCKETS];
+} NAMES;
+
+VOID F2DropNames(F2_VCB *v)
+{
+    NAMES *names = v->Names;
+    if (!names) return;
+    v->Names = NULL;
+    while (names->Page) {
+        CHILD_PAGE *page = names->Page;
+        names->Page = page->Older;
+        ExFreePoolWithTag(page, F2_TAG);
+    }
+    ExFreePoolWithTag(names, F2_TAG);
+}
+
+static BOOLEAN AddName(NAMES *names, ULONG ino, PCUNICODE_STRING name)
+{
+    ULONG hash;
+    if (!NT_SUCCESS(RtlHashUnicodeString(name, TRUE, HASH_STRING_ALGORITHM_X65599, &hash))) return FALSE;
+    ULONG bytes = (FIELD_OFFSET(CHILD_ROW, Name) + name->Length + 7u) & ~7u;
+    CHILD_PAGE *page = names->Page;
+    if (!page || bytes > NAME_PAGE_BYTES - page->Used) {
+        if (names->Pages >= 32) return FALSE;
+        page = ExAllocatePool2(POOL_FLAG_PAGED, NAME_PAGE_BYTES, F2_TAG);
+        if (!page) return FALSE;
+        page->Used = sizeof(*page);
+        page->Older = names->Page;
+        names->Page = page;
+        ++names->Pages;
+    }
+    CHILD_ROW *row = (CHILD_ROW *)((PUCHAR)page + page->Used);
+    page->Used += bytes;
+    row->Ino = ino;
+    row->Bytes = name->Length;
+    RtlCopyMemory(row->Name, name->Buffer, name->Length);
+    row->Next = names->Bucket[hash % NAME_BUCKETS];
+    names->Bucket[hash % NAME_BUCKETS] = row;
+    return TRUE;
+}
+
+static int Probe(F2_VCB *v, F2_NODE *dir, PCUNICODE_STRING part, const F2_NAME_KEY *key, F2_ENTRY *entry)
+{
+    UCHAR raw[F2_NAME_MAX];
+    ULONG bytes;
+    if (RtlUnicodeToUTF8N((PCHAR)raw, sizeof(raw), &bytes, part->Buffer, part->Length) != STATUS_SUCCESS ||
+        !bytes || bytes > sizeof(raw)) return F2_END;
+    const UCHAR *hashName = key && key->Length > 0 ? key->Bytes : raw;
+    ULONG hashBytes = key && key->Length > 0 ? (ULONG)key->Length : bytes;
+    return f2_lookup_exact(&v->Fs, dir, raw, bytes, hashName, hashBytes, entry);
+}
+
 /* Exact matches take precedence. Do not pick a file arbitrarily if multiple
  * on-disk names have the same case-insensitive spelling. */
 static NTSTATUS Child(F2_VCB *v, F2_NODE *node, PCUNICODE_STRING part, BOOLEAN sensitive,
@@ -42,13 +112,64 @@ static NTSTATUS Child(F2_VCB *v, F2_NODE *node, PCUNICODE_STRING part, BOOLEAN s
         if (!NT_SUCCESS(status)) return status;
     }
 
+    BOOLEAN large = !node->inline_data && node->size > 2u * v->Fs.block_size;
+    BOOLEAN indexed = FALSE, building = FALSE;
+    CHILD_ROW *row = NULL;
+    if (large && !node->casefold && v->Names && v->Names->Ino == node->ino) {
+        ULONG hash;
+        if (NT_SUCCESS(RtlHashUnicodeString(part, TRUE, HASH_STRING_ALGORITHM_X65599, &hash))) {
+            indexed = TRUE;
+            row = v->Names->Bucket[hash % NAME_BUCKETS];
+        }
+    }
+    if (large && !indexed) {
+        int rc = Probe(v, node, part, fold ? &key : NULL, &entry);
+        if (rc == F2_OK) {
+            NTSTATUS status = F2DecodeName(&entry, &candidate);
+            if (NT_SUCCESS(status) && RtlEqualUnicodeString(&candidate, part, FALSE)) {
+                if (spelling) {
+                    spelling->Length = candidate.Length;
+                    RtlCopyMemory(spelling->Buffer, candidate.Buffer, candidate.Length);
+                }
+                return F2Status(v, f2_inode(&v->Fs, entry.ino, node));
+            }
+        } else if (rc != F2_END) {
+            return F2Status(v, rc);
+        }
+        if (!node->casefold && !sensitive) {
+            F2DropNames(v);
+            v->Names = ExAllocatePool2(POOL_FLAG_PAGED, sizeof(NAMES), F2_TAG);
+            building = v->Names != NULL;
+        }
+    }
     for (;;) {
-        int rc = f2_next(&v->Fs, node, &cursor, &entry);
-        if (rc == F2_END) break;
-        if (rc != F2_OK) return F2Status(v, rc);
-        NTSTATUS status = F2DecodeName(&entry, &candidate);
-        if (status == STATUS_OBJECT_NAME_INVALID) continue;
-        if (!NT_SUCCESS(status)) return status;
+        if (indexed) {
+            if (!row) break;
+            candidate.Buffer = row->Name;
+            candidate.Length = candidate.MaximumLength = row->Bytes;
+            entry.ino = row->Ino;
+            row = row->Next;
+        } else {
+            int rc = f2_next(&v->Fs, node, &cursor, &entry);
+            if (rc == F2_END) {
+                if (building) v->Names->Ino = node->ino;
+                break;
+            }
+            if (rc != F2_OK) {
+                if (building) F2DropNames(v);
+                return F2Status(v, rc);
+            }
+            NTSTATUS status = F2DecodeName(&entry, &candidate);
+            if (status == STATUS_OBJECT_NAME_INVALID) continue;
+            if (!NT_SUCCESS(status)) {
+                if (building) F2DropNames(v);
+                return status;
+            }
+            if (building && !AddName(v->Names, entry.ino, &candidate)) {
+                F2DropNames(v);
+                building = FALSE;
+            }
+        }
         BOOLEAN exact = RtlEqualUnicodeString(&candidate, part, FALSE);
         if (!exact) {
             if (sensitive) continue;
@@ -61,7 +182,10 @@ static NTSTATUS Child(F2_VCB *v, F2_NODE *node, PCUNICODE_STRING part, BOOLEAN s
             spelling->Length = candidate.Length;
             RtlCopyMemory(spelling->Buffer, candidate.Buffer, candidate.Length);
         }
-        if (exact) break;
+        if (exact) {
+            if (building) F2DropNames(v);
+            break;
+        }
     }
     if (ambiguous) return STATUS_OBJECT_NAME_COLLISION;
     if (!found) return STATUS_OBJECT_NAME_NOT_FOUND;

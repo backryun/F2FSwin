@@ -104,7 +104,7 @@ Linux의 쓰기·복구·관리 정책과 이미 만들어진 디스크 구조�
 | `memory` | 할당·캐시 | `normal`, `low` | — | 메모리 절약을 위한 축소 모드 선택. | Linux 마운트 스위치 미제공. | [super.c:366](https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/fs/f2fs/super.c?h=v7.3.8#n366) |
 | `age_extent_cache` | 할당·캐시 | 인자 없음 | — | 쓰기 빈도를 반영하는 블록 나이 extent 캐시 활성화. | Linux 마운트 스위치 미제공. | [super.c:367](https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/fs/f2fs/super.c?h=v7.3.8#n367) |
 | `errors` | 복구·동기화 | `remount-ro`, `continue`, `panic` | — | 오류 뒤 읽기 전용 전환, 계속 진행, 커널 패닉 중 선택. 기본값 `continue`. | Windows 오류 상태 반환. Linux 정책 스위치 없음. | [super.c:368](https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/fs/f2fs/super.c?h=v7.3.8#n368) |
-| `lookup_mode` | 할당·캐시 | `perf`, `compat`, `auto` | — | 파일명 해시 기반 조회와 호환성용 선형 조회 선택. 기본값 `perf`. | 자체 디렉터리 순회 및 이름 비교 사용. | [super.c:369](https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/fs/f2fs/super.c?h=v7.3.8#n369) |
+| `lookup_mode` | 할당·캐시 | `perf`, `compat`, `auto` | — | 파일명 해시 기반 조회와 호환성용 선형 조회 선택. 기본값 `perf`. | 큰 디렉터리에서 TEA 해시로 검색한 뒤 필요할 때 순차 조회한다. 마운트 옵션은 제공하지 않는다. | [super.c:369](https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/fs/f2fs/super.c?h=v7.3.8#n369) |
 | `resizable_tail_secno` | 회수·장치 | 부호 없는 32비트 정수 | — | 크기 변경용 꼬리 영역을 지정하는 섹션 번호. 전체 섹션 수 미만. | Linux 마운트 스위치 미제공. | [super.c:370](https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/fs/f2fs/super.c?h=v7.3.8#n370) |
 
 

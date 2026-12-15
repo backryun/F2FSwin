@@ -56,6 +56,7 @@ class Entry(c.Structure):
         ("ino", c.c_uint32),
         ("length", c.c_uint16),
         ("name", c.c_uint8 * 256),
+        ("type", c.c_uint8),
     ]
 
 

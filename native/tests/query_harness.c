@@ -45,6 +45,8 @@ enum {
     FOLD_EXPANDING_DIR, FOLD_EXPANDING_FILE
 };
 static BOOLEAN TestLinks;
+static ULONG nextCalls, probeCalls, syntheticCount, failNext;
+static int probeResult = F2_END;
 static const struct {
     ULONG parent;
     ULONG ino;
@@ -93,10 +95,37 @@ static const struct {
     {FOLD_EXPANDING_DIR, FOLD_EXPANDING_FILE, F2_FILE, "End.txt", NULL},
 };
 
+int f2_lookup_exact(F2_VOLUME *v, const F2_NODE *dir, const uint8_t *name, uint32_t length,
+                    const uint8_t *key, uint32_t keyLength, F2_ENTRY *out)
+{
+    UNREFERENCED_PARAMETER(v);
+    ++probeCalls;
+    Check(length && keyLength);
+    if (probeResult == F2_OK) {
+        Check(dir->ino == LINK_ROOT && length == 8 && keyLength == length &&
+              !memcmp(key, "Data.bin", length) && !memcmp(name, key, length));
+        out->ino = LINK_DATA;
+        out->length = (USHORT)length;
+        memcpy(out->name, name, length);
+    }
+    return probeResult;
+}
+
 int f2_next(F2_VOLUME *v, const F2_NODE *dir, uint64_t *cursor, F2_ENTRY *out)
 {
     UNREFERENCED_PARAMETER(v);
     Check(dir->kind == F2_DIR);
+    ++nextCalls;
+    if (failNext && !--failNext) return F2_IO;
+    out->type = 0;
+    if (syntheticCount) {
+        if (*cursor >= syntheticCount) return F2_END;
+        out->ino = (ULONG)*cursor + 1000;
+        out->length = (USHORT)sprintf_s((char *)out->name, sizeof(out->name), "n%08lu", out->ino);
+        out->type = 1;
+        ++*cursor;
+        return F2_OK;
+    }
     if (TestLinks) {
         while (*cursor < RTL_NUMBER_OF(links)) {
             size_t index = (size_t)*cursor;
@@ -104,6 +133,7 @@ int f2_next(F2_VOLUME *v, const F2_NODE *dir, uint64_t *cursor, F2_ENTRY *out)
             if (links[index].parent != dir->ino)
                 continue;
             out->ino = links[index].ino;
+            out->type = links[index].kind == F2_SYMLINK ? F2_DENTRY_SYMLINK : (uint8_t)links[index].kind;
             out->length = (USHORT)strlen(links[index].name);
             memcpy(out->name, links[index].name, out->length + 1u);
             return F2_OK;
@@ -145,6 +175,11 @@ int f2_inode(F2_VOLUME *v, uint32_t ino, F2_NODE *out)
     UNREFERENCED_PARAMETER(v);
     memset(out, 0, sizeof(*out));
     out->ino = ino;
+    if (syntheticCount && ino >= 1000 && ino - 1000 < syntheticCount) {
+        out->kind = F2_FILE;
+        out->links = 1;
+        return F2_OK;
+    }
     if (EaMode && ino == 10) out->xattr_words = 50;
     if (TestLinks) {
         if (ino == LINK_ROOT) {
@@ -628,9 +663,16 @@ static void HardLinks(void)
     ReleasePath(&resolved);
     RtlZeroMemory(&resolved, sizeof(resolved));
     id[0] = LINK_CHILD;
-    for (ULONG i = 1; i <= 2; ++i) {
+    F2DropLinkIndex(&volume);
+    for (ULONG i = 1; i <= 3; ++i) {
         failAllocation = i;
-        Check(F2Resolve(&volume, &stack, &resolved, &node) == STATUS_INSUFFICIENT_RESOURCES);
+        NTSTATUS status = F2Resolve(&volume, &stack, &resolved, &node);
+        if (i == 2) {
+            Check(status == STATUS_SUCCESS && node.ino == LINK_CHILD);
+            ReleasePath(&resolved);
+            RtlZeroMemory(&resolved, sizeof(resolved));
+        } else Check(status == STATUS_INSUFFICIENT_RESOURCES);
+        Check(!volume.LinkIndex);
     }
     Check(F2Resolve(&volume, &stack, &resolved, &node) == STATUS_SUCCESS && node.ino == LINK_CHILD);
     CheckName(L"\\Sub\\Nested\\Child", resolved.Name.Buffer, resolved.Name.Length);
@@ -642,7 +684,82 @@ static void HardLinks(void)
     Check(F2Resolve(&volume, &stack, &resolved, &node) == STATUS_OBJECT_NAME_NOT_FOUND);
     object.FileName.Length = 6;
     Check(F2Resolve(&volume, &stack, &resolved, &node) == STATUS_INVALID_PARAMETER);
+    F2DropLinkIndex(&volume);
     puts("PASS hard link records, parent IDs, short buffers, Unicode, open by ID and allocation failures.");
+}
+
+static void Indexes(void)
+{
+    F2_NODE node;
+    F2_CCB resolved = {0};
+    ULONG id[2] = {LINK_SUB};
+    UNICODE_STRING binary = {sizeof(id), sizeof(id), (PWCHAR)id};
+    Check(F2OpenId(&volume, &binary, &resolved, &node) == STATUS_SUCCESS && node.ino == LINK_SUB);
+    ReleasePath(&resolved);
+    Check(f2_inode(&volume.Fs, LINK_DATA, &node) == F2_OK);
+    Check(F2QueryLinks(&volume, &node, FALSE, output, 128, &written) == STATUS_SUCCESS && written == 128);
+    ULONG calls = nextCalls;
+    Check(F2QueryLinks(&volume, &node, FALSE, output, 128, &written) == STATUS_SUCCESS && nextCalls == calls);
+    id[0] = LINK_DATA;
+    Check(F2OpenId(&volume, &binary, &resolved, &node) == STATUS_SUCCESS && nextCalls == calls);
+    CheckName(L"\\Data.bin", resolved.Name.Buffer, resolved.Name.Length);
+    ReleasePath(&resolved);
+    id[0] = LINK_CHILD;
+    failNext = 1;
+    Check(F2OpenId(&volume, &binary, &resolved, &node) == STATUS_IO_DEVICE_ERROR && !volume.LinkIndex);
+    Check(F2OpenId(&volume, &binary, &resolved, &node) == STATUS_SUCCESS);
+    ReleasePath(&resolved);
+    F2DropLinkIndex(&volume);
+
+    syntheticCount = 70000;
+    id[0] = 70999;
+    Check(F2OpenId(&volume, &binary, &resolved, &node) == STATUS_SUCCESS && node.ino == id[0]);
+    CheckName(L"\\n00070999", resolved.Name.Buffer, resolved.Name.Length);
+    ReleasePath(&resolved);
+    calls = nextCalls;
+    id[0] -= 4096;
+    Check(F2OpenId(&volume, &binary, &resolved, &node) == STATUS_SUCCESS && nextCalls == calls);
+    CheckName(L"\\n00066903", resolved.Name.Buffer, resolved.Name.Length);
+    ReleasePath(&resolved);
+    Check(F2QueryLinks(&volume, &node, FALSE, output, 128, &written) == STATUS_SUCCESS && nextCalls == calls);
+    F2DropLinkIndex(&volume);
+    syntheticCount = 262145;
+    id[0] = 263143;
+    Check(F2OpenId(&volume, &binary, &resolved, &node) == STATUS_SUCCESS && node.ino == id[0]);
+    ReleasePath(&resolved);
+    Check(!volume.LinkIndex && !allocations); /* The 8 MiB page budget ran out. */
+    id[0]++;
+    Check(F2OpenId(&volume, &binary, &resolved, &node) == STATUS_NOT_SUPPORTED && !volume.LinkIndex);
+    syntheticCount = 0;
+    Check(!allocations);
+
+    volume.Fs.root.size = 40960;
+    probeResult = F2_OK;
+    calls = nextCalls;
+    CheckPath(L"\\Data.bin", L"\\Data.bin", LINK_DATA, F2_FILE, 3);
+    Check(nextCalls == calls && probeCalls);
+    probeResult = F2_IO;
+    CheckPathError(L"\\Data.bin", 0, STATUS_IO_DEVICE_ERROR);
+    probeResult = F2_END;
+    failNext = 3;
+    CheckPathError(L"\\data.bin", 0, STATUS_IO_DEVICE_ERROR);
+    Check(!volume.Names);
+    failAllocation = 3; /* path allocation, name buckets, first page */
+    CheckPath(L"\\data.bin", L"\\Data.bin", LINK_DATA, F2_FILE, 3);
+    Check(!volume.Names);
+    Check(ResolvePath(L"\\data.bin", NULL, 0, 0, &resolved, &node) == STATUS_SUCCESS && volume.Names);
+    ReleasePath(&resolved);
+    calls = nextCalls;
+    Check(ResolvePath(L"\\ALIAS.BIN", NULL, 0, 0, &resolved, &node) == STATUS_SUCCESS && nextCalls == calls);
+    CheckName(L"\\Alias.bin", resolved.Name.Buffer, resolved.Name.Length);
+    ReleasePath(&resolved);
+    Check(ResolvePath(L"\\ALIAS.BIN", NULL, SL_CASE_SENSITIVE, 0, &resolved, &node) ==
+          STATUS_OBJECT_NAME_NOT_FOUND && nextCalls == calls);
+    ReleasePath(&resolved);
+    F2DropNames(&volume);
+    volume.Fs.root.size = 0;
+    Check(!allocations);
+    puts("PASS hash probes, Windows spelling index, 70,000 names, resumed ID scans, I/O retry and cache release.");
 }
 
 static void Paths(void)
@@ -652,6 +769,7 @@ static void Paths(void)
     Check(f2_inode(&volume.Fs, LINK_ROOT, &volume.Fs.root) == F2_OK);
     volume.Vpb = &testVpb;
     HardLinks();
+    Indexes();
     CheckPath(L"\\", L"\\", LINK_ROOT, F2_DIR, 3);
     CheckPath(L"\\alias.bin", L"\\Alias.bin", LINK_DATA, F2_FILE, 3);
     CheckPath(L"\\Sub\\Hard.bin", L"\\Sub\\Hard.bin", LINK_DATA, F2_FILE, 3);

@@ -143,6 +143,19 @@ use the same [Linux 7.3.8 image](../tests/fixtures/readonly-7.3.8.txt).
 
 ## File name lookup
 
+When a directory spans more than two filesystem blocks, [the parser](f2core.c)
+uses the F2FS TEA hash to select one bucket at each level. A hit requires
+the stored hash, length and original UTF-8 bytes to match. A miss falls
+back to the directory cursor. Inline entries and volumes with replay
+records use the cursor directly. A read error stops the lookup.
+
+For ordinary directories, a different Windows spelling can select a
+different bucket. During a full scan [the driver](path.c) can index one
+large directory per volume using Windows case-insensitive hashes. It
+publishes the index only after reaching the end. A matching hash still
+requires a name comparison. The index uses at most 2 MiB of name storage
+plus its bucket table. If allocation fails the scan continues without it.
+
 The volume's `CASEFOLD` feature enables per-directory matching. Only a
 directory marked `+F` uses [Unicode 12.1 tables](vendor/unicode/README.md).
 For ordinary opens and literal directory queries, [f2unicode.c](f2unicode.c)
@@ -177,8 +190,15 @@ construct the volume-relative paths.
 The [lookup](hardlink.c) walks directories from the mounted root without
 following symbolic links. File IDs are inode numbers zero-extended to 64
 or 128 bits. Opening a regular file by ID selects the first reachable name.
-Each lookup visits at most 65,536 entries with up to 128 directories on
-the stack, including the root. Large trees can delay other volume operations.
+The first query records names and parent directories in an inode index.
+Later queries reuse those entries and resume the walk if more names are
+needed. The driver checks the inode again before opening it. The walk
+stops at 262,144 entries or 128 directory levels including the root.
+The index uses at most 8 MiB of name storage plus the walk state and
+bucket table. When storage runs out, the driver finishes the current
+walk without caching and drops the incomplete index. Both indexes are
+released on media verification and dismount. The first walk of a large
+tree can still delay other volume operations.
 If the walk cannot account for all links, the query fails. A short output
 buffer reports the required size and contains only complete records.
 

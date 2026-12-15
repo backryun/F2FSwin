@@ -229,6 +229,8 @@ static uint8_t *ReserveWorkspace(void *context, unsigned slot, uint32_t bytes)
  * gate excludes further block reads even if a file object outlives the disk. */
 static VOID FreeReadBuffers(F2_VCB *v)
 {
+    F2DropLinkIndex(v);
+    F2DropNames(v);
     FreeWorkspace(v);
     if (v->Scratch) ExFreePoolWithTag(v->Scratch, F2_TAG);
     v->Scratch = NULL;
@@ -364,6 +366,8 @@ NTSTATUS F2Mount(PDRIVER_OBJECT driver, PIO_STACK_LOCATION stack)
 NTSTATUS F2Verify(F2_VCB *v, PVPB vpb)
 {
     if (v->Dismounted || v->Vpb != vpb) return STATUS_WRONG_VOLUME;
+    F2DropLinkIndex(v);
+    F2DropNames(v);
     F2_VOLUME *check = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*check), F2_TAG);
     if (!check) return STATUS_INSUFFICIENT_RESOURCES;
     ULONGLONG capacity = 0;

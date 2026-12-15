@@ -18,6 +18,7 @@ param(
     [Parameter(ParameterSetName='Replay')][switch]$Replay,
     [Parameter(ParameterSetName='ReplayConflict')][switch]$ReplayConflict,
     [Parameter(ParameterSetName='Links')][switch]$Links,
+    [Parameter(ParameterSetName='Lookup')][switch]$Lookup,
     [Parameter(ParameterSetName='Control')][switch]$WritableBacking,
     [Parameter(ParameterSetName='Clusters')][switch]$Clusters,
     [Parameter(ParameterSetName='Zstd160')][switch]$Zstd160,
@@ -101,6 +102,10 @@ if ($Bulk) {
     $diskBytes = 270950400L
     $partitionBytes = 256MB
     $writeProbe = 'plain.txt'
+} elseif ($Lookup) {
+    $diskId = [guid]'bf4491d3-4d4c-4303-b78a-747935600ad9'
+    $partId = [guid]'12713ce5-4db3-4404-b092-036d91afc86a'
+    $writeProbe = 'shared.bin'
 } elseif ($Links) {
     $diskId = [guid]'7bf6d25e-4808-4106-8d0c-7d2e61b95137'
     $partId = [guid]'aad0b984-5ab6-48ca-9f82-58d6c3fb518d'
