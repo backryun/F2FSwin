@@ -31,6 +31,7 @@ $tests = @(
     'test_recovery.py'
     'test_replay.py'
     'test_readonly.py'
+    'test_readonly16.py'
     'test_packed.py'
     'test_wide.py'
     'test_combined.py'

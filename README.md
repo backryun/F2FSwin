@@ -21,7 +21,8 @@ the driver refuses the mount. Use Linux to recover a separate copy.
 
 F2FSwin can also mount [images made with `mkfs.f2fs -O ro`](native/README.md#read-only-images)
 that omit the segment summary area. It checks their allocation maps at
-mount time and supports up to 72 GiB of main area in this layout.
+mount time. The main area can be up to 72 GiB with 4 KiB blocks or
+288 GiB with 16 KiB blocks.
 
 The driver reads regular files, including inline data and sparse files.
 It decompresses LZO, LZO-RLE, LZ4, LZ4HC and Zstandard clusters. Cluster

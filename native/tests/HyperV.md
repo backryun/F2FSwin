@@ -2,6 +2,25 @@
 
 시험 결과의 SHA-256과 수치는 각 절에 명시된 당시 빌드를 기준으로 한다.
 
+## SSA 없는 16 KiB 읽기 전용 이미지 · 2026년 12월 15일
+
+[Linux 7.3.8 ARM64에서 확인한 두 이미지](../../tests/fixtures/readonly16-7.3.8.txt)와 기존 [4 KiB 이미지](../../tests/fixtures/readonly-7.3.8.txt)를 Windows 11 x64 게스트에서 읽었다. SDK·WDK 10.0.28000.3231로 빌드한 서명 전 SYS의 SHA-256은 `3c83e06a5e2f4437ce7cc25e877b96e370842e9a9a07d414e2ac09cc0c3cb10c`이다. 한 부팅 동안 `f2fswin.sys`에만 Driver Verifier 표준 검사를 적용했다.
+
+[New-TestDisk.py](New-TestDisk.py)로 아래 VHD를 생성하고 각 복사본을 연결했다. 게스트에서 [Test-GuestReadonly.ps1](Test-GuestReadonly.ps1)에 `-VMId $VMId`와 표의 인수를 전달했다.
+
+| 생성 옵션 | 게스트 인수 | 결과 |
+| --- | --- | --- |
+| `--readonly16` | `-Letter T -Readonly16 Plain` | 파일 4개 해시 일치, 경계·EOF 읽기 15건 통과 |
+| `--readonly16-packed` | `-Letter U -Readonly16 Packed` | 파일 4개 해시 일치, 경계·EOF 읽기 15건 통과 |
+| `--readonly16-conflict` | `-Letter V -Readonly16 Conflict` | 마운트 시도 2회 모두 Win32 오류 1393 |
+| `--readonly-layout` | `-Letter W` | 파일 4개 해시 일치, 경계·EOF 읽기 9건 통과 |
+
+정상 볼륨 세 개에서 `bulk.bin`을 NTFS로 복사한 뒤 해시를 대조했다. 쓰기용 열기는 모두 Win32 오류 19로 거부됐다. 16 KiB 표본의 `bulk.bin`은 67,109,001바이트다. 세그먼트 경계 8곳과 inode에서 직접 노드로 넘어가는 논리 블록 3,945를 확인했다. 손상 표본은 직접 노드의 첫 데이터 주소를 7,021에서 3,076으로 바꿔 inode의 첫 주소와 중복시켰다.
+
+네 VHD 모두 Hyper-V 쓰기량이 0바이트였고 디스크별 누적 오류 수는 연결 직후와 분리 직전에 각각 3이었다. 분리 후 `--verify-copy`로 GPT, 파티션, VHD 푸터와 전체 SHA-256이 원본과 일치함을 확인했다. 게스트 시스템 이벤트 41·1001·6008은 시험 중 0건이었다. 패키지와 시험 인증서를 제거하고 보안 부팅을 복원한 뒤 테스트 서명과 Verifier 대상이 해제됐음을 확인했다.
+
+게스트의 16 KiB 표본은 각각 256 MiB다. main 영역 288 GiB와 한 세그먼트 초과 시의 동작은 [사용자 모드 파서 시험](test_readonly16.py)에서 가상 용량과 빈 SIT 항목으로 확인했다.
+
 ## 512n·512e·4Kn과 두 가지 F2FS 블록 크기 · 2026년 12월 15일
 
 [Linux 7.3.8에서 읽은 표본](../../tests/fixtures/sectors-7.3.8.txt)을 Windows 11 x64 게스트에서 대조했다. 512n과 512e는 같은 파티션 내용을 사용했다. 4Kn은 포맷할 때부터 논리 섹터가 4,096바이트였다. SDK·WDK 10.0.28000.3231로 빌드한 서명 전 SYS의 SHA-256은 `cdfc5e9211e05e7403584336b7b8787b56ca44689f07671a431657bbc7b87f65`이다.

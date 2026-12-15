@@ -5,6 +5,7 @@ import argparse
 import gzip
 import hashlib
 import json
+import lzma
 import os
 from pathlib import Path
 import struct
@@ -241,6 +242,36 @@ READONLY_LAYOUT = DiskLayout(
     UUID("45e37e25-8ea9-423f-b7a1-76d9a02edaf9"),
     GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
 )
+READONLY16 = DiskLayout(
+    "readonly16-7.3.8",
+    Fixture(FIXTURES / "readonly16-7.3.8.img.xz",
+            "b5512cb621de83e716d289cad8c3a8c7469da4ae9c81a21ee0b573345a27c4bd",
+            "F2FS Read-only 16K"),
+    UUID("9f767d0d-562e-44e7-82ba-389d8074b15f"),
+    UUID("c9a0ee91-0efd-42c2-94e5-a9c10fde0060"),
+    UUID("6cb98269-5f52-437e-b721-d258c4d2740d"),
+    GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
+)
+READONLY16_PACKED = DiskLayout(
+    "readonly16-packed-7.3.8",
+    Fixture(FIXTURES / "readonly16-packed-7.3.8.img.xz",
+            "060c6eb4d266e550dd027a72fc1db3b8a2b3cf2292103136f2b21c25bfacc797",
+            "F2FS Read-only 16K Packed"),
+    UUID("0a5db71d-b6c4-423c-a9bc-3b67adab8d30"),
+    UUID("0c55ef6d-3b19-409f-b1ab-427d7e5f36b1"),
+    UUID("67e4b30b-03c8-4eee-9f73-b1cd766bd8dd"),
+    GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
+)
+READONLY16_CONFLICT = DiskLayout(
+    "readonly16-conflict",
+    Fixture(READONLY16.fixture.path,
+            "19e76af2e638a44aa1389f34c72650e80c35b3f2d63bc5d6c2d44754517be1b2",
+            "F2FS Read-only 16K Conflict"),
+    UUID("6141dd2e-7ac6-44be-9dea-bdd11b925ccd"),
+    UUID("c18f4757-9318-4cab-a3b9-a1245b13e261"),
+    UUID("f77c2c57-9bed-447e-ac1b-930ed4b65427"),
+    GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
+)
 PACKED_SSA = DiskLayout(
     "packed-ssa",
     Fixture(FIXTURES / "packed-ssa.img.gz",
@@ -379,7 +410,8 @@ def write_disk(path, layout=READ_ONLY):
         disk.write(gpt_header(1, LAST_LBA, 2, crc, layout))
         disk.write(table)
         disk.seek(PARTITION_OFFSET)
-        with gzip.open(layout.fixture.path, "rb") as source:
+        decompress = lzma.open if layout.fixture.path.suffix == ".xz" else gzip.open
+        with decompress(layout.fixture.path, "rb") as source:
             remaining = PARTITION_LENGTH
             original = hashlib.sha256()
             while remaining:
@@ -389,6 +421,14 @@ def write_disk(path, layout=READ_ONLY):
                 disk.write(block)
                 remaining -= len(block)
             validate(not source.read(1), "fixture length")
+        if layout == READONLY16_CONFLICT:
+            # In this private copy, make the direct node claim bulk.bin's
+            # first inode-resident address a second time.
+            validate(original.hexdigest() == READONLY16.fixture.sha256, "RO16 source SHA-256")
+            location = PARTITION_OFFSET + 15869 * 16384
+            validate(read_at(disk, location, 4) == struct.pack("<I", 7021), "original direct address")
+            disk.seek(location)
+            disk.write(struct.pack("<I", 3076))
         if layout == REPLAY_CONFLICT:
             validate(original.hexdigest() == REPLAY.fixture.sha256, "replay source SHA-256")
             # The last double-indirect leaf claims the first indirect
@@ -553,6 +593,12 @@ def main():
                          help="Corrupt one data byte and one tree byte on a distinct test disk.")
     options.add_argument("--readonly-layout", dest="layout", action="store_const", const=READONLY_LAYOUT,
                          help="Create a Linux 7.3.8 test disk with the F2FS read-only layout.")
+    options.add_argument("--readonly16", dest="layout", action="store_const", const=READONLY16,
+                         help="Create a 16 KiB read-only layout without an SSA.")
+    options.add_argument("--readonly16-packed", dest="layout", action="store_const", const=READONLY16_PACKED,
+                         help="Use packed checkpoint summaries on a 16 KiB read-only layout.")
+    options.add_argument("--readonly16-conflict", dest="layout", action="store_const", const=READONLY16_CONFLICT,
+                         help="Duplicate a data address on a disposable 16 KiB read-only layout.")
     options.add_argument("--packed-ssa", dest="layout", action="store_const", const=PACKED_SSA,
                          help="Create a 256 MiB F2FS packed SSA test partition with 16 KiB blocks.")
     options.add_argument("--plain-ssa", dest="layout", action="store_const", const=PLAIN_SSA,
@@ -590,7 +636,7 @@ def main():
     parser.set_defaults(layout=READ_ONLY)
     args = parser.parse_args()
     layout = args.layout
-    if layout in (PACKED_SSA, PLAIN_SSA, WIDE, COMBINED):
+    if layout in (PACKED_SSA, PLAIN_SSA, WIDE, COMBINED, READONLY16, READONLY16_PACKED, READONLY16_CONFLICT):
         # The larger fixtures require 63 sectors per track under the VHD CHS rules.
         configure_geometry(256 * MIB, 63)
     else:

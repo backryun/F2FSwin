@@ -42,7 +42,7 @@
 #define NAT_PER_BLOCK(v) ((v)->block_size / NAT_RECORD_SIZE)
 #define JOURNAL_RECORD_SIZE 13u
 #define SIT_MAP_BYTES (BLOCKS_PER_SEGMENT / 8u)
-#define RO_MAP_LIMIT (2304u * 1024u) /* 72 GiB at one bit per 4 KiB block */
+#define RO_MAP_LIMIT (2304u * 1024u) /* One bit per FS block: 72 GiB at 4 KiB, 288 GiB at 16 KiB. */
 #define SIT_RECORD_SIZE (2u + SIT_MAP_BYTES + 8u)
 #define SIT_PER_BLOCK(v) ((v)->block_size / SIT_RECORD_SIZE)
 #define SIT_JOURNAL_RECORD_SIZE (4u + SIT_RECORD_SIZE)
@@ -338,8 +338,7 @@ static int parse_super(F2_VOLUME *v, const uint8_t *s, uint32_t copy_offset)
     /* Unknown extensions, zoned storage and multiple devices can change
      * the mapping and summary geometry supported below. */
     uint32_t bits = le32(s + 16);
-    if ((bits != 12 && bits != 14) ||
-        (bits == 14 && (features & FEATURE_RO)) || le32(s + 20) != 9 ||
+    if ((bits != 12 && bits != 14) || le32(s + 20) != 9 ||
         (features & ~(UINT32_C(0x3ffd) | FEATURE_RO | FEATURE_PACKED_SSA)) != 0 || s[2201] != 0)
         return F2_UNSUPPORTED;
     uint32_t block_size = 1u << bits;
@@ -378,8 +377,9 @@ static int parse_super(F2_VOLUME *v, const uint8_t *s, uint32_t copy_offset)
         return F2_BAD;
     uint32_t ssa = le32(s + 88);
     uint32_t main_block = le32(s + 92);
-    /* The RO format omits the SSA entirely. Never let a feature bit on
-     * an ordinary volume turn off the existing reverse mapping checks. */
+    /* Both RO block sizes omit the SSA. PACKED_SSA still selects the
+     * checkpoint journal offsets. Refuse RO on a volume with an SSA so
+     * a feature bit alone cannot turn off reverse mapping checks. */
     if (features & FEATURE_RO) {
         if (main_block != ssa)
             return F2_UNSUPPORTED;

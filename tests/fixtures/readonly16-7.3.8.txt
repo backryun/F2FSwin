@@ -1,0 +1,57 @@
+SPDX-License-Identifier: GPL-3.0-only
+
+16 KiB F2FS read-only layouts on Linux 7.3.8
+
+Both images have 512-byte logical sectors, 512 blocks per segment and the
+label F2FS-RO16. The SSA is absent in both cases. The packed_ssa flag still
+changes the size of the summary records in the checkpoint.
+
+Image                        Feature mask   Journal offset   Journal bytes
+readonly16-7.3.8.img               0x4000            14336            2043
+readonly16-packed-7.3.8.img       0x14000             3584             507
+
+The two copies of the superblock start at offsets 1024 and 17408. The
+checkpoint, SIT, NAT and main areas begin at blocks 2, 1026, 2050 and 3074.
+The main area has 25 segments. The active checkpoint has flags 0x81, eight
+blocks, seven live nodes, six inodes and 4106 live blocks. The hot data
+cursor is at segment 8, offset 3. The hot node cursor is at segment 24,
+offset 505. Both journals are empty in the original images.
+
+File              Inode      Bytes    Contents
+bulk.bin              4   67109001    4096 full blocks and a 137-byte tail
+empty.bin             5          0    empty
+short.txt             6         22    ASCII "F2FS read-only layout" plus LF
+sub/nested.txt        9         22    ASCII "Nested read-only file" plus LF
+
+Every byte of logical block i in bulk.bin is 65 + (i mod 26), starting
+at i = 0. The first data block is 3076. Inode 4 at block 15873 holds 3945
+data addresses. The first address in direct node 8 at block 15869 is 7021.
+The negative Hyper-V test replaces 7021 with 3076 in a private copy of the
+first image. The Linux images in this directory are unchanged.
+
+Preparation and verification
+
+Created two new 256 MiB regular files under WSL2. Used f2fs-tools 1.17.0
+with the same input directory files and the options ro and ro,packed_ssa.
+The formatter generates a fresh UUID and checkpoint version on each run.
+
+  mkfs.f2fs -f -t 0 -b 16384 -l F2FS-RO16 -O "$options" "$image"
+  sload.f2fs -T 1797000000 -f files "$image"
+  fsck.f2fs --dry-run -N "$image"
+  xz -1 -c "$image" > "$image.xz"
+
+Booted 7.3.8+deb14-arm64-16k once per image in QEMU. With the only virtio
+disk attached read-only, checked the 16 KiB page size, mounted /dev/vda
+with -t f2fs -o ro,norecovery, listed both directories and hashed all four
+files. Both mounts reported active_logs=2. Each raw image had the same
+SHA-256 before and after its Linux boot.
+
+SHA-256 of the uncompressed images
+b5512cb621de83e716d289cad8c3a8c7469da4ae9c81a21ee0b573345a27c4bd  readonly16-7.3.8.img
+060c6eb4d266e550dd027a72fc1db3b8a2b3cf2292103136f2b21c25bfacc797  readonly16-packed-7.3.8.img
+
+SHA-256 of the files on each volume
+2d506659ba0b2d50b7d0fbaa723c06ccc6623e7f0e385eaf264e6defafe230a6  bulk.bin
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  empty.bin
+8faecbd571df7ffd633acb16745fb790ac707500bf87adeefa350c79af71112f  short.txt
+952db536778b29d28f6a4030e932ace8c65dc04bbc67e88a7b522e46a2fe971d  sub/nested.txt

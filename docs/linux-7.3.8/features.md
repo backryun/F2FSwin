@@ -24,9 +24,9 @@
 | S12 | 00800 | SB_CHKSUM | 슈퍼블록 CRC | 처리. 정상 복사본을 선택하며 두 사본 손상 시 거부 |
 | S13 | 01000 | CASEFOLD | 디렉터리별 Unicode 정규화·대소문자 무시 | `+F` 디렉터리의 일반 열기와 이름 지정 조회에 [Unicode 12.1 비교](../../native/README.md#file-name-lookup)를 적용한다. 암호화된 이름은 미지원 |
 | S14 | 02000 | COMPRESSION | 클러스터 단위 압축 | 읽기 지원. LZO·LZO-RLE·LZ4·LZ4HC·Zstd의 4~256페이지 클러스터와 선택적 CRC32 검증 |
-| S15 | 04000 | RO | 읽기 전용으로 제작한 특수 레이아웃 | [SSA가 없는 4 KiB 단일 장치 이미지](../../native/README.md#read-only-images)를 지원한다. 마운트와 미디어 재검증 때 SIT와 모든 활성 inode의 주소 트리를 대조한다. main 영역은 최대 72 GiB |
+| S15 | 04000 | RO | 읽기 전용으로 제작한 특수 레이아웃 | [SSA가 없는 단일 장치 이미지](../../native/README.md#read-only-images)를 지원한다. 마운트와 미디어 재검증 때 SIT와 모든 활성 inode의 주소 트리를 대조한다. main 영역 한도는 4 KiB 블록에서 72 GiB, 16 KiB 블록에서 288 GiB |
 | S16 | 08000 | DEVICE_ALIAS | 하나의 inode에 별도 장치를 연결 | 볼륨 거부. 장치별 주소·경계·동일성 검증 필요 |
-| S17 | 10000 | PACKED_SSA | 한 블록에 여러 4 KiB 요약을 배치 가능 | [16 KiB 표본](../../tests/fixtures/packed-ssa.txt)에서 블록당 4개 요약을 읽는다. [압축·fs-verity 표본](../../tests/fixtures/wide-7.3.8.txt)도 검증했다. 이 비트가 없는 [일반 16 KiB 표본](../../tests/fixtures/plain-ssa.txt)은 블록당 16 KiB 요약 하나를 읽는다. 4 KiB 블록의 packed 단일 요약은 합성 시험을 통과했다. 16 KiB의 SSA 없는 RO 형식은 미지원 |
+| S17 | 10000 | PACKED_SSA | 한 블록에 여러 4 KiB 요약을 배치 가능 | [16 KiB 표본](../../tests/fixtures/packed-ssa.txt)에서 블록당 4개 요약을 읽는다. [압축·fs-verity 표본](../../tests/fixtures/wide-7.3.8.txt)도 검증했다. 이 비트가 없는 [일반 16 KiB 표본](../../tests/fixtures/plain-ssa.txt)은 블록당 16 KiB 요약 하나를 읽는다. 4 KiB 블록의 packed 단일 요약은 합성 시험을 통과했다. [SSA 없는 16 KiB RO](../../tests/fixtures/readonly16-7.3.8.txt)에서도 이 비트에 따라 체크포인트 저널의 위치가 달라진다. |
 
 S04·S06·S07·S09·S12 조합은 테스트 이미지의 0x968이다. 모르는 비트는 마운트를 거부한다. [특수 RO의 기하 검사](https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/fs/f2fs/super.c?h=v7.3.8#n4294), [요약 크기 산식](https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/fs/f2fs/super.c?h=v7.3.8#n4498), [추가 필드의 의존성](https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/fs/f2fs/inode.c?h=v7.3.8#n341)을 함께 확인한다.
 

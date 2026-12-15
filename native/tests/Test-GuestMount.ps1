@@ -10,6 +10,7 @@ param(
     [Parameter(ParameterSetName='Verity')][switch]$Verity,
     [Parameter(ParameterSetName='VerityCorrupt')][switch]$VerityCorrupt,
     [Parameter(ParameterSetName='ReadonlyLayout')][switch]$ReadonlyLayout,
+    [Parameter(ParameterSetName='Readonly16')][ValidateSet('Plain','Packed','Conflict')][string]$Readonly16,
     [Parameter(ParameterSetName='PackedSsa')][switch]$PackedSsa,
     [Parameter(ParameterSetName='PlainSsa')][switch]$PlainSsa,
     [Parameter(ParameterSetName='Wide')][switch]$Wide,
@@ -81,6 +82,24 @@ if ($Bulk) {
 } elseif ($ReadonlyLayout) {
     $diskId = [guid]'8a6c813b-a026-49ef-bd8e-1902e7429bf2'
     $partId = [guid]'e39d9700-09b4-4183-a558-40cd9012b0e9'
+    $writeProbe = 'short.txt'
+} elseif ($Readonly16) {
+    switch ($Readonly16) {
+        'Plain' {
+            $diskId = [guid]'9f767d0d-562e-44e7-82ba-389d8074b15f'
+            $partId = [guid]'c9a0ee91-0efd-42c2-94e5-a9c10fde0060'
+        }
+        'Packed' {
+            $diskId = [guid]'0a5db71d-b6c4-423c-a9bc-3b67adab8d30'
+            $partId = [guid]'0c55ef6d-3b19-409f-b1ab-427d7e5f36b1'
+        }
+        'Conflict' {
+            $diskId = [guid]'6141dd2e-7ac6-44be-9dea-bdd11b925ccd'
+            $partId = [guid]'c18f4757-9318-4cab-a3b9-a1245b13e261'
+        }
+    }
+    $diskBytes = 270950400L
+    $partitionBytes = 256MB
     $writeProbe = 'short.txt'
 } elseif ($PackedSsa -or $PlainSsa) {
     if ($PlainSsa) {
@@ -181,14 +200,14 @@ if ($part.DriveLetter -ne $Letter) {
 $check = Get-Partition -DriveLetter $Letter
 if ([guid]$check.Guid -ne [guid]$part.Guid -or $check.DiskNumber -ne $part.DiskNumber) { throw 'Drive mapping changed.' }
 $drive = [IO.DriveInfo]::new($root)
-if ($ReplayConflict) {
+if ($ReplayConflict -or $Readonly16 -eq 'Conflict') {
     # Probe the filesystem after identifying the test partition. A missing
     # drive or a stopped service must never count as a rejected mount.
-    if (!('F2ReplayProbe' -as [type])) {
+    if (!('F2RejectedMountProbe' -as [type])) {
         Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
-public static class F2ReplayProbe {
+public static class F2RejectedMountProbe {
     [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
     static extern bool GetVolumeInformation(string root, IntPtr label, int capacity,
         IntPtr serial, IntPtr maximum, IntPtr flags, IntPtr fs, int size);
@@ -200,7 +219,7 @@ public static class F2ReplayProbe {
 '@
     }
     foreach ($attempt in 1,2) {
-        $code = [F2ReplayProbe]::Probe($root)
+        $code = [F2RejectedMountProbe]::Probe($root)
         if ($code -notin 1005,1393) { throw "Unexpected mount result $code" }
         if ((Get-CimInstance Win32_SystemDriver -Filter "Name='F2FSwin'").State -ne 'Running' -or
             [guid](Get-Partition -DriveLetter $Letter).Guid -ne $partId) { throw 'Lost test volume or service.' }

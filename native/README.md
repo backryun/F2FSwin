@@ -125,7 +125,6 @@ allocation unit in both cases.
 The parser uses eleven caller-owned cache pages outside the device
 extension and invalidates them before media verification.
 
-The SSA-less `ro` layout is supported only on 4 KiB volumes.
 The [16 KiB Linux fixture](../tests/fixtures/wide-7.3.8.txt) includes both
 compressed files and separate files protected by fs-verity.
 A [second image](../tests/fixtures/combined-7.3.8.txt) enables
@@ -140,7 +139,9 @@ The [`ro` format option](https://man.archlinux.org/man/mkfs.f2fs.8.en)
 creates an image without a segment summary area (SSA). The active data
 and node logs may share segment numbers with unused checkpoint fields.
 The checkpoint still holds the NAT and SIT journals, but its summary
-entries cannot establish block ownership.
+entries cannot establish block ownership. On [16 KiB images](../tests/fixtures/readonly16-7.3.8.txt)
+the ordinary checkpoint summaries store their journals at byte 14,336.
+With `ro,packed_ssa` the offset is 3,584. Both layouts omit the SSA.
 
 At mount and media verification, F2FSwin copies the live data bits from
 the segment information table (SIT) into a temporary bitmap. It walks
@@ -151,13 +152,15 @@ node footers. Live block, node and inode counts must match the checkpoint.
 This check cannot detect a swap of two otherwise valid data addresses.
 
 The scan reads all live nodes, so a volume with many files takes longer
-to mount. The bitmap uses one bit per 4 KiB main block, up to 2.25 MiB
-for 72 GiB of main area. Larger `ro` layouts and `ro` images with space
+to mount. The bitmap uses one bit per main-area block. Its 2.25 MiB limit
+covers 72 GiB at 4 KiB per block or 288 GiB at 16 KiB. Larger `ro` layouts and `ro` images with space
 reserved for the SSA are unsupported. Ordinary volumes keep their
 existing per-read summary checks and do not require this scan.
 
-The [parser tests](tests/test_readonly.py) and [Windows guest tests](tests/Test-GuestReadonly.ps1)
-use the same [Linux 7.3.8 image](../tests/fixtures/readonly-7.3.8.txt).
+The [4 KiB](tests/test_readonly.py) and [16 KiB](tests/test_readonly16.py)
+parser tests use the same three images as the [Windows guest tests](tests/Test-GuestReadonly.ps1).
+The 288 GiB boundary test uses synthetic geometry. The two 16 KiB images
+mounted on Linux and Windows are 256 MiB each.
 
 ## File name lookup
 
