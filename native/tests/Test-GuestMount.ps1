@@ -19,6 +19,7 @@ param(
     [Parameter(ParameterSetName='ReplayConflict')][switch]$ReplayConflict,
     [Parameter(ParameterSetName='Links')][switch]$Links,
     [Parameter(ParameterSetName='Lookup')][switch]$Lookup,
+    [Parameter(ParameterSetName='LargeNat')][switch]$LargeNat,
     [Parameter(ParameterSetName='Control')][switch]$WritableBacking,
     [Parameter(ParameterSetName='Clusters')][switch]$Clusters,
     [Parameter(ParameterSetName='Zstd160')][switch]$Zstd160,
@@ -102,6 +103,12 @@ if ($Bulk) {
     $diskBytes = 270950400L
     $partitionBytes = 256MB
     $writeProbe = 'plain.txt'
+} elseif ($LargeNat) {
+    $diskId = [guid]'5e075314-abda-430e-a5e8-a83ea4939224'
+    $partId = [guid]'66d9a4ae-003d-4170-a163-3a9d4b899361'
+    $diskBytes = 320GB + 2MB
+    $partitionBytes = 320GB
+    $writeProbe = 'after.bin'
 } elseif ($Lookup) {
     $diskId = [guid]'bf4491d3-4d4c-4303-b78a-747935600ad9'
     $partId = [guid]'12713ce5-4db3-4404-b092-036d91afc86a'

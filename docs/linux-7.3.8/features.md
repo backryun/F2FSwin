@@ -46,7 +46,7 @@ S04·S06·S07·S09·S12 조합은 테스트 이미지의 0x968이다. 모르는 
 | 0080 | NAT_BITS | 비어 있거나 꽉 찬 NAT 블록의 가속 정보. 주소 선택 비트맵과 별개. 가속 생략 |
 | 0100 | TRIMMED | 미사용 공간 정리 완료. 읽기에 영향 없음 |
 | 0200 | NOCRC_RECOVERY | 체크포인트 자체 CRC는 검사한다. 이 모드의 비정상 종료 및 로그 재생은 미지원 |
-| 0400 | LARGE_NAT_BITMAP | CRC를 192로 옮기고 +196부터 NAT와 SIT를 배치. 코드 경로 있음, 전용 실이미지 필요 |
+| 0400 | LARGE_NAT_BITMAP | CRC는 바이트 192, NAT는 196부터 시작하며 SIT가 뒤따른다. [Linux 7.3.8 표본](../../tests/fixtures/nat-7.3.8.txt)에서 128 MiB 단일 블록과 320 GiB 추가 블록을 검사했다. [Windows 게스트](../../native/tests/HyperV.md)에서 경계 양쪽의 파일을 읽었다. |
 | 0800 | QUOTA_NEED_FSCK | 할당량 검사 필요. 보수적으로 거부 |
 | 1000 | DISABLED | 체크포인트 비활성. 거부 |
 | 2000 | DISABLED_QUICK | 빠른 비활성화 상태. 거부 |

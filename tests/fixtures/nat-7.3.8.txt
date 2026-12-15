@@ -1,0 +1,67 @@
+SPDX-License-Identifier: GPL-3.0-only
+
+NAT version bitmap fixtures
+
+Each gzip stream stores nonzero 4 KiB blocks in ascending order. A record
+contains the little-endian 64-bit block index followed by 4096 bytes.
+Unlisted blocks read as zero. native/tests/nat_fixture.py pins the logical
+sizes and SHA-256 of each uncompressed record stream. The kernel parser
+receives the normal block read callback.
+
+Archive                  Capacity   mkfs -i   cp_payload   NAT     SIT
+nat-ordinary.blocks.gz   128 MiB       no          0        64 B    64 B
+nat-small.blocks.gz      128 MiB      yes          0        64 B    64 B
+nat-large.blocks.gz      320 GiB      yes          1      4608 B   384 B
+
+The extended layout puts the CRC at byte 192 and the NAT bitmap at 196.
+The first 3900 bytes cover 31200 NAT blocks of 455 entries each. The
+remaining 708 bytes and the SIT bitmap occupy the checkpoint payload.
+The large fixture's active checkpoint starts at block 1024. Its compact
+NAT journal contains only the root. Neither test file can use that journal.
+
+File         NID        Bitmap bit   Active NAT block   Inode block   Bytes
+before.bin   14195999      31199          69599           247742       8193
+after.bin    14196000      31200          70112           247792       8293
+
+The adjacent bits are 0 and 1 respectively. The other copies at blocks
+70111 and 69600 refer to obsolete inode blocks. On both 128 MiB volumes
+the files have NIDs 458 and 459. All three volumes contain 502 empty
+padding files and the same two data files.
+
+Linux 7.3.8-0-virt read-only remount, SHA-256
+4575817eff51c4196aaaa437716f557e85a9f8468a9b5bf801743bfbc1ddfe04  before.bin
+f680463c69a98f076363fdacd702f172d5033c163f029bd9fbb600d38726285c  after.bin
+
+Reproduction
+
+Use f2fs-tools 1.17.0 and GNU tar in a new directory on WSL ext4.
+Set OUT to a new staging directory visible from Windows. Only use new
+regular files. The following commands ran with a 4 KiB block size.
+
+  set -eu
+  for name in ordinary small large; do
+      size=128M
+      extra=
+      if test "$name" != ordinary; then extra=-i; fi
+      if test "$name" = large; then size=320G; fi
+      truncate -s "$size" "$name.img"
+      mkfs.f2fs -f -t 0 -r -T 1797000000 -R 0:0 \
+          -U e15772cc-ba33-440e-a349-b93ea906ef45 -l F2FS-NAT \
+          -O extra_attr,inode_checksum,sb_checksum $extra "$name.img"
+      tar --sparse --format=pax -cf - "$name.img" | gzip -1 > "$OUT/$name.img.tar.gz"
+  done
+
+On NTFS run native/tests/make_nat_fixture.py with --input pointing to
+OUT, --runtime as for make_lookup_fixture.py and a new --workdir. The
+generator changes the empty large volume's next_free_nid to 14195545
+and updates the checkpoint checksums and NAT bits cache tag. Linux
+allocates all file IDs, writes the data and commits the NAT copies.
+Two rounds of chmod and sync keep the target entries out of the journal
+and advance the second NAT block once more than the first. A fresh
+QEMU boot mounts the disk read-only with norecovery and verifies both
+files. Changing timestamps and allocation order can change block numbers
+and digests. Check the recorded addresses before replacing any fixture.
+
+The published images also passed fsck.f2fs --dry-run -N on sparse ext4
+copies of their populated blocks. The parser tests use all three archives.
+New-NatDisk.py uses only nat-large.blocks.gz for the Hyper-V test.

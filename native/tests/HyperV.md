@@ -2,6 +2,19 @@
 
 시험 결과의 SHA-256과 수치는 각 절에 명시된 당시 빌드를 기준으로 한다.
 
+## 320 GiB 볼륨의 NAT 비트맵 경계 · 2026년 12월 15일
+
+[Linux 7.3.8 표본](../../tests/fixtures/nat-7.3.8.txt)에서 체크포인트 첫 블록의 마지막 비트는 첫 번째 NAT 사본을, 추가 블록의 첫 비트는 두 번째 사본을 선택한다. NAT 저널에는 루트만 있다. SDK·WDK 10.0.28000.3231로 만든 [8855c18](https://github.com/backryun/F2FSwin/commit/8855c1894f1732917daf1dcaee29cbbd01fba975abd1e3eeb620b0492724ed86)의 드라이버를 그대로 시험했다. 서명 전 SYS의 SHA-256은 `42ccc7b98832b16c1f23ab05958c6d62ce8d9cd4264ab598e3877dccf6a8294f`이다.
+
+호스트에서 [New-NatDisk.py](New-NatDisk.py)에 `--qemu`로 qemu-img가 있는 디렉터리, `--output`으로 새 VHDX 경로를 지정한다. 생성기는 GPT 양쪽과 데이터가 있는 구간을 기록하고 읽어 대조한다. `Test-VHD`를 통과한 파일의 복사본을 Windows 11 x64 게스트에 연결했다. `f2fswin.sys`에만 한 부팅 동안 Driver Verifier 표준 검사를 적용하고 [Test-GuestNat.ps1](Test-GuestNat.ps1)을 `-VMId $VMId -Letter T`로 실행했다.
+
+| 파일 | Windows 파일 ID와 Linux inode | 크기 | SHA-256 |
+| --- | ---: | ---: | --- |
+| `before.bin` | 14,195,999 | 8,193바이트 | 일치 |
+| `after.bin` | 14,196,000 | 8,293바이트 | 일치 |
+
+504개 파일을 열거했다. `after.bin`을 쓰기용으로 열면 Win32 오류 19가 반환됐다. 읽기 전용 GPT 파티션에서 측정한 Hyper-V 기록량은 0바이트였고, 누적 오류 수는 연결 직후와 분리 직전 모두 3이었다. 28 MiB 동적 VHDX 전체의 SHA-256은 두 시점 모두 `a09338d28a3ee1b1acd94a0d88865c77306392deaa7f16e23e3eb0f136233195`였다. 시험 중 시스템 이벤트 41·1001·6008은 없었다. 패키지와 인증서를 제거한 뒤 보안 부팅이 켜지고 테스트 서명과 Verifier 대상이 해제된 것을 확인했다.
+
 ## 대형 디렉터리 검색과 파일 ID 인덱스 · 2026년 12월 15일
 
 Windows 11 x64 게스트에서 [기존 빌드](https://github.com/backryun/F2FSwin/commit/5c7e9a49c078354ec06fd51532cac52db1371c0fecd37e0064ab23fe8a80bbed)와 새 빌드에 같은 [Linux 7.3.8 표본](../../tests/fixtures/lookup-7.3.8.txt)을 연결했다. 두 빌드 모두 SDK·WDK 10.0.28000.3231을 사용했고 `f2fswin.sys`에만 Driver Verifier 표준 검사를 한 부팅 동안 적용했다. 서명 전 새 SYS의 SHA-256은 `42ccc7b98832b16c1f23ab05958c6d62ce8d9cd4264ab598e3877dccf6a8294f`이다.

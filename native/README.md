@@ -24,6 +24,13 @@ fixture in a partitioned VHD.
 4. [query.c](query.c) converts UTF-8 names to UTF-16 and keeps a directory
    cursor for each handle. Directory listings retain the spelling on disk.
 
+With `CP_LARGE_NAT_BITMAP` the node address table (NAT) version bitmap
+starts at byte 196 of the checkpoint. On the [320 GiB test volume](../tests/fixtures/nat-7.3.8.txt),
+the last bit of the first block selects the first NAT copy for `before.bin`.
+The first bit of the next block selects the second copy for `after.bin`.
+[The regression test](tests/test_nat.py) reads both files and checks that
+selecting either stale copy fails.
+
 Within one read or directory query, the parser remembers the validated
 node at each depth of the block tree. A node ID and its logical offset must
 both match before the parser reuses that node. Each data block still gets
