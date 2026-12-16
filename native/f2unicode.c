@@ -114,6 +114,14 @@ static void expand(F2_KEY *key, uint32_t cp)
     }
 }
 
+static int finish(F2_KEY *key)
+{
+    /* The Linux lookup buffer also has to fit the trailing NUL. */
+    if (key->length == F2_KEY_BYTES) key->length = 0;
+    key->data[key->length] = 0;
+    return (int)key->length;
+}
+
 int f2_fold_name(const uint16_t *name, uint32_t units, uint8_t *out)
 {
     if (!out || !name || !units || units > F2_KEY_BYTES) return -1;
@@ -131,8 +139,31 @@ int f2_fold_name(const uint16_t *name, uint32_t units, uint8_t *out)
         if (original > F2_KEY_BYTES) return -1;
         if (key.length < F2_KEY_BYTES) expand(&key, cp);
     }
-    /* The Linux lookup buffer also has to fit the trailing NUL. */
-    if (key.length == F2_KEY_BYTES) key.length = 0;
-    out[key.length] = 0;
-    return (int)key.length;
+    return finish(&key);
+}
+
+int f2_fold_utf8(const uint8_t *name, uint32_t bytes, uint8_t *out)
+{
+    if (!name || !out || !bytes || bytes > F2_KEY_BYTES) return -1;
+    F2_KEY key = {0};
+    key.data = out;
+    for (uint32_t i = 0; i < bytes;) {
+        uint32_t cp = name[i++];
+        if (!cp) return -1;
+        if (cp >= 0x80) {
+            if (cp < 0xc2 || cp > 0xf4) return -1;
+            uint32_t n = cp < 0xe0 ? 2u : cp < 0xf0 ? 3u : 4u;
+            if (bytes - i < n - 1) return -1;
+            cp &= 0x7fu >> n;
+            for (uint32_t j = 1; j < n; ++j) {
+                uint8_t next = name[i++];
+                if ((next & 0xc0) != 0x80) return -1;
+                cp = (cp << 6) | (next & 63u);
+            }
+            if (width(cp) != n || (cp >= 0xd800 && cp <= 0xdfff) || cp > 0x10ffff)
+                return -1;
+        }
+        if (key.length < F2_KEY_BYTES) expand(&key, cp);
+    }
+    return finish(&key);
 }

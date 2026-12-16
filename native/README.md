@@ -121,14 +121,22 @@ also finds conflicting inode references outside the expected bucket.
 The [Linux reset images](../tests/fixtures/dirs-7.3.8.txt) exercise
 10,005 files after replay, including two pairs of colliding names.
 
+For an unencrypted `+F` directory, recovery hashes the Unicode 12.1
+key and preserves the original UTF-8 spelling. A replacement must match
+the checkpoint spelling byte for byte. If different spellings in the log
+or across the log and checkpoint fold to the same key in one directory,
+the driver declines the mount. Distinct keys with the same TEA hash
+remain separate. [Linux reset images](../tests/fixtures/fold-7.3.8.txt)
+cover both inline and multi-block directories on the same volume.
+
 To bound mount work, all distinct parents examined during replay
 share a 256 MiB limit on logical directory data. Holes count toward
 the limit and an inline directory counts as one block. The orphan list
 must fit in the checkpoint pack. If a required update cannot be
 represented, mounting fails.
-This includes arbitrary renames, creation in casefolded directories,
-and logged updates involving external xattrs, encryption, compression
-or fs-verity. Files already in the checkpoint retain their usual support.
+This includes arbitrary renames and logged updates involving external
+xattrs, encryption, compression or fs-verity. Files already in the
+checkpoint retain their usual support.
 
 Linux 7.3.8 selects a checkpoint for compressed files in
 `need_do_checkpoint()` in `fs/f2fs/file.c`. In the

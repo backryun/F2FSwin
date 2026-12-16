@@ -9,3 +9,6 @@
  * Zero requests an exact match (empty or too long after folding).
  * A negative value means the original name is not a valid component. */
 int f2_fold_name(const uint16_t *name, uint32_t units, uint8_t *out);
+
+/* Same key and return convention for a length-delimited disk name. */
+int f2_fold_utf8(const uint8_t *name, uint32_t bytes, uint8_t *out);

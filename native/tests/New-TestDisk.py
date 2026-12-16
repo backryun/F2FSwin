@@ -352,6 +352,36 @@ RECOVERY = DiskLayout(
     UUID("01a276df-ca6c-74b9-89b0-2bc6323681a7"),
     GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
 )
+FOLD4 = DiskLayout(
+    "fold-4096-7.3.8",
+    Fixture(FIXTURES / "fold-4096-7.3.8.img.xz",
+            "1e1607766ffbd0e161b141ee27531c9f1e519a460a620efaca0fcc7e3a0600b9",
+            "F2FS Casefold Replay 4K"),
+    UUID("8374758c-93f9-41bd-b44a-5b1421e74465"),
+    UUID("e2d70c1d-24ec-4499-89cd-4e4fe3827d5a"),
+    UUID("3c3f24d6-788c-4a75-bb26-822a9d540f01"),
+    GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
+)
+FOLD16 = DiskLayout(
+    "fold-16384-7.3.8",
+    Fixture(FIXTURES / "fold-16384-7.3.8.img.xz",
+            "0e794b39a18c43838b52d6a3f2420c2cb8d424ba03741560cf77cb284d282b1f",
+            "F2FS Casefold Replay 16K"),
+    UUID("84253d2b-b124-474c-95f7-729b17bfbfcd"),
+    UUID("70f2e846-478d-4118-a298-6763db67cb61"),
+    UUID("c7dccf90-a9aa-4163-a907-39e136d3d9f5"),
+    GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
+)
+FOLD_CONFLICT = DiskLayout(
+    "fold-conflict",
+    Fixture(FOLD4.fixture.path,
+            "03a90ff79a167896cd191e340130a04dbda3b37cc2711920fe614e04029e9702",
+            "F2FS Casefold Replay Conflict"),
+    UUID("a6d923b5-0750-4faf-a4c6-3cfe8a971047"),
+    UUID("28bfe459-5573-4ce8-b25f-291ca26686ef"),
+    UUID("083a5f67-f505-49f5-a06c-acd00d96587a"),
+    GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
+)
 DIRS4 = DiskLayout(
     "dirs-4096-7.3.8",
     Fixture(FIXTURES / "dirs-4096-7.3.8.img.xz",
@@ -541,6 +571,14 @@ def write_disk(path, layout=READ_ONLY):
                 disk.write(block)
                 remaining -= len(block)
             validate(not source.read(1), "fixture length")
+        if layout == FOLD_CONFLICT:
+            # The checkpoint spelling now folds to the logged FILE-062009.txt.
+            # The two keys already have the same TEA hash.
+            validate(original.hexdigest() == FOLD4.fixture.sha256, "casefold source SHA-256")
+            location = PARTITION_OFFSET + 34305 * 4096 - 16
+            validate(read_at(disk, location, 15) == b"File-058145.txt", "checkpoint spelling")
+            disk.seek(location)
+            disk.write(b"file-062009.txt")
         if layout == DIRS_CONFLICT:
             # A checkpoint entry under a different name points to the
             # newly logged inode of replace.txt.
@@ -754,6 +792,12 @@ def main():
                          help="16K multi-block orphan checkpoint")
     options.add_argument("--orphans-conflict", dest="layout", action="store_const", const=ORPHANS_CONFLICT,
                          help="duplicate orphan across checkpoint blocks")
+    options.add_argument("--fold4", dest="layout", action="store_const", const=FOLD4,
+                         help="4K casefold directory replay")
+    options.add_argument("--fold16", dest="layout", action="store_const", const=FOLD16,
+                         help="16K casefold directory replay")
+    options.add_argument("--fold-conflict", dest="layout", action="store_const", const=FOLD_CONFLICT,
+                         help="ambiguous checkpoint and log spellings in a casefold directory")
     options.add_argument("--dirs4", dest="layout", action="store_const", const=DIRS4,
                          help="4K replay in a directory with 10002 checkpoint entries")
     options.add_argument("--dirs16", dest="layout", action="store_const", const=DIRS16,
@@ -809,11 +853,11 @@ def main():
     parser.set_defaults(layout=READ_ONLY)
     args = parser.parse_args()
     layout = args.layout
-    if layout in (CLAIMS16, DIRS16):
+    if layout in (CLAIMS16, DIRS16, FOLD16):
         configure_geometry(512 * MIB, 63)
     elif layout in (PACKED_SSA, PLAIN_SSA, WIDE, COMBINED, READONLY16, READONLY16_PACKED,
                     READONLY16_CONFLICT, ORPHANS4, ORPHANS16, ORPHANS_CONFLICT, FSYNC4, FSYNC16, FSYNC_BAD,
-                    CLAIMS4, CLAIMS_CONFLICT, DIRS4, DIRS_CONFLICT):
+                    CLAIMS4, CLAIMS_CONFLICT, DIRS4, DIRS_CONFLICT, FOLD4, FOLD_CONFLICT):
         # The larger fixtures require 63 sectors per track under the VHD CHS rules.
         configure_geometry(256 * MIB, 63)
     else:

@@ -37,6 +37,13 @@ def key(dll, name):
     assert bytes(source) == raw, ("modified input", name)
     assert bytes(output[:pos]) == bytes(output[-pos:]) == GUARD, ("modified guard", name)
     assert -1 <= length < KEY_SIZE, (name, length)
+    disk = name.encode("utf-8", errors="surrogatepass")
+    actual = (c.c_uint8 * len(output)).from_buffer_copy(GUARD + bytes(KEY_SIZE) + GUARD)
+    target = c.cast(c.byref(actual, pos), c.POINTER(c.c_uint8))
+    assert dll.f2_fold_utf8(disk, len(disk), target) == length, repr(name)
+    assert bytes(actual[:pos]) == bytes(actual[-pos:]) == GUARD
+    if length >= 0:
+        assert actual[pos:pos + length + 1] == output[pos:pos + length + 1], repr(name)
     if length <= 0:
         return length, b""
     assert output[pos + length] == 0, ("missing terminator", name)
@@ -44,6 +51,10 @@ def key(dll, name):
 
 
 def check_keys(dll):
+    for invalid in (b"\x80", b"\xc0\xaf", b"\xe0\x80\x80", b"\xed\xa0\x80", b"\xf0\x80\x80\x80",
+                    b"\xf4\x90\x80\x80", b"\xf5\x80\x80\x80", b"\xe2\x82", b"\xc2A",
+                    "ΐ".encode() * 43 + b"\xff"):
+        assert dll.f2_fold_utf8(invalid, len(invalid), (c.c_uint8 * KEY_SIZE)()) == -1
     vectors = (
         ("Mixed.TXT", "mixed.txt"),
         ("Straße", "strasse"),
@@ -185,6 +196,8 @@ def main():
     bind(dll)
     dll.f2_fold_name.argtypes = [c.POINTER(c.c_uint16), c.c_uint32, c.POINTER(c.c_uint8)]
     dll.f2_fold_name.restype = c.c_int
+    dll.f2_fold_utf8.argtypes = [c.c_char_p, c.c_uint32, c.POINTER(c.c_uint8)]
+    dll.f2_fold_utf8.restype = c.c_int
     dll.f2_readlink.argtypes = [
         c.c_void_p, c.POINTER(Node), c.POINTER(c.c_uint8), c.c_uint32, c.POINTER(c.c_uint32),
     ]

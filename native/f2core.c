@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 #include "f2core.h"
+#include "f2unicode.h"
 #include "f2verity.h"
 #include "f2lz4.h"
 #include "f2lzo.h"
@@ -1732,6 +1733,8 @@ static uint32_t directory_hash(const uint8_t *key, uint32_t length)
 typedef struct {
     const uint8_t *name;
     uint32_t length, hash;
+    const uint8_t *folded; /* Only replay validation checks for ambiguous spellings. */
+    uint32_t folded_length;
 } F2_PROBE;
 
 /* Hash matches are candidates. Read the pinned log page in a slot that
@@ -1772,11 +1775,17 @@ static int find_logged_name(F2_VOLUME *v, uint32_t count, uint32_t parent,
             *index = v->by_hash[lo];
             return F2_OK;
         }
+        if (probe->folded) {
+            uint8_t key[F2_KEY_BYTES];
+            int n = f2_fold_utf8(name, length, key);
+            if (n > 0 && (uint32_t)n == probe->folded_length && !memcmp(key, probe->folded, (size_t)n))
+                return F2_UNSUPPORTED;
+        }
     }
     return F2_END;
 }
 
-static int check_checkpoint_name(F2_VOLUME *v, uint32_t parent, uint32_t pending,
+static int check_checkpoint_name(F2_VOLUME *v, const F2_NODE *dir, uint32_t pending,
                                  const F2_ENTRY *entry);
 
 static int directory_scan(F2_VOLUME *v, const F2_NODE *dir, uint64_t *cursor,
@@ -1886,7 +1895,7 @@ static int directory_scan(F2_VOLUME *v, const F2_NODE *dir, uint64_t *cursor,
             /* During replay keep the inode and indirect traversal live
              * across entries. The name check uses only CP_OTHER_PAGE. */
             if (pending) {
-                status = check_checkpoint_name(v, dir->ino, pending, out);
+                status = check_checkpoint_name(v, dir, pending, out);
                 if (status != F2_OK) return status;
                 continue;
             }
@@ -1935,7 +1944,7 @@ int f2_lookup_exact(F2_VOLUME *v, const F2_NODE *dir, const uint8_t *name, uint3
 {
     if (!name || !key || !length || length > 255 || !key_length || key_length > 255) return F2_BAD;
     if (dir->inline_data || dir->size <= 2u * v->block_size) return F2_END;
-    F2_PROBE probe = {name, length, directory_hash(key, key_length)};
+    F2_PROBE probe = {name, length, directory_hash(key, key_length), NULL, 0};
     if (v->recovery.names) {
         if (dir->kind != F2_DIR || dir->unsupported || dir->size > DIR_MAX_BYTES)
             return F2_UNSUPPORTED;

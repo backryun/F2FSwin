@@ -274,8 +274,8 @@ def rewrite_checkpoint(image, address, head):
     image.mutate(tail * BLOCK_SIZE, bytes(head))
 
 
-def rewrite_super(image, offset, value):
-    for block in (0, 1):
+def rewrite_super(image, offset, value, block_size=BLOCK_SIZE):
+    for block in (0, block_size // BLOCK_SIZE):
         sb = bytearray(image.modified.get(block, page(image.data, block))[1024:])
         struct.pack_into("<I", sb, offset, value)
         if u32(sb, 2180) & 0x800:

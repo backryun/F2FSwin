@@ -577,9 +577,32 @@ static int validate_log_node(F2_VOLUME *v, F2_LOG_NODE *r, RUN_BUILDER *builder)
     return F2_OK;
 }
 
+/* Keep the original bytes for replacement and enumeration. Only the
+ * hash and the ambiguity check use the parent's Unicode comparison key. */
+static int recovery_probe(const F2_VOLUME *v, uint32_t fold, const uint8_t *name,
+                          uint32_t length, uint8_t *key, F2_PROBE *probe)
+{
+    probe->name = name;
+    probe->length = length;
+    probe->folded = NULL;
+    probe->folded_length = 0;
+    if (fold) {
+        int n = f2_fold_utf8(name, length, key);
+        if (n > 0) {
+            probe->folded = key;
+            probe->folded_length = (uint32_t)n;
+            probe->hash = directory_hash(key, (uint32_t)n);
+            return F2_OK;
+        }
+        if (v->encoding_flags & F2_ENCODING_STRICT) return F2_BAD;
+    }
+    probe->hash = directory_hash(name, length);
+    return F2_OK;
+}
+
 /* Build the index before publishing any names. In particular, a previous
  * replacement must not hide a checkpoint entry from a later validation. */
-static int prepare_name(F2_VOLUME *v, F2_LOG_NODE *r)
+static int prepare_name(F2_VOLUME *v, F2_LOG_NODE *r, F2_NODE *dir)
 {
     uint32_t address;
     int status = map_node(v, r->ino, r->ino, 0, CP_OTHER_PAGE, &address, NULL);
@@ -594,21 +617,33 @@ static int prepare_name(F2_VOLUME *v, F2_LOG_NODE *r)
     for (uint32_t i = 0; i < length; ++i)
         if (!name[i] || name[i] == '/') return F2_BAD;
     r->parent = parent;
-    r->name_hash = directory_hash(name, length);
+    if ((v->features & FEATURE_CASEFOLD) && dir->ino != parent) {
+        status = f2_inode(v, parent, dir);
+        if (status != F2_OK) return status;
+        if (dir->kind != F2_DIR || dir->unsupported) return F2_UNSUPPORTED;
+    }
+    F2_PROBE probe;
+    uint8_t key[F2_KEY_BYTES];
+    status = recovery_probe(v, dir->casefold, name, length, key, &probe);
+    if (status != F2_OK) return status;
+    r->name_hash = probe.hash;
     return F2_OK;
 }
 
 /* Recompute the hash from each checkpoint name. A misplaced dentry, a
  * stale stored hash or a second reference to a new inode must not be
  * missed by probing just the bucket where a name ought to be. */
-static int check_checkpoint_name(F2_VOLUME *v, uint32_t parent, uint32_t pending,
+static int check_checkpoint_name(F2_VOLUME *v, const F2_NODE *dir, uint32_t pending,
                                  const F2_ENTRY *entry)
 {
     const F2_LOG_NODE *owner = replayed(v, entry->ino);
     if (owner && (owner->created || owner->nid != owner->ino)) return F2_BAD;
-    F2_PROBE probe = {entry->name, entry->length, directory_hash(entry->name, entry->length)};
+    F2_PROBE probe;
+    uint8_t key[F2_KEY_BYTES];
+    int status = recovery_probe(v, dir->casefold, entry->name, entry->length, key, &probe);
+    if (status != F2_OK) return status;
     uint32_t index;
-    int status = find_logged_name(v, pending, parent, &probe, &index);
+    status = find_logged_name(v, pending, dir->ino, &probe, &index);
     if (status == F2_END)
         return owner && (owner->flags & LOG_DENTRY) ? F2_UNSUPPORTED : F2_OK;
     if (status != F2_OK) return status;
@@ -621,21 +656,21 @@ static int check_checkpoint_name(F2_VOLUME *v, uint32_t parent, uint32_t pending
     return F2_OK;
 }
 
-static int check_parent(F2_VOLUME *v, uint32_t parent, uint32_t count, uint64_t *remaining)
+static int check_parent(F2_VOLUME *v, uint32_t parent, uint32_t count, uint64_t *remaining,
+                        F2_NODE *dir)
 {
-    F2_NODE dir;
-    int status = f2_inode(v, parent, &dir);
+    int status = f2_inode(v, parent, dir);
     if (status != F2_OK) return status;
-    if (dir.kind != F2_DIR || dir.unsupported || dir.casefold || dir.size > DIR_MAX_BYTES)
+    if (dir->kind != F2_DIR || dir->unsupported || dir->size > DIR_MAX_BYTES)
         return F2_UNSUPPORTED;
     /* Charge each distinct parent once, including holes and inline data. */
-    uint64_t bytes = dir.inline_data ? v->block_size :
-        ((dir.size + v->block_size - 1) / v->block_size) * v->block_size;
+    uint64_t bytes = dir->inline_data ? v->block_size :
+        ((dir->size + v->block_size - 1) / v->block_size) * v->block_size;
     if (bytes > *remaining) return F2_UNSUPPORTED;
     *remaining -= bytes;
     F2_ENTRY entry;
     uint64_t cursor = 0;
-    return directory_scan(v, &dir, &cursor, NULL, &entry, count);
+    return directory_scan(v, dir, &cursor, NULL, &entry, count);
 }
 
 static int check_replacement(F2_VOLUME *v, const F2_LOG_NODE *r)
@@ -657,30 +692,33 @@ static int check_replacement(F2_VOLUME *v, const F2_LOG_NODE *r)
 
 static int recover_names(F2_VOLUME *v)
 {
+    F2_NODE dir = {0};
     uint32_t count = 0;
     for (uint32_t i = 0; i < v->recovery.count; ++i) {
         F2_LOG_NODE *r = &v->log[i];
         if (!r->selected || !(r->flags & LOG_DENTRY)) continue;
-        int status = prepare_name(v, r);
+        int status = prepare_name(v, r, &dir);
         if (status != F2_OK) return status;
         v->by_hash[count++] = i;
     }
     if (!count) return F2_OK;
     sort_index(v, LOG_HASH, v->by_hash, count);
-    uint32_t previous = 0;
+    dir.ino = 0;
     uint64_t remaining = DIR_MAX_BYTES;
     for (uint32_t j = 0; j < count; ++j) {
         const F2_LOG_NODE *r = &v->log[v->by_hash[j]];
-        if (previous != r->parent) {
-            int status = check_parent(v, r->parent, count, &remaining);
+        if (dir.ino != r->parent) {
+            int status = check_parent(v, r->parent, count, &remaining, &dir);
             if (status != F2_OK) return status;
-            previous = r->parent;
         } else if (r->name_hash == v->log[v->by_hash[j - 1]].name_hash) {
             const uint8_t *name;
             uint32_t length, index;
             int status = logged_name(v, r, NODE_PAGE, &name, &length);
             if (status != F2_OK) return status;
-            F2_PROBE probe = {name, length, r->name_hash};
+            F2_PROBE probe;
+            uint8_t key[F2_KEY_BYTES];
+            status = recovery_probe(v, dir.casefold, name, length, key, &probe);
+            if (status != F2_OK) return status;
             status = find_logged_name(v, j, r->parent, &probe, &index);
             if (status != F2_END) return status == F2_OK ? F2_UNSUPPORTED : status;
         }

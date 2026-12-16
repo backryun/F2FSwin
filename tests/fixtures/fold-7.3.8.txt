@@ -1,0 +1,62 @@
+SPDX-License-Identifier: GPL-3.0-only
+
+Casefold directory replay on Linux 7.3.8
+
+Block  Image    Guest kernel             many: logical/allocated blocks
+4096   256 MiB  7.3.8-0-virt x86_64      29/20
+16384  512 MiB  7.3.8+deb14-arm64-16k    5/4
+
+Both images use UTF-8 with non-strict encoding, 512-byte sectors and
+512 blocks per segment. The checkpoint starts at block 1024 (flags
+0x44). The guest sets FS_CASEFOLD_FL on empty directories small and
+many. Directory plain retains byte-sensitive names.
+
+At syncfs, many contains 512 Row-%04u-%032u.txt files numbered 0..511
+with the number in both fields and the contents "row" followed by LF.
+The other checkpoint files are small/Keep.txt ("keep"), plain/Base.txt
+("upper"), many/File-058145.txt ("original") and many/Replace.txt
+("before"). Every file ends in LF.
+
+After syncfs, the guest unlinks many/Replace.txt and writes the files
+below with one fsync each. It then resets without unmounting.
+
+Node block   Stored name               Contents
+6148         many/Replace.txt          after
+6149         small/Straße.txt          street
+6150         many/한글.txt              hangul
+6151         many/CAFÉ.txt             coffee
+6152         many/FILE-062009.txt      new
+6153         many/File-028019.txt      alpha
+6154         many/FILE-075349.txt      beta
+6155         plain/base.txt            lower
+
+A Linux boot with ro,norecovery verifies 516 files. A writable boot on
+a separate copy verifies 523 files, including alternate spellings for
+Straße, 한글, CAFÉ and Replace. The folded TEA hash fae2e2ad is shared by
+File-058145.txt and FILE-062009.txt. File-028019.txt and FILE-075349.txt
+share 8d625c9b. The Hyper-V conflict case changes only the spelling
+File-058145.txt to file-062009.txt at byte 4080 of block 34304 in a copy
+of the 4 KiB image. The hash remains valid.
+
+SHA-256 of uncompressed reset images
+
+1e1607766ffbd0e161b141ee27531c9f1e519a460a620efaca0fcc7e3a0600b9  fold-4096-7.3.8.img
+0e794b39a18c43838b52d6a3f2420c2cb8d424ba03741560cf77cb284d282b1f  fold-16384-7.3.8.img
+
+Reproduction
+
+Use the QEMU runtimes in orphans-7.3.8.txt and compile
+native/tests/fold_replay.c as a static Linux executable for each guest.
+Create a fresh regular file of the corresponding size. Set b, qemu_system,
+qemu_share, runtime and helper for that guest. Run from the repository
+root with f2fs-tools 1.17.0.
+
+  mkfs.f2fs -f -t 0 -b "$b" -l "FOLD-$b" \
+    -O extra_attr,inode_checksum,sb_checksum,inode_crtime,flexible_inline_xattr,casefold \
+    -C utf8 "base-$b.img"
+  uv run --no-sync -- python -I native/tests/make_orphan_fixture.py \
+    --fold --base "base-$b.img" --qemu "$qemu_system" \
+    --share "$qemu_share" --runtime "$runtime" --helper "$helper" \
+    --work "fold-$b"
+
+UUIDs, timestamps and allocation may differ between runs.
