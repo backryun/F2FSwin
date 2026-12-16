@@ -2,6 +2,40 @@
 
 시험 결과의 SHA-256과 수치는 각 절에 명시된 당시 빌드를 기준으로 한다.
 
+## Linux GPT 파티션을 탐색기에서 열기 · 2026년 12월 16일
+
+아래 inode 체크섬 시험과 동일한 `f2fswin.sys`로 Windows 11 x64 게스트에서 시험했다. Driver Verifier 표준 검사는 이 드라이버에만 한 부팅 동안 적용했다.
+
+```powershell
+uv run --no-sync -- python -I native/tests/New-LinuxGptDisk.py --output-dir .lab/gpt
+```
+
+[생성기](New-LinuxGptDisk.py)는 WSL의 Ubuntu-26.04에서 `sfdisk`로 일반 파일에 GPT를 작성하고 `mkfs.ext4`로 만든 대조군과 Linux 7.3.8 F2FS 이미지를 넣는다. `sfdisk --verify`와 `blkid -p`로 확인한 뒤 고정 VHD 푸터를 붙인다. 두 파티션 모두 Linux filesystem data 형식이며 GPT 속성은 0이다.
+
+| 파티션 | 시작 | 크기 | 결과 |
+| --- | --- | --- | --- |
+| ext4 | 1 MiB | 16 MiB | Win32 오류 1005로 거부, 문자 할당 없음 |
+| F2FS | 17 MiB | 128 MiB | `F2FS-MODERN (T:)`으로 탐색기에서 열림 |
+
+원본을 보관하고 사본만 VM에 연결했다. 두 파티션 모두 `Get-Partition`에서 숨김으로 나타났고 `Get-Volume`에는 대응하는 볼륨이 없었다. [연결 도구](../F2FSwinDrive.ps1)와 [C# 소스](../F2FSwinDrive.cs), [게스트 시험](Test-GuestLinuxGpt.ps1), [파일 검사](Test-GuestRead.ps1), [해시 목록](../../tests/fixtures/linux-7.3.8-expected.json)을 게스트의 같은 폴더에 두고 다음 명령을 실행했다.
+
+```powershell
+.\Test-GuestLinuxGpt.ps1 -VMId $VMId -Letter T
+.\F2FSwinDrive.ps1 -PartitionId 48864cf5-2ce5-4073-a408-e67a41fec9a7 -Letter T
+```
+
+일반 권한과 관리자 권한의 PowerShell에서 자동 시험을 통과했다. 파일 7개의 크기와 전체 SHA-256, 희소 파일의 시작·4 GiB 경계·5 GiB 이후 끝부분, NTFS로 복사한 `tiny.txt`의 SHA-256이 일치했다. 쓰기용 열기는 오류 19로 거부됐다. 이미 쓰는 문자는 유지됐고 작업 중 예외가 발생해도 새로 연결한 문자가 해제됐다.
+
+관리자 세션에서 연결한 문자는 일반 탐색기에서 열리지 않았다. 일반 PowerShell에서 연결해 탐색기의 `한글 폴더\한글 파일.txt` 항목을 확인했다. 첫 사본에서는 탐색기 창을 닫은 뒤 문자 연결을 유지한 채 디스크를 분리했다. 도구가 장치 제거를 감지하고 `T:`를 해제했다. 두 번째 사본에서는 Enter로 해제한 뒤 분리했다.
+
+첫 사본은 초기 장치 경로 조사도 포함했다. Hyper-V 가상 저장 장치의 누적 오류가 연결 직후 3에서 분리 직전 4로 증가한 원인은 확인하지 못했다. 새 사본에서는 연결 직후, 자동 시험 후, 탐색기 루트와 한글 폴더를 각각 연 뒤, 정상 해제 후 모두 3이었다. 두 사본에서 쓰기 횟수와 기록량은 모두 0이었다. 분리 후 아래 검사로 양쪽 GPT, 파티션, 푸터와 VHD 전체 SHA-256이 원본과 일치함을 확인했다.
+
+```powershell
+uv run --no-sync -- python -I native/tests/New-LinuxGptDisk.py --output-dir .lab/gpt --verify-copy $DetachedCopy
+```
+
+시험 중 게스트 시스템 이벤트 41·1001·6008은 0건이었다. 재부팅 후 서비스·패키지·시험 인증서와 키가 제거되고 보안 부팅이 켜진 상태에서 시험 서명과 Verifier 대상이 남지 않았음을 확인했다.
+
 ## inode 체크섬이 없는 볼륨의 복구 · 2026년 12월 16일
 
 SDK·WDK 10.0.28000.3231로 빌드한 서명 전 SYS의 SHA-256은 `2d90fb084a114e02da3dc7d918ebff480f987a05464ae36cd24ac0c9d9ec06a2`이다. Windows 11 x64 게스트에서 `f2fswin.sys`에만 한 번의 부팅 동안 Driver Verifier 표준 검사를 적용했다.

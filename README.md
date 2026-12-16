@@ -69,6 +69,25 @@ pwsh -NoProfile -File .\native\Build.ps1 -Analyze
 defines a demand-start service named `F2FSwin`. The build does not sign or
 install the driver.
 
+## Open a Linux GPT partition in Explorer
+
+With the driver running in the test VM, open a **non-elevated Windows
+PowerShell** window in the same session as Explorer. Keep
+[F2FSwinDrive.ps1](native/F2FSwinDrive.ps1) and
+[F2FSwinDrive.cs](native/F2FSwinDrive.cs) together.
+
+```powershell
+.\native\F2FSwinDrive.ps1 -List
+$id = Read-Host 'PartitionId of the F2FS partition'
+.\native\F2FSwinDrive.ps1 -PartitionId $id -Letter T
+```
+
+The list includes all Linux filesystem data partitions, including ext4.
+Use the GPT partition ID of your trusted F2FS copy. The helper checks the
+selected volume and opens Explorer on a free letter. Close your files and
+press **Enter** in PowerShell to release it. This [temporary mapping](native/README.md#linux-gpt-partitions)
+leaves the GPT unchanged.
+
 ## Test without loading the driver
 
 The test suite also requires [uv](https://docs.astral.sh/uv/) and Python 3.14 or later.

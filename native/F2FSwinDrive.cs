@@ -1,0 +1,176 @@
+// SPDX-License-Identifier: GPL-3.0-only
+using System;
+using System.ComponentModel;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+
+namespace F2FSwin
+{
+    // Used by F2FSwinDrive.ps1. Keep the original root open for the whole session.
+    public sealed class Drive : IDisposable
+    {
+        public static readonly Guid LinuxData = new Guid("0fc63daf-8483-4772-8e79-3d69d8477de4");
+        const string GlobalRoot = @"\\?\GLOBALROOT";
+        const uint RawTarget = 1, RemoveDefinition = 2, ExactMatch = 4;
+        const uint ReadOnlyVolume = 0x80000, PartitionInfoEx = 0x70048;
+        readonly SafeFileHandle root;
+        readonly string device;
+        readonly Guid id;
+        readonly uint number;
+        readonly ulong offset, length;
+        string mapped;
+        public string Label { get; private set; }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern SafeFileHandle CreateFile(string path, uint access, uint share, IntPtr security,
+            uint disposition, uint flags, IntPtr template);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern bool GetVolumeInformationByHandleW(SafeFileHandle handle, StringBuilder label,
+            int labelSize, out uint serial, out uint maxLength, out uint flags, StringBuilder fs, int fsSize);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern uint GetFinalPathNameByHandle(SafeFileHandle handle, StringBuilder path, int size, uint flags);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool DeviceIoControl(SafeFileHandle handle, uint code, IntPtr input, int inputSize,
+            [Out] byte[] output, int size, out uint returned, IntPtr overlapped);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern bool DefineDosDevice(uint flags, string name, string target);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern uint QueryDosDevice(string name, [Out] char[] buffer, int size);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern uint GetLogicalDrives();
+
+        static SafeFileHandle Open(string path)
+        {
+            // Query only, share read/write/delete, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS.
+            var handle = CreateFile(path, 0, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero);
+            if (handle.IsInvalid) throw new Win32Exception();
+            return handle;
+        }
+
+        static string RootDevice(SafeFileHandle handle)
+        {
+            var path = new StringBuilder(512);
+            // FILE_NAME_OPENED | VOLUME_NAME_NT works even without a volume GUID path.
+            uint n = GetFinalPathNameByHandle(handle, path, path.Capacity, 0xA);
+            if (n == 0) throw new Win32Exception();
+            string value = path.ToString().TrimEnd('\\');
+            if (n >= path.Capacity ||
+                !System.Text.RegularExpressions.Regex.IsMatch(value, @"\A\\Device\\HarddiskVolume[0-9]+\z"))
+                throw new IOException("Unexpected NT volume name.");
+            return value;
+        }
+
+        static string ReadLabel(SafeFileHandle handle)
+        {
+            var fs = new StringBuilder(64);
+            var label = new StringBuilder(512);
+            uint serial, maxLength, flags;
+            if (!GetVolumeInformationByHandleW(handle, label, label.Capacity, out serial, out maxLength,
+                                              out flags, fs, fs.Capacity)) throw new Win32Exception();
+            if (fs.ToString() != "F2FS" || (flags & ReadOnlyVolume) == 0)
+                throw new IOException("Expected a read-only F2FS volume.");
+            return label.ToString();
+        }
+
+        static Guid GuidAt(byte[] data, int index)
+        {
+            var bytes = new byte[16];
+            Buffer.BlockCopy(data, index, bytes, 0, 16);
+            return new Guid(bytes);
+        }
+
+        void CheckPartition()
+        {
+            // PARTITION_INFORMATION_EX, GPT union at byte 32.
+            var info = new byte[144];
+            uint size;
+            using (var raw = Open(GlobalRoot + device))
+            {
+                if (!DeviceIoControl(raw, PartitionInfoEx, IntPtr.Zero, 0, info, info.Length,
+                                     out size, IntPtr.Zero)) throw new Win32Exception();
+            }
+            if (size != info.Length || BitConverter.ToUInt32(info, 0) != 1 ||
+                BitConverter.ToUInt64(info, 8) != offset || BitConverter.ToUInt64(info, 16) != length ||
+                BitConverter.ToUInt32(info, 24) != number || GuidAt(info, 32) != LinuxData || GuidAt(info, 48) != id)
+                throw new IOException("The opened device does not match the selected GPT partition.");
+        }
+
+        public Drive(uint disk, uint partition, Guid partitionId, ulong start, ulong size)
+        {
+            if (partition == 0 || size == 0 || partitionId == Guid.Empty)
+                throw new ArgumentException("Invalid GPT partition.");
+            number = partition;
+            id = partitionId;
+            offset = start;
+            length = size;
+            root = Open(GlobalRoot + @"\Device\Harddisk" + disk + @"\Partition" + number + @"\");
+            try
+            {
+                device = RootDevice(root);
+                Label = ReadLabel(root);
+                CheckPartition();
+            }
+            catch
+            {
+                root.Dispose();
+                throw;
+            }
+        }
+
+        static string Target(string name)
+        {
+            var paths = new char[4096];
+            uint count = QueryDosDevice(name, paths, paths.Length);
+            if (count == 0)
+            {
+                int error = Marshal.GetLastWin32Error();
+                if (error == 2) return null; // ERROR_FILE_NOT_FOUND
+                throw new Win32Exception(error);
+            }
+            // Also reject stacked definitions if a competing assignment raced our own.
+            return new string(paths, 0, (int)count).TrimEnd('\0');
+        }
+
+        public void Connect(char letter)
+        {
+            if (letter < 'A' || letter > 'Z') throw new ArgumentOutOfRangeException("letter");
+            if (mapped != null || root.IsClosed) throw new InvalidOperationException();
+            string name = letter + ":";
+            uint mask = GetLogicalDrives();
+            if (mask == 0) throw new Win32Exception();
+            if ((mask & (1u << (letter - 'A'))) != 0 || Target(name) != null)
+                throw new IOException("Drive letter " + name + " is already in use.");
+            if (!DefineDosDevice(RawTarget, name, device)) throw new Win32Exception();
+            mapped = name;
+            CheckConnection();
+            using (var check = Open(@"\\?\" + name + @"\"))
+            {
+                if (RootDevice(check) != device || ReadLabel(check) != Label)
+                    throw new IOException("Drive letter resolved to a different volume.");
+            }
+        }
+
+        public void CheckConnection()
+        {
+            if (mapped == null || Target(mapped) != device)
+                throw new IOException("Drive letter mapping changed.");
+            CheckPartition();
+        }
+
+        public void Dispose()
+        {
+            try
+            {
+                if (mapped != null && !DefineDosDevice(RawTarget | RemoveDefinition | ExactMatch, mapped, device))
+                {
+                    int error = Marshal.GetLastWin32Error();
+                    if (error != 2) throw new Win32Exception(error);
+                }
+                mapped = null;
+            }
+            finally { root.Dispose(); }
+        }
+    }
+}

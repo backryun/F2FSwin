@@ -2,11 +2,10 @@
 
 [Build and test instructions](../README.md#build) · [F2FS disk layout](../docs/linux-7.3.8/disk.md) · [Hyper-V tests](tests/HyperV.md)
 
-Windows must expose the partition as a local volume. The [`F2FSwin` service](f2fswin.inf)
+Windows must expose a local partition or volume device. The [`F2FSwin` service](f2fswin.inf)
 loads `f2fswin.sys` on demand. The driver reports the file system name `F2FS`.
-It does not parse a partition table, attach a raw image or assign a drive
-letter. For VM tests, [New-TestDisk.py](tests/New-TestDisk.py) wraps a
-fixture in a partitioned VHD.
+Windows handles partition tables and disk attachment. For VM tests,
+[New-TestDisk.py](tests/New-TestDisk.py) wraps a fixture in a partitioned VHD.
 
 At mount, the driver queries the storage stack for logical and physical
 sector sizes and alignment. A successful volume verification refreshes
@@ -18,6 +17,40 @@ On [512e media](tests/HyperV.md), Windows sees 512 logical bytes per sector
 and 4096 physical bytes per sector. A 16 KiB F2FS allocation unit therefore
 contains 32 logical sectors on 512e and four on 4Kn. The lower read path
 uses page-aligned buffers and transfers multiples of 4096 bytes in both cases.
+
+## Linux GPT partitions
+
+Windows can expose a Linux filesystem data partition
+(`0fc63daf-8483-4772-8e79-3d69d8477de4`) through `Get-Partition` even when
+`Get-Volume` returns nothing for it. The [drive helper](F2FSwinDrive.ps1)
+lists candidates without opening their file systems. Select a partition
+by its unique GPT ID. A filesystem UUID or a partition type GUID will
+not work. Disconnect duplicate copies before selecting a cloned partition.
+
+The [Win32 helper](F2FSwinDrive.cs) opens the partition root, checks for
+read-only F2FS and resolves the [NT device name](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getfinalpathnamebyhandlew).
+It checks the partition type, ID, number, offset and length on that device.
+It then assigns a free letter with [DefineDosDeviceW](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-definedosdevicew)
+and checks the root again through the letter. The assignment is local to
+the caller's logon session. Explorer may not see an elevated session's drive.
+
+The [interactive command](../README.md#open-a-linux-gpt-partition-in-explorer)
+keeps the root handle open and periodically checks the mapping and partition.
+Press Enter before disconnecting the disk. The helper removes its exact
+mapping on exit or when it detects device removal. This does not dismount
+the volume or close other applications' handles. Killing the process can
+leave a stale letter. Sign out before reconnecting devices in that case.
+
+For a synchronous task, pass a script block instead of opening Explorer.
+The letter is released when the block returns or throws. Keep the disk
+connected until it finishes.
+
+```powershell
+.\native\F2FSwinDrive.ps1 -PartitionId $id -Letter T -Action {
+    param($root)
+    [IO.Directory]::GetFileSystemEntries($root)
+}
+```
 
 ## From a path to a block
 
