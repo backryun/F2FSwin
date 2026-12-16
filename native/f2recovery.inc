@@ -188,6 +188,7 @@ static int scan_log(F2_VOLUME *v, const uint8_t *head, F2_GROW grow)
             F2_NODE node;
             status = parse_inode(v, r->ino, block, p, 0, &node);
             if (status != F2_OK) return status;
+            r->xattr_nid = node.xattr_nid;
         }
         uint32_t following = le32(footer + 20);
         /* Even the terminator must be a possible next allocation. A
@@ -227,6 +228,69 @@ static int inherit_dentry(F2_VOLUME *v, F2_LOG_NODE *r, const F2_LOG_NODE *prior
     return F2_OK;
 }
 
+/* A value may span the inode and its external node. When a later inode
+ * keeps that node without a new external write, the prefix must still
+ * match the one paired with it. Never join two generations of a value. */
+static int check_xattr_prefix(F2_VOLUME *v, const F2_LOG_NODE *latest,
+                              const F2_LOG_NODE *prior)
+{
+    F2_NODE old, current;
+    int status;
+    if (prior) {
+        status = load_page(v, prior->block, NODE_PAGE);
+        if (status != F2_OK) return status;
+        const uint8_t *p = v->scratch[NODE_PAGE];
+        if (crc32(SUPER_MAGIC, p, v->block_size) != prior->crc) return F2_BAD;
+        status = parse_inode(v, prior->ino, prior->block, p, 0, &old);
+    } else {
+        status = f2_inode(v, latest->ino, &old);
+    }
+    if (status != F2_OK) return status;
+    if (old.xattr_nid != latest->xattr_nid) return F2_BAD;
+    status = load_page(v, latest->block, CP_OTHER_PAGE);
+    if (status != F2_OK) return status;
+    const uint8_t *p = v->scratch[CP_OTHER_PAGE];
+    if (crc32(SUPER_MAGIC, p, v->block_size) != latest->crc) return F2_BAD;
+    status = parse_inode(v, latest->ino, latest->block, p, 0, &current);
+    if (status != F2_OK) return status;
+    if (old.xattr_words != current.xattr_words) return F2_UNSUPPORTED;
+    uint32_t bytes = old.xattr_words * 4u;
+    uint32_t start = INODE_NIDS(v) - bytes;
+    return memcmp(v->scratch[prior ? NODE_PAGE : INODE_PAGE] + start, p + start, bytes)
+        ? F2_UNSUPPORTED : F2_OK;
+}
+
+/* Walk one owner's committed records backwards. Clearing i_xattr_nid
+ * retires every older xattr page, even when a later creation used a
+ * different nid. Keep those pages in the log for media verification. */
+static int select_xattrs(F2_VOLUME *v, uint32_t *limit, uint32_t first, uint32_t end)
+{
+    const F2_LOG_NODE *latest = NULL, *external = NULL, *prior = NULL;
+    int cleared = 0;
+    while (end > first) {
+        uint32_t i = v->by_path[--end];
+        if (!limit[i]) continue;
+        const F2_LOG_NODE *r = &v->log[i];
+        if (r->nid == r->ino) {
+            if (!latest) latest = r;
+            if (external && !prior) prior = r;
+            if (!r->xattr_nid) {
+                if (latest->xattr_nid && !external) return F2_BAD;
+                cleared = 1;
+            }
+        } else if ((r->flags >> 3) == XATTR_NODE_OFFSET) {
+            if (r->flags & LOG_DENTRY) return F2_BAD;
+            if (cleared) limit[i] = 0;
+            else if (!external) external = r;
+        }
+    }
+    if (!latest) return F2_OK;
+    if (external && external->nid != latest->xattr_nid) return F2_BAD;
+    if (latest->xattr_nid && (!external || latest > external))
+        return check_xattr_prefix(v, latest, prior);
+    return F2_OK;
+}
+
 /* Sort indices, leaving the log in disk order for replay and verification.
  * Reuse the name index to hold each owner's exclusive commit boundary. */
 static int select_log(F2_VOLUME *v)
@@ -252,6 +316,14 @@ static int select_log(F2_VOLUME *v)
         }
         if (!last && (r->flags & LOG_FSYNC)) last = i + 1;
         limit[i] = last;
+    }
+    for (uint32_t first = 0; first < count;) {
+        uint32_t end = first + 1;
+        while (end < count && v->log[v->by_path[first]].ino == v->log[v->by_path[end]].ino)
+            ++end;
+        int status = select_xattrs(v, limit, first, end);
+        if (status != F2_OK) return status;
+        first = end;
     }
 
     sort_index(v, LOG_NID, v->by_nid, count);
@@ -308,8 +380,14 @@ static int select_log(F2_VOLUME *v)
                 status = parse_inode(v, owner, old, v->scratch[NODE_PAGE], 0, &node);
                 if (status != F2_OK) return status;
                 if (node.kind != F2_FILE || node.unsupported || node.verity ||
-                    node.cluster_pages || node.xattr_nid || node.links != 1)
+                    node.cluster_pages || node.links != 1)
                     return F2_UNSUPPORTED;
+                if (node.xattr_nid) {
+                    uint32_t xblock;
+                    status = map_node(v, node.xattr_nid, owner, XATTR_NODE_OFFSET,
+                                      CP_OTHER_PAGE, &xblock, NULL);
+                    if (status != F2_OK) return status;
+                }
                 status = load_page(v, r->block, CP_OTHER_PAGE);
                 if (status != F2_OK) return status;
                 if (crc32(SUPER_MAGIC, v->scratch[CP_OTHER_PAGE], v->block_size) != r->crc ||
@@ -519,16 +597,25 @@ static int validate_new_root(F2_VOLUME *v, uint32_t ino, unsigned slot, uint32_t
     return found ? F2_OK : F2_BAD;
 }
 
-static int validate_log_node(F2_VOLUME *v, F2_LOG_NODE *r, RUN_BUILDER *builder)
+static int validate_log_node(F2_VOLUME *v, F2_LOG_NODE *r, RUN_BUILDER *builder, uint8_t *xattrs)
 {
     F2_NODE inode;
     int status = f2_inode(v, r->ino, &inode);
     if (status != F2_OK) return status;
     if (inode.kind != F2_FILE || inode.unsupported || inode.links != 1 ||
-        inode.verity || inode.cluster_pages || inode.xattr_nid)
+        inode.verity || inode.cluster_pages)
         return F2_UNSUPPORTED;
     const uint8_t *p = v->scratch[INODE_PAGE];
     uint32_t offset = r->flags >> 3;
+    /* An xattr node contains bytes, never data block addresses. Validate
+     * the joined stream once per file, including a return to inline EA. */
+    if (offset == XATTR_NODE_OFFSET && inode.xattr_nid != r->nid) return F2_BAD;
+    if (!offset || (offset == XATTR_NODE_OFFSET && !replayed(v, inode.ino))) {
+        uint32_t used;
+        status = f2_xattrs(v, &inode, xattrs, F2_XATTR_MAX, &used);
+        if (status != F2_OK) return status;
+    }
+    if (offset == XATTR_NODE_OFFSET) return F2_OK;
     uint32_t count = inode.addresses;
     uint64_t first = 0;
     if (!offset) {
@@ -751,7 +838,7 @@ static int recover_names(F2_VOLUME *v)
     return F2_OK;
 }
 
-static int recover_view(F2_VOLUME *v, const uint8_t *head, F2_GROW grow)
+static int recover_view(F2_VOLUME *v, const uint8_t *head, F2_GROW grow, uint8_t *xattrs)
 {
     int status = recover_orphans(v, head, grow);
     if (status != F2_OK) return status;
@@ -780,7 +867,7 @@ static int recover_view(F2_VOLUME *v, const uint8_t *head, F2_GROW grow)
     for (uint32_t i = 0; i < v->recovery.count; ++i) {
         F2_LOG_NODE *r = &v->log[i];
         if (!r->selected) continue;
-        status = validate_log_node(v, r, &builder);
+        status = validate_log_node(v, r, &builder, xattrs);
         if (status != F2_OK) return status;
     }
     status = index_runs(v, builder.count);

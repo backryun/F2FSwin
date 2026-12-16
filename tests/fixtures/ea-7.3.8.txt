@@ -1,0 +1,60 @@
+SPDX-License-Identifier: GPL-3.0-only
+
+External xattr replay on Linux 7.3.8
+
+Block  Image    Guest kernel              Checkpoint  Warm node chain
+4096   256 MiB  7.3.8-0-virt x86_64       1024        4620..4638
+16384  512 MiB  7.3.8+deb14-arm64-16k     1024        4620..4638
+
+Both images use 512-byte sectors, 512 blocks per segment, a compact
+checkpoint (flags 0x44) and 200 bytes of inline xattr space per file.
+Each file contains "before" followed by LF at the checkpoint and
+"after!" followed by LF after replay. Every file has user.note set to
+the four bytes "keep". The table tracks the seed of user.span.
+A dash means the attribute is absent. The last column gives the
+external node ID in the reset image, before Linux reallocates nodes.
+
+File          At syncfs   Intermediate fsyncs    Final seed   External nid
+add.txt       -           none                   1            16
+update.txt    2           9                      3             6
+remove.txt    4           none                   -             -
+shrink.txt    5           none                   6             -
+stable.txt    7           none                   7            12
+new.txt       no file     none                   8            18
+drop.txt      -           12                     -             -
+replace.txt   10          12, removed            11           20
+
+Byte i of user.span is (seed + 29 * i) modulo 256, starting at zero.
+Seed 6 has 17 bytes. All other values have 3,072 bytes, with the first
+156 bytes stored inline. The guest writes the final body and attributes,
+fsyncs each file and resets without unmounting. The superseded external
+pages for drop.txt and replace.txt remain in the log at 4632 and 4635.
+
+Linux checks seven files with ro,norecovery and eight after recovering
+a separate writable copy. It checks every byte of the bodies and both
+attributes, including ENODATA for removed names. The Hyper-V conflict
+case changes just the owner of node 20 in a disposable 4 KiB copy from
+inode 14 to inode 11 at block 4638, byte offset 4076.
+
+SHA-256 of uncompressed reset images
+
+eb4fdea65e0a791e0830a14b6fbde7fe87dd5ab3d360bb8f3f48db79e2cd26eb  ea-4096-7.3.8.img
+51917d4246f2a019746b28e4612d617b12ba3494b145ebe9902886470bb98ce6  ea-16384-7.3.8.img
+
+Reproduction
+
+Use the QEMU runtimes described in orphans-7.3.8.txt. Compile
+native/tests/ea_replay.c as a static Linux executable for each guest.
+Start with a new regular file of the corresponding size. Set b,
+qemu_system, qemu_share, runtime and helper for that guest. Run from
+the repository root with f2fs-tools 1.17.0.
+
+  mkfs.f2fs -f -t 0 -b "$b" -l "EA-$b" \
+    -O extra_attr,inode_checksum,sb_checksum,inode_crtime,flexible_inline_xattr \
+    "base-$b.img"
+  uv run --no-sync -- python -I native/tests/make_orphan_fixture.py \
+    --ea --base "base-$b.img" --qemu "$qemu_system" \
+    --share "$qemu_share" --runtime "$runtime" --helper "$helper" \
+    --work "ea-$b"
+
+UUIDs, timestamps and allocation may vary between runs.

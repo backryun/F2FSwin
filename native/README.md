@@ -129,14 +129,24 @@ the driver declines the mount. Distinct keys with the same TEA hash
 remain separate. [Linux reset images](../tests/fixtures/fold-7.3.8.txt)
 cover both inline and multi-block directories on the same volume.
 
+For each regular file, recovery follows external xattr writes through
+its last fsync. A later inode that clears the external node ID discards
+all earlier external values. This covers deletion, shrinking a value
+back into the inode and allocating a new node after a deletion. If an
+inode still references an older external node, its inline xattr bytes
+must agree with the earlier inode. A mismatch can indicate an interrupted
+update to a value spanning both pages, so the driver refuses the mount.
+The [Linux reset images](../tests/fixtures/ea-7.3.8.txt) include all
+these transitions and a file whose contents alone changed.
+
 To bound mount work, all distinct parents examined during replay
 share a 256 MiB limit on logical directory data. Holes count toward
 the limit and an inline directory counts as one block. The orphan list
 must fit in the checkpoint pack. If a required update cannot be
 represented, mounting fails.
-This includes arbitrary renames and logged updates involving external
-xattrs, encryption, compression or fs-verity. Files already in the
-checkpoint retain their usual support.
+This includes arbitrary renames and logged updates involving encryption,
+compression or fs-verity. Files already in the checkpoint retain their
+usual support.
 
 Linux 7.3.8 selects a checkpoint for compressed files in
 `need_do_checkpoint()` in `fs/f2fs/file.c`. In the

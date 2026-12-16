@@ -626,7 +626,7 @@ static int parse_checkpoint(F2_VOLUME *v, uint32_t address, unsigned slot)
 }
 
 static int check_ro_allocation(F2_VOLUME *v, const uint8_t *head);
-static int recover_view(F2_VOLUME *v, const uint8_t *head, F2_GROW grow);
+static int recover_view(F2_VOLUME *v, const uint8_t *head, F2_GROW grow, uint8_t *xattrs);
 
 int f2_mount(F2_VOLUME *v, F2_READ_BLOCK read_block, void *context, uint64_t capacity,
              F2_RESERVE reserve, F2_SCRATCH *scratch, F2_GROW grow)
@@ -678,7 +678,8 @@ int f2_mount(F2_VOLUME *v, F2_READ_BLOCK read_block, void *context, uint64_t cap
     if (v->features & FEATURE_RO) {
         status = check_ro_allocation(v, v->scratch[use_second ? CP_SECOND_PAGE : CP_FIRST_PAGE]);
     } else {
-        status = recover_view(v, v->scratch[use_second ? CP_SECOND_PAGE : CP_FIRST_PAGE], grow);
+        status = recover_view(v, v->scratch[use_second ? CP_SECOND_PAGE : CP_FIRST_PAGE],
+                              grow, scratch->xattrs);
     }
     if (status != F2_OK)
         return status;

@@ -352,6 +352,36 @@ RECOVERY = DiskLayout(
     UUID("01a276df-ca6c-74b9-89b0-2bc6323681a7"),
     GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
 )
+EA4 = DiskLayout(
+    "ea-4096-7.3.8",
+    Fixture(FIXTURES / "ea-4096-7.3.8.img.xz",
+            "eb4fdea65e0a791e0830a14b6fbde7fe87dd5ab3d360bb8f3f48db79e2cd26eb",
+            "F2FS Xattr Replay 4K"),
+    UUID("a60e9997-1d05-4b5c-8152-be80ef5e07c2"),
+    UUID("dd0ed8c0-1f85-4740-a368-d133b6add623"),
+    UUID("9ece3b04-2229-4ed8-ae37-29bca935fd73"),
+    GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
+)
+EA16 = DiskLayout(
+    "ea-16384-7.3.8",
+    Fixture(FIXTURES / "ea-16384-7.3.8.img.xz",
+            "51917d4246f2a019746b28e4612d617b12ba3494b145ebe9902886470bb98ce6",
+            "F2FS Xattr Replay 16K"),
+    UUID("1cccc1e2-5c25-4a6c-8111-c59fd491e695"),
+    UUID("f7a24bef-a26d-445f-b024-103252eaac43"),
+    UUID("a25987bb-0309-4586-a1f5-4a3720a323f6"),
+    GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
+)
+EA_CONFLICT = DiskLayout(
+    "ea-conflict",
+    Fixture(EA4.fixture.path,
+            "a15599a01f291fac27eae8096e8c375258f0103f9dc7de914ca4483e098b0f20",
+            "F2FS Xattr Replay Conflict"),
+    UUID("b411443b-c7ec-4cc2-9a37-0e20e38f780c"),
+    UUID("4baf2dcc-6964-40f8-8a6c-5e98fa76ba0a"),
+    UUID("1a440cc4-e254-4545-931b-b4b3000c92e7"),
+    GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
+)
 FOLD4 = DiskLayout(
     "fold-4096-7.3.8",
     Fixture(FIXTURES / "fold-4096-7.3.8.img.xz",
@@ -571,6 +601,13 @@ def write_disk(path, layout=READ_ONLY):
                 disk.write(block)
                 remaining -= len(block)
             validate(not source.read(1), "fixture length")
+        if layout == EA_CONFLICT:
+            # The replacement xattr node now claims to belong to stable.txt.
+            validate(original.hexdigest() == EA4.fixture.sha256, "xattr source SHA-256")
+            location = PARTITION_OFFSET + 4639 * 4096 - 20
+            validate(read_at(disk, location, 4) == struct.pack("<I", 14), "external node owner")
+            disk.seek(location)
+            disk.write(struct.pack("<I", 11))
         if layout == FOLD_CONFLICT:
             # The checkpoint spelling now folds to the logged FILE-062009.txt.
             # The two keys already have the same TEA hash.
@@ -792,6 +829,12 @@ def main():
                          help="16K multi-block orphan checkpoint")
     options.add_argument("--orphans-conflict", dest="layout", action="store_const", const=ORPHANS_CONFLICT,
                          help="duplicate orphan across checkpoint blocks")
+    options.add_argument("--ea4", dest="layout", action="store_const", const=EA4,
+                         help="4K external xattr replay")
+    options.add_argument("--ea16", dest="layout", action="store_const", const=EA16,
+                         help="16K external xattr replay")
+    options.add_argument("--ea-conflict", dest="layout", action="store_const", const=EA_CONFLICT,
+                         help="wrong owner on a logged external xattr node")
     options.add_argument("--fold4", dest="layout", action="store_const", const=FOLD4,
                          help="4K casefold directory replay")
     options.add_argument("--fold16", dest="layout", action="store_const", const=FOLD16,
@@ -853,11 +896,11 @@ def main():
     parser.set_defaults(layout=READ_ONLY)
     args = parser.parse_args()
     layout = args.layout
-    if layout in (CLAIMS16, DIRS16, FOLD16):
+    if layout in (CLAIMS16, DIRS16, FOLD16, EA16):
         configure_geometry(512 * MIB, 63)
     elif layout in (PACKED_SSA, PLAIN_SSA, WIDE, COMBINED, READONLY16, READONLY16_PACKED,
                     READONLY16_CONFLICT, ORPHANS4, ORPHANS16, ORPHANS_CONFLICT, FSYNC4, FSYNC16, FSYNC_BAD,
-                    CLAIMS4, CLAIMS_CONFLICT, DIRS4, DIRS_CONFLICT, FOLD4, FOLD_CONFLICT):
+                    CLAIMS4, CLAIMS_CONFLICT, DIRS4, DIRS_CONFLICT, FOLD4, FOLD_CONFLICT, EA4, EA_CONFLICT):
         # The larger fixtures require 63 sectors per track under the VHD CHS rules.
         configure_geometry(256 * MIB, 63)
     else:

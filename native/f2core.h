@@ -77,6 +77,7 @@ typedef struct {
 #define F2_LOG_MAX UINT16_MAX /* One-based record number in the high half of a claim. */
 typedef struct {
     uint32_t block, nid, ino, flags, crc, parent, replaced, name_hash;
+    uint32_t xattr_nid; /* External reference on this inode page, zero on other nodes. */
     uint8_t version, selected, created, new_roots;
 } F2_LOG_NODE;
 

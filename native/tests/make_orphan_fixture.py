@@ -2,7 +2,7 @@
 """Create a Linux 7.3.8 crash image and compare two independent boots.
 
 Use a fresh base image and a static Linux helper for each guest.
-See tests/fixtures/{orphans,fsync,claims,dirs,fold}-7.3.8.txt.
+See tests/fixtures/{orphans,fsync,claims,dirs,fold,ea}-7.3.8.txt.
 """
 
 import argparse
@@ -83,10 +83,10 @@ def generate(args):
         raise ValueError("Unexpected F2FS block size")
     block = 1 << bits
     wide = block == 16384
-    directory = args.dirs or args.fold
-    label = ("FOLD" if args.fold else "DIRS" if args.dirs else "CLAIMS" if args.claims
-             else "FSYNC" if args.long_fsync else "ORPHAN")
-    size = (512 if (args.claims or directory) and wide else 256) << 20
+    staged = args.dirs or args.fold or args.ea
+    label = ("EA" if args.ea else "FOLD" if args.fold else "DIRS" if args.dirs
+             else "CLAIMS" if args.claims else "FSYNC" if args.long_fsync else "ORPHAN")
+    size = (512 if (args.claims or staged) and wide else 256) << 20
     if (args.base.stat().st_size != size or
             not sb[124:188].startswith(f"{label}-{block}\0".encode("utf-16le"))):
         raise ValueError("Expected a freshly formatted test image")
@@ -125,9 +125,9 @@ echo b >/proc/sysrq-trigger
 $bb mount -t f2fs -o rw,mode=lfs,background_gc=off /dev/vda /mnt/f2fs
 cd /mnt/f2fs
 """
-    if args.long_fsync or args.claims or directory:
+    if args.long_fsync or args.claims or staged:
         log = boot("write", image, prepare + f"""
-/long {"create" if directory else ""} || $bb poweroff -f
+/long {"create" if staged else ""} || $bb poweroff -f
 echo 'RESET NOW'
 $bb usleep 100000
 echo b >/proc/sysrq-trigger
@@ -147,7 +147,7 @@ export bb
         if not readonly:
             shutil.copyfile(image, disk)
         opts = "ro,norecovery" if readonly else "rw"
-        checks = f"/long {stage} || $bb poweroff -f" if directory else "$bb ls -lai\n$bb sha256sum *"
+        checks = f"/long {stage} || $bb poweroff -f" if staged else "$bb ls -lai\n$bb sha256sum *"
         log = boot(stage, disk, f"""
 $bb mount -t f2fs -o {opts} /dev/vda /mnt/f2fs
 cd /mnt/f2fs
@@ -157,9 +157,10 @@ cd /
 $bb umount /mnt/f2fs
 echo READ-COMPLETE
 $bb poweroff -f
-""", readonly, {"long": (EXEC, args.helper.read_bytes())} if directory else None)
-        if directory:
-            marker = "Verified folded names" if args.fold else f"Verified {10002 if readonly else 10005} files"
+""", readonly, {"long": (EXEC, args.helper.read_bytes())} if staged else None)
+        if staged:
+            marker = (f"Verified {stage} xattrs" if args.ea else "Verified folded names"
+                      if args.fold else f"Verified {10002 if readonly else 10005} files")
             if "READ-COMPLETE" not in log or digest(image) != original or marker not in log:
                 raise RuntimeError(f"Unexpected {stage} result in {work}")
             print(block, stage, marker, flush=True)
@@ -187,6 +188,7 @@ if __name__ == "__main__":
     mode.add_argument("--claims", action="store_true", help="Use the claim_data.c helper")
     mode.add_argument("--dirs", action="store_true", help="Use the dir_replay.c helper")
     mode.add_argument("--fold", action="store_true", help="Use the fold_replay.c helper")
+    mode.add_argument("--ea", action="store_true", help="Use the ea_replay.c helper")
     for option in ("qemu", "share", "runtime", "base", "helper", "work"):
         parser.add_argument("--" + option, type=Path, required=True)
     generate(parser.parse_args())

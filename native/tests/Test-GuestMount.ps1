@@ -22,6 +22,7 @@ param(
     [Parameter(ParameterSetName='Claims')][ValidateSet('Small','Wide','Conflict')][string]$Claims,
     [Parameter(ParameterSetName='Dirs')][ValidateSet('Small','Wide','Conflict')][string]$Dirs,
     [Parameter(ParameterSetName='Fold')][ValidateSet('Small','Wide','Conflict')][string]$Fold,
+    [Parameter(ParameterSetName='EaReplay')][ValidateSet('Small','Wide','Conflict')][string]$EaReplay,
     [Parameter(ParameterSetName='ReplayConflict')][switch]$ReplayConflict,
     [Parameter(ParameterSetName='Links')][switch]$Links,
     [Parameter(ParameterSetName='Lookup')][switch]$Lookup,
@@ -94,6 +95,26 @@ if ($Bulk) {
     $diskBytes = 270950400L
     $partitionBytes = 256MB
     $writeProbe = 'keep.txt'
+} elseif ($EaReplay) {
+    $diskBytes = 270950400L
+    $partitionBytes = 256MB
+    switch ($EaReplay) {
+        'Small' {
+            $diskId = [guid]'a60e9997-1d05-4b5c-8152-be80ef5e07c2'
+            $partId = [guid]'dd0ed8c0-1f85-4740-a368-d133b6add623'
+        }
+        'Wide' {
+            $diskId = [guid]'1cccc1e2-5c25-4a6c-8111-c59fd491e695'
+            $partId = [guid]'f7a24bef-a26d-445f-b024-103252eaac43'
+            $diskBytes = 539320320L
+            $partitionBytes = 512MB
+        }
+        'Conflict' {
+            $diskId = [guid]'b411443b-c7ec-4cc2-9a37-0e20e38f780c'
+            $partId = [guid]'4baf2dcc-6964-40f8-8a6c-5e98fa76ba0a'
+        }
+    }
+    $writeProbe = 'update.txt'
 } elseif ($Fold) {
     $diskBytes = 270950400L
     $partitionBytes = 256MB
@@ -302,7 +323,8 @@ $check = Get-Partition -DriveLetter $Letter
 if ([guid]$check.Guid -ne [guid]$part.Guid -or $check.DiskNumber -ne $part.DiskNumber) { throw 'Drive mapping changed.' }
 $drive = [IO.DriveInfo]::new($root)
 if ($ReplayConflict -or $Readonly16 -eq 'Conflict' -or $Orphans -eq 'Conflict' -or
-    $Fsync -eq 'BadCrc' -or $Claims -eq 'Conflict' -or $Dirs -eq 'Conflict' -or $Fold -eq 'Conflict') {
+    $Fsync -eq 'BadCrc' -or $Claims -eq 'Conflict' -or $Dirs -eq 'Conflict' -or
+    $Fold -eq 'Conflict' -or $EaReplay -eq 'Conflict') {
     # Probe the filesystem after identifying the test partition. A missing
     # drive or a stopped service must never count as a rejected mount.
     if (!('F2RejectedMountProbe' -as [type])) {
@@ -323,7 +345,7 @@ public static class F2RejectedMountProbe {
     foreach ($attempt in 1,2) {
         $code = [F2RejectedMountProbe]::Probe($root)
         $expected = if ($Fold -eq 'Conflict') { 50 } # ERROR_NOT_SUPPORTED
-                    elseif ($Claims -eq 'Conflict' -or $Dirs -eq 'Conflict') { 1393 }
+                    elseif ($Claims -eq 'Conflict' -or $Dirs -eq 'Conflict' -or $EaReplay -eq 'Conflict') { 1393 }
                     else { 1005,1393 }
         if ($code -notin $expected) {
             throw "Unexpected mount result $code"

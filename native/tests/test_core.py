@@ -283,16 +283,19 @@ def rewrite_super(image, offset, value, block_size=BLOCK_SIZE):
         image.mutate(block * BLOCK_SIZE + 1024, bytes(sb))
 
 
-def rewrite_inode(image, node, change):
-    raw = bytearray(page(image.data, node.block))
+def rewrite_inode(image, node, change, block_size=BLOCK_SIZE):
+    base = node.block * block_size
+    raw = bytearray(image.data[base:base + block_size])
     uuid = image.data[1024 + 108:1024 + 124]
     seed = crc32(uuid, 0xFFFFFFFF)
-    seed = crc32(raw[4076:4080], seed)
+    seed = crc32(raw[-20:-16], seed)
     seed = crc32(raw[68:72], seed)
     assert crc32(raw[:368] + bytes(4) + raw[372:], seed) == u32(raw, 368)
     change(raw)
     struct.pack_into("<I", raw, 368, crc32(raw[:368] + bytes(4) + raw[372:], seed))
-    image.mutate(node.block * BLOCK_SIZE, bytes(raw))
+    assert len(raw) == block_size
+    for offset in range(0, block_size, BLOCK_SIZE):
+        image.mutate(base + offset, bytes(raw[offset:offset + BLOCK_SIZE]))
 
 
 def sit_location(data, block):

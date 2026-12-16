@@ -1,11 +1,19 @@
 # SPDX-License-Identifier: GPL-3.0-only
 [CmdletBinding()]
-param([Parameter(Mandatory)][guid]$VMId, [string]$Letter = 'T')
+param([Parameter(Mandatory)][guid]$VMId, [string]$Letter = 'T',
+      [ValidateSet('Small','Wide')][string]$EaReplay)
 
 Set-StrictMode -Version 2
 $ErrorActionPreference = 'Stop'
-$mount = & "$PSScriptRoot\Test-GuestMount.ps1" -VMId $VMId -Letter $Letter -Xattr
-if ($mount.FileSystem -cne 'F2FS' -or $mount.Label -cne 'F2FS-XATTR' -or !$mount.PartitionReadOnly) {
+if ($EaReplay) {
+    $block = if ($EaReplay -eq 'Small') { 4096 } else { 16384 }
+    $label = "EA-$block"
+    $mount = & "$PSScriptRoot\Test-GuestMount.ps1" -VMId $VMId -Letter $Letter -EaReplay $EaReplay
+} else {
+    $label = 'F2FS-XATTR'
+    $mount = & "$PSScriptRoot\Test-GuestMount.ps1" -VMId $VMId -Letter $Letter -Xattr
+}
+if ($mount.FileSystem -cne 'F2FS' -or $mount.Label -cne $label -or !$mount.PartitionReadOnly) {
     throw 'Expected the dedicated read-only F2FS extended attribute volume.'
 }
 
@@ -284,19 +292,18 @@ namespace F2FSwinTests
             }
         }
 
-        private static void CheckCopy(string root, Attribute[] attributes)
+        private static void CheckCopy(string root, string name, byte[] expected, Attribute[] attributes)
         {
             string temp = Path.GetTempPath();
             string tempRoot = Path.GetPathRoot(temp);
             Check(!String.Equals(tempRoot, root, StringComparison.OrdinalIgnoreCase) &&
                 new DriveInfo(tempRoot).DriveFormat == "NTFS", "Expected a separate NTFS temporary folder");
             string trial = Path.Combine(temp, "F2FSwin-xattr-" + Guid.NewGuid().ToString("N"));
-            string copy = Path.Combine(trial, "mixed.txt");
+            string copy = Path.Combine(trial, name);
             Directory.CreateDirectory(trial);
             try
             {
-                File.Copy(Path.Combine(root, "mixed.txt"), copy);
-                byte[] expected = Encoding.ASCII.GetBytes("F2FS xattr 7.3.8: mixed.txt\n");
+                File.Copy(Path.Combine(root, name), copy);
                 Check(File.ReadAllBytes(copy).SequenceEqual(expected), "Copy to NTFS changed the file contents");
                 using (SafeFileHandle file = OpenEa(copy))
                 {
@@ -315,6 +322,32 @@ namespace F2FSwinTests
                     File.Delete(copy);
                 }
                 Directory.Delete(trial);
+            }
+        }
+
+        public static void VerifyReplay(string root)
+        {
+            var files = new Dictionary<string, int>(StringComparer.Ordinal) {
+                { "add.txt", 1 }, { "update.txt", 3 }, { "remove.txt", 0 }, { "shrink.txt", 6 },
+                { "stable.txt", 7 }, { "new.txt", 8 }, { "drop.txt", 0 }, { "replace.txt", 11 }
+            };
+            byte[] body = Encoding.ASCII.GetBytes("after!\n");
+            Check(Directory.GetFileSystemEntries(root).Length == files.Count, "Wrong replay file count");
+            foreach (var pair in files)
+            {
+                string path = Path.Combine(root, pair.Key);
+                Check(File.ReadAllBytes(path).SequenceEqual(body), "Unexpected contents " + path);
+                var attributes = new List<Attribute> { new Attribute("USER.NOTE", "keep") };
+                int seed = pair.Value;
+                int length = seed == 0 ? 0 : seed == 6 ? 17 : 3072;
+                var value = new Attribute("USER.SPAN", Enumerable.Range(0, length)
+                    .Select(i => (byte)((seed + 29 * i) & 255)).ToArray());
+                if (length != 0) attributes.Add(value);
+                CheckScans(path, attributes.ToArray());
+                using (SafeFileHandle file = OpenEa(path))
+                    CheckAttributes(path, Query(file, path, Success, names: new[] { "user.span" }), value);
+                CheckWriteDenied(path);
+                CheckCopy(root, pair.Key, body, attributes.ToArray());
             }
         }
 
@@ -345,11 +378,16 @@ namespace F2FSwinTests
             CheckEmpty(Path.Combine(root, "plain.txt"));
             CheckWriteDenied(Path.Combine(root, "inline.txt"));
             CheckRegularContents(root);
-            CheckCopy(root, mixed);
+            CheckCopy(root, "mixed.txt", Encoding.ASCII.GetBytes("F2FS xattr 7.3.8: mixed.txt\n"), mixed);
         }
     }
 }
 '@
+}
+if ($EaReplay) {
+    [F2FSwinTests.Xattr]::VerifyReplay($mount.Root)
+    "PASS $block bytes, 8 files, 14 EAs, NTFS copies, FILE_WRITE_EA denied, write denial $($mount.WriteOpenDeniedWin32)."
+    return
 }
 [F2FSwinTests.Xattr]::Verify($mount.Root)
 'PASS F2FS extended attributes, inline and external values, named and resumed queries, copy to NTFS and write denial.'
