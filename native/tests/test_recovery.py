@@ -135,6 +135,15 @@ def check_invalid(dll, raw, first):
         image.flip((first + 1) * BLOCK_SIZE + offset)
         with opened(dll, image, BAD):
             pass
+    # The superblock requires a CRC. Neither a missing extra area nor
+    # an extra area ending just before the CRC may disable that check.
+    assert u32(raw, 1024 + 2180) & 0x20
+    for field, value in ((3, bytes([raw[first * BLOCK_SIZE + 3] & ~0x20])),
+                         (360, struct.pack("<H", 8))):
+        image = Image(raw)
+        image.mutate(first * BLOCK_SIZE + field, value)
+        with opened(dll, image, UNSUPPORTED):
+            pass
     bad_leaf = Image(raw)
     bad_leaf.mutate((first + 4) * BLOCK_SIZE + 167 * 4, struct.pack("<I", u32(page(raw, first + 1), 396)))
     with opened(dll, bad_leaf, BAD):

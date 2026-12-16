@@ -327,15 +327,21 @@ static int check_data_owner(F2_VOLUME *v, uint32_t address, uint32_t nid, uint32
     return F2_OK;
 }
 
-static int parse_super(F2_VOLUME *v, const uint8_t *s, uint32_t copy_offset)
+static int check_super_header(const uint8_t *s)
 {
     if (le32(s) != SUPER_MAGIC)
         return F2_NOT_F2FS;
-
-    uint32_t features = le32(s + 2180);
-    if ((features & 0x0800u) != 0 &&
+    if ((le32(s + 2180) & 0x0800u) != 0 &&
         (le32(s + 32) != SUPER_CRC || crc32(SUPER_MAGIC, s, SUPER_CRC) != le32(s + SUPER_CRC)))
         return F2_BAD;
+    return F2_OK;
+}
+
+static int parse_super(F2_VOLUME *v, const uint8_t *s, uint32_t copy_offset)
+{
+    int status = check_super_header(s);
+    if (status != F2_OK) return status;
+    uint32_t features = le32(s + 2180);
     /* Unknown extensions, zoned storage and multiple devices can change
      * the mapping and summary geometry supported below. */
     uint32_t bits = le32(s + 16);
@@ -644,6 +650,7 @@ int f2_mount(F2_VOLUME *v, F2_READ_BLOCK read_block, void *context, uint64_t cap
      * Probe the backup at each supported stride without caching a short page. */
     static const uint32_t offsets[] = {0, F2_BLOCK, F2_MAX_BLOCK};
     int super_error = F2_NOT_F2FS;
+    uint32_t other_super = 0;
     for (unsigned i = 0; i < sizeof(offsets) / sizeof(offsets[0]); ++i) {
         if (offsets[i] + F2_BLOCK > capacity)
             break;
@@ -652,6 +659,7 @@ int f2_mount(F2_VOLUME *v, F2_READ_BLOCK read_block, void *context, uint64_t cap
             status = parse_super(v, v->scratch[CP_OTHER_PAGE] + SUPER_OFFSET, offsets[i]);
         if (status == F2_OK) {
             super_error = F2_OK;
+            other_super = offsets[i] ? 0 : v->block_size / F2_BLOCK;
             break;
         }
         if (super_error == F2_NOT_F2FS || status == F2_UNSUPPORTED)
@@ -683,6 +691,19 @@ int f2_mount(F2_VOLUME *v, F2_READ_BLOCK read_block, void *context, uint64_t cap
     }
     if (status != F2_OK)
         return status;
+    /* A lost feature bit must not turn a checksummed log into an
+     * unchecked one. Only replay without inode CRCs when the other
+     * superblock independently confirms the format and volume ID. */
+    if (v->recovery.count && !(v->features & FEATURE_INODE_CHECKSUM)) {
+        v->scratch_valid &= ~(1u << CP_OTHER_PAGE);
+        status = read_block(context, other_super, v->scratch[CP_OTHER_PAGE]);
+        if (status != F2_OK) return status;
+        const uint8_t *s = v->scratch[CP_OTHER_PAGE] + SUPER_OFFSET;
+        if (check_super_header(s) != F2_OK || le32(s + 2180) != v->features ||
+            le32(s + 16) != (v->block_size == F2_BLOCK ? 12u : 14u) ||
+            memcmp(s + 108, v->uuid, sizeof(v->uuid)))
+            return F2_BAD;
+    }
     status = f2_inode(v, 3, &v->root);
     if (status != F2_OK)
         return status;

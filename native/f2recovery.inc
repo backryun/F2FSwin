@@ -181,9 +181,11 @@ static int scan_log(F2_VOLUME *v, const uint8_t *head, F2_GROW grow)
             ((r->nid == r->ino) != ((r->flags >> 3) == 0)) || is_orphan(v, r->ino))
             return F2_BAD;
         if (r->nid == r->ino) {
-            /* This record can redirect reads to post-checkpoint blocks. */
-            if (!(v->features & FEATURE_INODE_CHECKSUM) || !(p[3] & INODE_FLAG_EXTRA) ||
-                le16(p + INODE_ADDR_START) < 12)
+            /* parse_inode checks the CRC when present. A short inode
+             * must never opt out on a volume that requires it. Without
+             * extra attributes the same bytes can be a data address. */
+            if ((v->features & FEATURE_INODE_CHECKSUM) &&
+                (!(p[3] & INODE_FLAG_EXTRA) || le16(p + INODE_ADDR_START) < 12))
                 return F2_UNSUPPORTED;
             F2_NODE node;
             status = parse_inode(v, r->ino, block, p, 0, &node);
@@ -291,6 +293,20 @@ static int select_xattrs(F2_VOLUME *v, uint32_t *limit, uint32_t first, uint32_t
     return F2_OK;
 }
 
+/* Without an inode CRC, require the old inode to corroborate the
+ * address layout and the stored name. Inline data can become external
+ * without changing the extra attribute or inline xattr reservation. */
+static int same_inode_layout(const F2_VOLUME *v, const uint8_t *old, const uint8_t *p)
+{
+    if ((old[3] ^ p[3]) & (INODE_FLAG_EXTRA | INODE_FLAG_INLINE_XATTR)) return 0;
+    if ((p[3] & INODE_FLAG_EXTRA) && le16(old + INODE_ADDR_START) != le16(p + INODE_ADDR_START))
+        return 0;
+    if ((v->features & FEATURE_FLEX_XATTR) &&
+        le16(old + INODE_ADDR_START + 2) != le16(p + INODE_ADDR_START + 2)) return 0;
+    uint32_t length = le32(old + 88);
+    return length <= 255 && !memcmp(old + 84, p + 84, 8 + length);
+}
+
 /* Sort indices, leaving the log in disk order for replay and verification.
  * Reuse the name index to hold each owner's exclusive commit boundary. */
 static int select_log(F2_VOLUME *v)
@@ -392,6 +408,9 @@ static int select_log(F2_VOLUME *v)
                 if (status != F2_OK) return status;
                 if (crc32(SUPER_MAGIC, v->scratch[CP_OTHER_PAGE], v->block_size) != r->crc ||
                     le32(v->scratch[NODE_PAGE] + 68) != le32(v->scratch[CP_OTHER_PAGE] + 68))
+                    return F2_BAD;
+                if (!(v->features & FEATURE_INODE_CHECKSUM) &&
+                    !same_inode_layout(v, v->scratch[NODE_PAGE], v->scratch[CP_OTHER_PAGE]))
                     return F2_BAD;
                 /* Never silently drop an indirect subtree that is still
                  * part of the checkpoint or reinterpret its slot layout. */
@@ -618,6 +637,8 @@ static int validate_log_node(F2_VOLUME *v, F2_LOG_NODE *r, RUN_BUILDER *builder,
     if (offset == XATTR_NODE_OFFSET) return F2_OK;
     uint32_t count = inode.addresses;
     uint64_t first = 0;
+    uint32_t blocks = 1 + !!inode.xattr_nid;
+    int has_roots = 0;
     if (!offset) {
         if (r->block != inode.block) return F2_BAD;
         const uint8_t *ids = p + INODE_NIDS(v);
@@ -625,6 +646,8 @@ static int validate_log_node(F2_VOLUME *v, F2_LOG_NODE *r, RUN_BUILDER *builder,
         for (unsigned i = 0; i < 5; ++i) {
             uint32_t nid = le32(ids + 4 * i);
             if (!nid) continue;
+            has_roots = 1;
+            ++blocks;
             if (inode.inline_data) return F2_BAD;
             for (unsigned j = 0; j < i; ++j)
                 if (le32(ids + 4 * j) == nid) return F2_BAD;
@@ -639,7 +662,7 @@ static int validate_log_node(F2_VOLUME *v, F2_LOG_NODE *r, RUN_BUILDER *builder,
             status = map_node(v, nid, inode.ino, roots[i], NODE_PAGE, &addr, NULL);
             if (status != F2_OK) return status;
         }
-        if (inode.inline_data) return F2_OK;
+        if (inode.inline_data) count = 0;
         p += inode.data_start;
     } else {
         LOG_PATH leaf = {0};
@@ -656,10 +679,18 @@ static int validate_log_node(F2_VOLUME *v, F2_LOG_NODE *r, RUN_BUILDER *builder,
     }
     for (uint32_t i = 0; i < count; ++i) {
         uint32_t address = le32(p + 4 * i);
+        if (address) ++blocks;
         if (address && (first + i) * v->block_size >= inode.size)
             return F2_UNSUPPORTED;
         status = claim_log_data(v, r, address, i, builder);
         if (status != F2_OK) return status;
+    }
+    /* For a file contained in the inode, every allocated block is
+     * accounted for. With child nodes we only know a lower bound. */
+    if (!offset && !(v->features & FEATURE_INODE_CHECKSUM)) {
+        uint64_t allocated = le64(v->scratch[INODE_PAGE] + 24);
+        if (allocated < blocks || allocated > v->main_end - v->main_blk ||
+            (!has_roots && allocated != blocks)) return F2_BAD;
     }
     return F2_OK;
 }

@@ -23,6 +23,7 @@ param(
     [Parameter(ParameterSetName='Dirs')][ValidateSet('Small','Wide','Conflict')][string]$Dirs,
     [Parameter(ParameterSetName='Fold')][ValidateSet('Small','Wide','Conflict')][string]$Fold,
     [Parameter(ParameterSetName='EaReplay')][ValidateSet('Small','Wide','Conflict')][string]$EaReplay,
+    [Parameter(ParameterSetName='NoInodeCrc')][ValidateSet('Small','Wide','Conflict')][string]$NoInodeCrc,
     [Parameter(ParameterSetName='ReplayConflict')][switch]$ReplayConflict,
     [Parameter(ParameterSetName='Links')][switch]$Links,
     [Parameter(ParameterSetName='Lookup')][switch]$Lookup,
@@ -95,6 +96,26 @@ if ($Bulk) {
     $diskBytes = 270950400L
     $partitionBytes = 256MB
     $writeProbe = 'keep.txt'
+} elseif ($NoInodeCrc) {
+    $diskBytes = 270950400L
+    $partitionBytes = 256MB
+    switch ($NoInodeCrc) {
+        'Small' {
+            $diskId = [guid]'96f25edd-3a9c-400d-9510-fc2bdf4f3f29'
+            $partId = [guid]'16b3692f-63e1-4c9b-8e70-b42edad6999b'
+        }
+        'Wide' {
+            $diskId = [guid]'6fe160ce-54eb-46f9-bad1-1882e125713f'
+            $partId = [guid]'b3635fea-aaa4-4f42-9888-76c4316d726b'
+            $diskBytes = 539320320L
+            $partitionBytes = 512MB
+        }
+        'Conflict' {
+            $diskId = [guid]'e752517c-a846-465d-a6ab-984289eb3c6a'
+            $partId = [guid]'dbc0fa01-b20a-488a-91a1-823272fc7bb9'
+        }
+    }
+    $writeProbe = 'grow.bin'
 } elseif ($EaReplay) {
     $diskBytes = 270950400L
     $partitionBytes = 256MB
@@ -324,7 +345,7 @@ if ([guid]$check.Guid -ne [guid]$part.Guid -or $check.DiskNumber -ne $part.DiskN
 $drive = [IO.DriveInfo]::new($root)
 if ($ReplayConflict -or $Readonly16 -eq 'Conflict' -or $Orphans -eq 'Conflict' -or
     $Fsync -eq 'BadCrc' -or $Claims -eq 'Conflict' -or $Dirs -eq 'Conflict' -or
-    $Fold -eq 'Conflict' -or $EaReplay -eq 'Conflict') {
+    $Fold -eq 'Conflict' -or $EaReplay -eq 'Conflict' -or $NoInodeCrc -eq 'Conflict') {
     # Probe the filesystem after identifying the test partition. A missing
     # drive or a stopped service must never count as a rejected mount.
     if (!('F2RejectedMountProbe' -as [type])) {
@@ -345,7 +366,8 @@ public static class F2RejectedMountProbe {
     foreach ($attempt in 1,2) {
         $code = [F2RejectedMountProbe]::Probe($root)
         $expected = if ($Fold -eq 'Conflict') { 50 } # ERROR_NOT_SUPPORTED
-                    elseif ($Claims -eq 'Conflict' -or $Dirs -eq 'Conflict' -or $EaReplay -eq 'Conflict') { 1393 }
+                    elseif ($Claims -eq 'Conflict' -or $Dirs -eq 'Conflict' -or
+                            $EaReplay -eq 'Conflict' -or $NoInodeCrc -eq 'Conflict') { 1393 }
                     else { 1005,1393 }
         if ($code -notin $expected) {
             throw "Unexpected mount result $code"

@@ -82,9 +82,19 @@ exercise both block sizes with an fsync after the checkpoint.
 Replay supports ordinary single-link files with inline data, sparse holes
 and direct, indirect or double-indirect addressing. A logged leaf can
 fill a missing branch in memory. Existing branches must still identify
-the same leaf. Inode records require checksums. A committed name can
+the same leaf. A committed name can
 replace a deleted single-link regular file in the same directory when
 its checkpoint inode confirms the old name and parent.
+
+On volumes with `inode_checksum`, every logged inode must contain a
+valid checksum. [Volumes without inode checksums](../tests/fixtures/noic-7.3.8.txt)
+still require a matching checkpoint version and CRC for replay. Both
+superblocks must agree on the feature flags, block size and UUID. For
+an existing file the stored parent, name, generation and attribute
+layout must match the checkpoint. For logged inodes the driver counts
+the blocks it can see directly. This is a lower bound when there are
+child nodes. A CRC calculated at mount detects subsequent changes to a
+log page, but cannot establish that its original contents were intact.
 
 The warm-node chain may enter an empty segment at a segment boundary.
 New data blocks must be in a current sequential segment's unused suffix

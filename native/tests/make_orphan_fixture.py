@@ -2,7 +2,7 @@
 """Create a Linux 7.3.8 crash image and compare two independent boots.
 
 Use a fresh base image and a static Linux helper for each guest.
-See tests/fixtures/{orphans,fsync,claims,dirs,fold,ea}-7.3.8.txt.
+See tests/fixtures/{orphans,fsync,claims,dirs,fold,ea,noic}-7.3.8.txt.
 """
 
 import argparse
@@ -83,8 +83,8 @@ def generate(args):
         raise ValueError("Unexpected F2FS block size")
     block = 1 << bits
     wide = block == 16384
-    staged = args.dirs or args.fold or args.ea
-    label = ("EA" if args.ea else "FOLD" if args.fold else "DIRS" if args.dirs
+    staged = args.dirs or args.fold or args.ea or args.noic
+    label = ("NOIC" if args.noic else "EA" if args.ea else "FOLD" if args.fold else "DIRS" if args.dirs
              else "CLAIMS" if args.claims else "FSYNC" if args.long_fsync else "ORPHAN")
     size = (512 if (args.claims or staged) and wide else 256) << 20
     if (args.base.stat().st_size != size or
@@ -159,7 +159,8 @@ echo READ-COMPLETE
 $bb poweroff -f
 """, readonly, {"long": (EXEC, args.helper.read_bytes())} if staged else None)
         if staged:
-            marker = (f"Verified {stage} xattrs" if args.ea else "Verified folded names"
+            marker = (f"Verified {stage} noic files" if args.noic else
+                      f"Verified {stage} xattrs" if args.ea else "Verified folded names"
                       if args.fold else f"Verified {10002 if readonly else 10005} files")
             if "READ-COMPLETE" not in log or digest(image) != original or marker not in log:
                 raise RuntimeError(f"Unexpected {stage} result in {work}")
@@ -189,6 +190,7 @@ if __name__ == "__main__":
     mode.add_argument("--dirs", action="store_true", help="Use the dir_replay.c helper")
     mode.add_argument("--fold", action="store_true", help="Use the fold_replay.c helper")
     mode.add_argument("--ea", action="store_true", help="Use the ea_replay.c helper")
+    mode.add_argument("--noic", action="store_true", help="Use the noic_replay.c helper")
     for option in ("qemu", "share", "runtime", "base", "helper", "work"):
         parser.add_argument("--" + option, type=Path, required=True)
     generate(parser.parse_args())

@@ -352,6 +352,36 @@ RECOVERY = DiskLayout(
     UUID("01a276df-ca6c-74b9-89b0-2bc6323681a7"),
     GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
 )
+NOIC4 = DiskLayout(
+    "noic-4096-7.3.8",
+    Fixture(FIXTURES / "noic-4096-7.3.8.img.xz",
+            "74018bd26bb6f666c0238b72c6879fa5cce3724dec032139624160b956618af2",
+            "F2FS No Inode CRC 4K"),
+    UUID("96f25edd-3a9c-400d-9510-fc2bdf4f3f29"),
+    UUID("16b3692f-63e1-4c9b-8e70-b42edad6999b"),
+    UUID("4da92ab9-672f-4550-9529-32e847fc8feb"),
+    GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
+)
+NOIC16 = DiskLayout(
+    "noic-16384-7.3.8",
+    Fixture(FIXTURES / "noic-16384-7.3.8.img.xz",
+            "755a44dfaf60c5201a997ebfd1c6fa2390e9eae23d517e99ad10185ffa97b135",
+            "F2FS No Inode CRC 16K"),
+    UUID("6fe160ce-54eb-46f9-bad1-1882e125713f"),
+    UUID("b3635fea-aaa4-4f42-9888-76c4316d726b"),
+    UUID("d8ce6ce6-11c2-4f06-9061-2a5a1686180a"),
+    GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
+)
+NOIC_CONFLICT = DiskLayout(
+    "noic-conflict",
+    Fixture(NOIC4.fixture.path,
+            "53c6e7ef530a81a8755feb68c70cfb0b45797a11adb1cf7a47a4e4227aad54bc",
+            "F2FS No Inode CRC Conflict"),
+    UUID("e752517c-a846-465d-a6ab-984289eb3c6a"),
+    UUID("dbc0fa01-b20a-488a-91a1-823272fc7bb9"),
+    UUID("bc3fc8b0-0592-43c9-ba7c-4ca514422579"),
+    GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
+)
 EA4 = DiskLayout(
     "ea-4096-7.3.8",
     Fixture(FIXTURES / "ea-4096-7.3.8.img.xz",
@@ -601,6 +631,14 @@ def write_disk(path, layout=READ_ONLY):
                 disk.write(block)
                 remaining -= len(block)
             validate(not source.read(1), "fixture length")
+        if layout == NOIC_CONFLICT:
+            # The logged grow.bin inode now has a different generation.
+            validate(original.hexdigest() == NOIC4.fixture.sha256, "inode source SHA-256")
+            location = PARTITION_OFFSET + 4611 * 4096 + 68
+            generation = read_at(disk, location, 4)
+            validate(generation == read_at(disk, location - 2 * 4096, 4), "checkpoint generation")
+            disk.seek(location)
+            disk.write(bytes([generation[0] ^ 1]))
         if layout == EA_CONFLICT:
             # The replacement xattr node now claims to belong to stable.txt.
             validate(original.hexdigest() == EA4.fixture.sha256, "xattr source SHA-256")
@@ -829,6 +867,12 @@ def main():
                          help="16K multi-block orphan checkpoint")
     options.add_argument("--orphans-conflict", dest="layout", action="store_const", const=ORPHANS_CONFLICT,
                          help="duplicate orphan across checkpoint blocks")
+    options.add_argument("--noic4", dest="layout", action="store_const", const=NOIC4,
+                         help="4K replay without extra inode attributes")
+    options.add_argument("--noic16", dest="layout", action="store_const", const=NOIC16,
+                         help="16K replay without inode checksums")
+    options.add_argument("--noic-conflict", dest="layout", action="store_const", const=NOIC_CONFLICT,
+                         help="mismatched generation on a logged inode")
     options.add_argument("--ea4", dest="layout", action="store_const", const=EA4,
                          help="4K external xattr replay")
     options.add_argument("--ea16", dest="layout", action="store_const", const=EA16,
@@ -896,11 +940,12 @@ def main():
     parser.set_defaults(layout=READ_ONLY)
     args = parser.parse_args()
     layout = args.layout
-    if layout in (CLAIMS16, DIRS16, FOLD16, EA16):
+    if layout in (CLAIMS16, DIRS16, FOLD16, EA16, NOIC16):
         configure_geometry(512 * MIB, 63)
     elif layout in (PACKED_SSA, PLAIN_SSA, WIDE, COMBINED, READONLY16, READONLY16_PACKED,
                     READONLY16_CONFLICT, ORPHANS4, ORPHANS16, ORPHANS_CONFLICT, FSYNC4, FSYNC16, FSYNC_BAD,
-                    CLAIMS4, CLAIMS_CONFLICT, DIRS4, DIRS_CONFLICT, FOLD4, FOLD_CONFLICT, EA4, EA_CONFLICT):
+                    CLAIMS4, CLAIMS_CONFLICT, DIRS4, DIRS_CONFLICT, FOLD4, FOLD_CONFLICT, EA4, EA_CONFLICT,
+                    NOIC4, NOIC_CONFLICT):
         # The larger fixtures require 63 sectors per track under the VHD CHS rules.
         configure_geometry(256 * MIB, 63)
     else:

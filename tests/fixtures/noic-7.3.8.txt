@@ -1,0 +1,56 @@
+SPDX-License-Identifier: GPL-3.0-only
+
+Fsync recovery without inode checksums on Linux 7.3.8
+
+Block  Image    Guest kernel              Features  Label
+4096   256 MiB  7.3.8-0-virt x86_64       0x0000    NOIC-4096
+16384  512 MiB  7.3.8+deb14-arm64-16k     0x0948    NOIC-16384
+
+Both images use 512-byte sectors and 512 blocks per segment. Checkpoint
+1024 has flags 0x44 (compact summaries and CRC recovery). At syncfs,
+tiny.txt contains "before" and LF, grow.bin contains "start" and LF,
+and new.bin does not exist. The next three fsync calls leave four
+warm-node records before the guest resets without unmounting.
+
+Block  NID  Inode  Result
+4610   4    4      tiny.txt contains "after!" and LF inline.
+4611   5    5      grow.bin keeps its prefix and adds "end" and LF at 2*b.
+4612   6    6      new.bin gets a directory entry and a direct node.
+4613   7    6      "new" and LF at (b/4 + 1)*b in new.bin.
+
+All gaps read as zeroes. The last write in each file ends at EOF.
+In the 4096-byte image, byte offset 368 in block 4611 stores the
+address 5635 for logical block 2. On the 16384-byte image this offset
+lies in the 36-byte extra area and has no checksum. The Hyper-V
+conflict test toggles bit 0 of the generation at byte 68 of block 4611
+in a private copy of the 4096-byte image.
+
+SHA-256 of uncompressed reset images
+
+74018bd26bb6f666c0238b72c6879fa5cce3724dec032139624160b956618af2  noic-4096-7.3.8.img
+755a44dfaf60c5201a997ebfd1c6fa2390e9eae23d517e99ad10185ffa97b135  noic-16384-7.3.8.img
+
+Reproduction
+
+Use the QEMU runtimes described in orphans-7.3.8.txt and f2fs-tools
+1.17.0. Compile native/tests/noic_replay.c as a static Linux executable
+for each architecture. Prepare fresh regular files in an empty directory.
+
+  truncate -s 256M base-4096.img
+  mkfs.f2fs -f -t 0 -b 4096 -l NOIC-4096 base-4096.img
+  truncate -s 512M base-16384.img
+  mkfs.f2fs -f -t 0 -b 16384 -l NOIC-16384 \
+    -O extra_attr,sb_checksum,inode_crtime,flexible_inline_xattr base-16384.img
+
+Set b, qemu_system, qemu_share, runtime and helper for each guest.
+From the repository root, supply paths to the base file and a fresh
+work directory.
+
+  uv run --no-sync -- python -I native/tests/make_orphan_fixture.py \
+    --noic --base "base-$b.img" --qemu "$qemu_system" \
+    --share "$qemu_share" --runtime "$runtime" --helper "$helper" \
+    --work "noic-$b"
+
+Linux verifies all bytes at the checkpoint with ro,norecovery and
+again on a separate copy after writable recovery. UUIDs, timestamps
+and inode generation numbers vary between runs.
