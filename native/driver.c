@@ -137,14 +137,26 @@ static NTSTATUS ReadFileData(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION 
     uint32_t received = 0;
     /* Leave an outstanding lower-device read alone until its completion
      * routine releases our bounce buffer. Poll between logical blocks. */
-    int rc;
-    if (c->Fcb->Node.verity)
-        rc = f2_read_verified(&v->Fs, &c->Fcb->Node, c->Fcb->Verity, (uint64_t)offset,
-                              out->Data, out->Length, &received, &irp->Cancel);
-    else
-        rc = f2_read_cancellable(&v->Fs, &c->Fcb->Node, (uint64_t)offset,
-                                 out->Data, out->Length, &received, &irp->Cancel);
-    if (rc != F2_OK) return F2Status(v, rc);
+    NTSTATUS status;
+    if (F2TryPrivateRead(v, &c->Fcb->Node, (uint64_t)offset, out->Data, out->Length,
+                         &received, irp, &status)) {
+        /* Gate was dropped. Check the live open before publishing bytes,
+         * updating its position, or retrying on a verification request. */
+        if (v->Dismounted || v->DismountPending || v->Removing) return STATUS_VOLUME_DISMOUNTED;
+        if (sp->FileObject->FsContext2 != c || c->Cleaned) return STATUS_FILE_CLOSED;
+        if (irp->Cancel) return STATUS_CANCELLED;
+        if (!NT_SUCCESS(status)) return status;
+        if (FlagOn(v->Vpb->RealDevice->Flags, DO_VERIFY_VOLUME)) return STATUS_VERIFY_REQUIRED;
+    } else {
+        int rc;
+        if (c->Fcb->Node.verity)
+            rc = f2_read_verified(&v->Fs, &c->Fcb->Node, c->Fcb->Verity, (uint64_t)offset,
+                                  out->Data, out->Length, &received, &irp->Cancel);
+        else
+            rc = f2_read_cancellable(&v->Fs, &c->Fcb->Node, (uint64_t)offset,
+                                     out->Data, out->Length, &received, &irp->Cancel);
+        if (rc != F2_OK) return F2Status(v, rc);
+    }
     if (irp->Cancel) return STATUS_CANCELLED;
     if (paging && received < out->Length)
         RtlZeroMemory((PUCHAR)out->Data + received, out->Length - received);
@@ -281,7 +293,11 @@ static NTSTATUS Pnp(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp, PULONG_PTR writt
     }
     if (minor == IRP_MN_CANCEL_REMOVE_DEVICE) v->Removing = FALSE;
     BOOLEAN removing = (BOOLEAN)(minor == IRP_MN_REMOVE_DEVICE || minor == IRP_MN_SURPRISE_REMOVAL);
-    if (removing) v->Removing = TRUE;
+    if (removing) {
+        v->Removing = TRUE;
+        /* No lower read may still be in flight when removal is forwarded. */
+        F2DrainReads(v);
+    }
     NTSTATUS status = STATUS_IO_DEVICE_ERROR;
     if (IoForwardIrpSynchronously(v->Target, irp)) {
         status = irp->IoStatus.Status;

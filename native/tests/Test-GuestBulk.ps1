@@ -4,7 +4,7 @@
 param(
     [Parameter(Mandatory)][guid]$VMId,
     [Parameter(Mandatory)][string]$Manifest,
-    [Parameter(Mandatory)][ValidateSet('Copy','Concurrent')][string]$Phase,
+    [Parameter(Mandatory)][ValidateSet('Copy','Concurrent','Browse')][string]$Phase,
     [string]$Letter = 'T',
     [ValidateRange(2,16)][int]$Workers = 8,
     [ValidateRange(4,128)][int]$ReadsPerWorker = 16,
@@ -60,6 +60,53 @@ namespace F2FSwinTests
                 File.Copy(source, destination, false);
                 return clock.Elapsed.TotalSeconds;
             });
+        }
+
+        // Measure synchronous filesystem calls made while the copy is active.
+        // Exclude any sample that overlaps completion, and the sleep between probes.
+        private static void Probe(string root, string sidecar, byte[] buffer, out double list, out double read)
+        {
+            var clock = Stopwatch.StartNew();
+            string[] names = Directory.GetFiles(root);
+            list = clock.Elapsed.TotalMilliseconds;
+            if (Array.IndexOf(names, sidecar) < 0) throw new IOException("Missing sidecar in directory.");
+            clock.Restart();
+            using (FileStream file = File.OpenRead(sidecar))
+            {
+                if (file.Read(buffer, 0, buffer.Length) != buffer.Length)
+                    throw new EndOfStreamException(sidecar);
+            }
+            read = clock.Elapsed.TotalMilliseconds;
+        }
+
+        public static double[][] Browse(string root, string sidecar, string source, string destination)
+        {
+            var buffer = new byte[4096];
+            var dirs = new System.Collections.Generic.List<double>();
+            var reads = new System.Collections.Generic.List<double>();
+            double list, read;
+            Probe(root, sidecar, buffer, out list, out read);
+            byte[] expected = (byte[])buffer.Clone();
+            var copy = Copy(source, destination);
+            try
+            {
+                while (!copy.IsCompleted && !File.Exists(destination)) Thread.Sleep(1);
+                while (!copy.IsCompleted)
+                {
+                    Probe(root, sidecar, buffer, out list, out read);
+                    if (copy.IsCompleted) break;
+                    for (int i = 0; i < buffer.Length; ++i)
+                        if (expected[i] != buffer[i]) throw new IOException("Sidecar changed during copy.");
+                    dirs.Add(list);
+                    reads.Add(read);
+                    Thread.Sleep(20);
+                }
+            }
+            finally { copy.GetAwaiter().GetResult(); }
+            if (dirs.Count < 20) throw new IOException("Too few overlapping probes.");
+            dirs.Sort();
+            reads.Sort();
+            return new double[][] { new double[] { copy.Result }, dirs.ToArray(), reads.ToArray() };
         }
 
         public sealed class ReadReport
@@ -246,7 +293,7 @@ namespace F2FSwinTests
 '@
 }
 
-if ($Phase -eq 'Copy') {
+if ($Phase -in 'Copy','Browse') {
     $lab = Get-Item -LiteralPath (Join-Path $env:ProgramFiles 'F2FSwinLab')
     if (!$lab.PSIsContainer -or ($lab.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
         throw 'Unexpected lab directory.'
@@ -263,12 +310,27 @@ if ($Phase -eq 'Copy') {
 
     function Test-BulkCopy([string]$SourcePath, [string]$Destination) {
         Write-Host ('Copying {0:N0} bytes from {1} to NTFS.' -f $expectedSizes['bulk.bin'], $SourcePath)
-        $copy = [F2FSwinTests.Bulk]::Copy($SourcePath, $Destination)
-        $wait = [Diagnostics.Stopwatch]::StartNew()
-        while (!$copy.Wait(10000)) {
-            Write-Host ('Copy in progress, {0:N0} seconds elapsed.' -f $wait.Elapsed.TotalSeconds)
+        if ($Phase -eq 'Browse') {
+            $samples = [F2FSwinTests.Bulk]::Browse($mount.Root, $sidecarPath, $SourcePath, $Destination)
+            $copySeconds = $samples[0][0]
+            foreach ($i in 1,2) {
+                $values = $samples[$i]
+                $count = $values.Length
+                $metric = @('List', 'Open+4KiB')[$i - 1]
+                '{0} n={1} p50={2:F3} ms p95={3:F3} ms max={4:F3} ms' -f $metric, $count,
+                    $values[[math]::Ceiling($count * 0.50) - 1], $values[[math]::Ceiling($count * 0.95) - 1], $values[-1]
+            }
+            if ((Get-FileHash -LiteralPath $sidecarPath).Hash -ne $expected.files.'sidecar.bin'.sha256) {
+                throw 'Sidecar SHA-256 mismatch.'
+            }
+        } else {
+            $copy = [F2FSwinTests.Bulk]::Copy($SourcePath, $Destination)
+            $wait = [Diagnostics.Stopwatch]::StartNew()
+            while (!$copy.Wait(10000)) {
+                Write-Host ('Copy in progress, {0:N0} seconds elapsed.' -f $wait.Elapsed.TotalSeconds)
+            }
+            $copySeconds = $copy.GetAwaiter().GetResult()
         }
-        $copySeconds = $copy.GetAwaiter().GetResult()
         $length = [IO.FileInfo]::new($Destination).Length
         if ($length -ne $expectedSizes['bulk.bin']) { throw "Copied length mismatch ($length bytes)." }
         Write-Host ('Copy finished in {0:N2}s. Checking destination SHA-256.' -f $copySeconds)

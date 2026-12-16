@@ -45,12 +45,20 @@ typedef struct _F2_CCB {
     ACCESS_MASK Access;
 } F2_CCB;
 
+typedef struct {
+    PVOID Bounce;
+    ULONG BounceBlocks;
+    NTSTATUS Status;
+} F2_BLOCK_IO;
+
+#define F2_MAX_READERS 8u
 typedef struct _F2_VCB {
     PDEVICE_OBJECT Target;
     FILE_FS_SECTOR_SIZE_INFORMATION Sectors;
     PVPB Vpb;
-    PVOID Bounce;
-    ULONG BounceBlocks;
+    F2_BLOCK_IO Io;
+    EX_RUNDOWN_REF Reads;
+    struct _F2_READER *Readers[F2_MAX_READERS];
     struct { PUCHAR Data; ULONG Bytes; } Workspace[F2_WORK_COUNT];
     ERESOURCE Gate;
     LIST_ENTRY Files;
@@ -62,7 +70,6 @@ typedef struct _F2_VCB {
     BOOLEAN Dismounted;
     BOOLEAN Removing;
     PFILE_OBJECT LockOwner;
-    NTSTATUS IoStatus;
     EX_RUNDOWN_REF Lifetime;
     PIO_WORKITEM RetireWork;
     KTIMER RetireTimer;
@@ -78,9 +85,12 @@ typedef struct _F2_VCB {
     F2_VOLUME Fs;
 } F2_VCB;
 
-/* Dispatch serializes file operations using Vcb->Gate. Mount is private,
- * teardown is deferred. Use only the supplied mapped buffers for output. */
+/* Gate owns dispatch state. Private readers drop it only after pinning
+ * the mount snapshot, and release their pins before reacquiring Gate. */
 NTSTATUS F2Status(F2_VCB *v, int code);
+VOID F2DrainReads(F2_VCB *v);
+BOOLEAN F2TryPrivateRead(F2_VCB *v, const F2_NODE *node, uint64_t offset, PUCHAR out,
+                         uint32_t length, uint32_t *done, PIRP irp, NTSTATUS *status);
 VOID F2Trace(F2_VCB *v, PCWSTR action, F2_CCB *c, ULONG detail);
 NTSTATUS F2Mount(PDRIVER_OBJECT driver, PIO_STACK_LOCATION stack);
 NTSTATUS F2GetSectors(PDEVICE_OBJECT target, PFILE_FS_SECTOR_SIZE_INFORMATION result);

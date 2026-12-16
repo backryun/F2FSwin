@@ -5,7 +5,7 @@
 
 /* MountVolume supplies the storage stack below the file system. Never issue
  * reads through the file system's own device or via a user-provided path. */
-NTSTATUS F2Status(F2_VCB *v, int code)
+static NTSTATUS ReadStatus(const F2_BLOCK_IO *io, int code)
 {
     switch (code) {
     case F2_OK: return STATUS_SUCCESS;
@@ -16,9 +16,14 @@ NTSTATUS F2Status(F2_VCB *v, int code)
     case F2_NO_MEMORY: return STATUS_INSUFFICIENT_RESOURCES;
     case F2_INTEGRITY: return STATUS_CRC_ERROR;
     case F2_HASH_ERROR: return STATUS_UNSUCCESSFUL;
-    case F2_IO: return NT_SUCCESS(v->IoStatus) ? STATUS_IO_DEVICE_ERROR : v->IoStatus;
+    case F2_IO: return NT_SUCCESS(io->Status) ? STATUS_IO_DEVICE_ERROR : io->Status;
     default: return STATUS_FILE_CORRUPT_ERROR;
     }
+}
+
+NTSTATUS F2Status(F2_VCB *v, int code)
+{
+    return ReadStatus(&v->Io, code);
 }
 
 static NTSTATUS LengthOfDevice(PDEVICE_OBJECT target, PULONGLONG capacity)
@@ -54,42 +59,40 @@ static NTSTATUS BlockComplete(PDEVICE_OBJECT device, PIRP irp, PVOID context)
     return STATUS_MORE_PROCESSING_REQUIRED;
 }
 
-/* The page-aligned, nonpaged bounce buffer and parser cache are protected by
- * Gate, or private to the mounting thread. The completion routine does not
- * need that lock. The storage class driver splits transfers that exceed
- * the hardware adapter's limits. */
-static int ReadBlocks(void *context, uint64_t block, uint32_t count, uint8_t *out)
+/* The caller exclusively owns io until completion. Target and Capacity
+ * are constant for the life of the mount. */
+static int TransferBlocks(const F2_VCB *v, F2_BLOCK_IO *io, BOOLEAN verifying,
+                          uint64_t block, uint32_t count, uint8_t *out)
 {
-    F2_VCB *v = context;
     const ULONGLONG units = v->Capacity / F2_BLOCK;
     if (!count || count > F2_MAX_READ_BLOCKS || block >= units || count > units - block) {
-        v->IoStatus = STATUS_DISK_CORRUPT_ERROR;
+        io->Status = STATUS_DISK_CORRUPT_ERROR;
         return F2_IO;
     }
-    if (count > v->BounceBlocks) {
-        v->IoStatus = STATUS_DEVICE_NOT_READY;
+    if (count > io->BounceBlocks) {
+        io->Status = STATUS_DEVICE_NOT_READY;
         return F2_IO;
     }
 
     const LONGLONG offset = (LONGLONG)block * F2_BLOCK;
     const ULONG bytes = count * F2_BLOCK;
     PDEVICE_OBJECT target = v->Target;
-    v->IoStatus = STATUS_INSUFFICIENT_RESOURCES;
+    io->Status = STATUS_INSUFFICIENT_RESOURCES;
     PIRP request = IoAllocateIrp(target->StackSize, FALSE);
     if (!request) return F2_IO;
     PMDL mdl = NULL;
     if (FlagOn(target->Flags, DO_DIRECT_IO)) {
-        mdl = IoAllocateMdl(v->Bounce, bytes, FALSE, FALSE, request);
+        mdl = IoAllocateMdl(io->Bounce, bytes, FALSE, FALSE, request);
         if (!mdl) {
             IoFreeIrp(request);
             return F2_IO;
         }
         MmBuildMdlForNonPagedPool(mdl);
     } else if (FlagOn(target->Flags, DO_BUFFERED_IO)) {
-        request->AssociatedIrp.SystemBuffer = v->Bounce;
+        request->AssociatedIrp.SystemBuffer = io->Bounce;
         request->Flags |= IRP_BUFFERED_IO;
     }
-    request->UserBuffer = v->Bounce;
+    request->UserBuffer = io->Bounce;
     request->RequestorMode = KernelMode;
     request->Tail.Overlay.Thread = PsGetCurrentThread();
     request->Flags |= IRP_READ_OPERATION | IRP_NOCACHE;
@@ -97,7 +100,7 @@ static int ReadBlocks(void *context, uint64_t block, uint32_t count, uint8_t *ou
     next->MajorFunction = IRP_MJ_READ;
     next->Parameters.Read.ByteOffset.QuadPart = offset;
     next->Parameters.Read.Length = bytes;
-    if (v->Verifying) next->Flags |= SL_OVERRIDE_VERIFY_VOLUME;
+    if (verifying) next->Flags |= SL_OVERRIDE_VERIFY_VOLUME;
     KEVENT event;
     KeInitializeEvent(&event, NotificationEvent, FALSE);
     IoSetCompletionRoutine(request, BlockComplete, &event, TRUE, TRUE, TRUE);
@@ -111,15 +114,120 @@ static int ReadBlocks(void *context, uint64_t block, uint32_t count, uint8_t *ou
         IoFreeMdl(mdl);
     }
     IoFreeIrp(request);
-    v->IoStatus = status;
+    io->Status = status;
     if (!NT_SUCCESS(status)) return F2_IO;
-    RtlCopyMemory(out, v->Bounce, bytes);
+    RtlCopyMemory(out, io->Bounce, bytes);
     return F2_OK;
+}
+
+static int ReadBlocks(void *context, uint64_t block, uint32_t count, uint8_t *out)
+{
+    F2_VCB *v = context;
+    return TransferBlocks(v, &v->Io, v->Verifying, block, count, out);
 }
 
 static int ReadBlock(void *context, uint64_t block, uint8_t *out)
 {
     return ReadBlocks(context, block, 1, out);
+}
+
+/* Pool allocations larger than a page are page aligned. Keep the transfer
+ * area first so that the lower stack can use the same MDL rules as above.
+ * Each reader retains its own validated page cache until media verification. */
+typedef struct _F2_READER {
+    UCHAR Buffer[F2_MAX_READ_BLOCKS * F2_BLOCK];
+    UCHAR Pages[F2_CACHE_PAGES][F2_MAX_BLOCK];
+    F2_VOLUME Fs;
+    F2_BLOCK_IO Io;
+    F2_NODE Node;
+    const F2_VCB *Volume;
+    volatile LONG Busy;
+} F2_READER;
+
+static int PrivateBlocks(void *context, uint64_t block, uint32_t count, uint8_t *out)
+{
+    F2_READER *reader = context;
+    return TransferBlocks(reader->Volume, &reader->Io, FALSE, block, count, out);
+}
+
+static int PrivateBlock(void *context, uint64_t block, uint8_t *out)
+{
+    return PrivateBlocks(context, block, 1, out);
+}
+
+/* Gate protects insertion and removal. Busy lets a reader hand its slot
+ * back before taking Gate, even when a verifier is waiting for the pin. */
+static F2_READER *ClaimReader(F2_VCB *v)
+{
+    for (ULONG i = 0; i < F2_MAX_READERS; ++i) {
+        F2_READER *reader = v->Readers[i];
+        if (reader) {
+            if (InterlockedCompareExchange(&reader->Busy, 1, 0) == 0) return reader;
+            continue;
+        }
+        reader = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*reader), F2_TAG);
+        if (!reader) return NULL;
+        reader->Busy = 1;
+        reader->Volume = v;
+        reader->Io.Bounce = reader->Buffer;
+        reader->Io.BounceBlocks = F2_MAX_READ_BLOCKS;
+        /* Only the immutable recovery arrays are borrowed. Never use the
+         * mount's scratch, decoded data, hash provider or workspace. */
+        F2_VOLUME *fs = &reader->Fs;
+        *fs = v->Fs;
+        fs->context = reader;
+        fs->read_block = PrivateBlock;
+        fs->read_blocks = PrivateBlocks;
+        fs->scratch = reader->Pages;
+        fs->scratch_valid = 0;
+        fs->decoded = NULL;
+        fs->reserve = NULL;
+        fs->decode_zstd = NULL;
+        fs->hash = NULL;
+        v->Readers[i] = reader;
+        return reader;
+    }
+    return NULL;
+}
+
+/* Gate prevents new claims. Do not release or replace the recovery arrays
+ * while a reader can still reference them. Invalidate even on failed verify. */
+VOID F2DrainReads(F2_VCB *v)
+{
+    ExWaitForRundownProtectionRelease(&v->Reads);
+    for (ULONG i = 0; i < F2_MAX_READERS; ++i) {
+        if (v->Readers[i]) {
+            NT_ASSERT(!v->Readers[i]->Busy);
+            ExFreePoolWithTag(v->Readers[i], F2_TAG);
+            v->Readers[i] = NULL;
+        }
+    }
+    ExReInitializeRundownProtection(&v->Reads);
+}
+
+BOOLEAN F2TryPrivateRead(F2_VCB *v, const F2_NODE *node, uint64_t offset, PUCHAR out,
+                         uint32_t length, uint32_t *done, PIRP irp, NTSTATUS *status)
+{
+    if (node->inline_data || node->verity || node->compression || node->cluster_pages ||
+        node->unsupported || length < F2_MAX_READ_BLOCKS * F2_BLOCK ||
+        FlagOn(irp->Flags, IRP_PAGING_IO) || KeGetCurrentIrql() != PASSIVE_LEVEL ||
+        !v->Fs.read_blocks || !ExAcquireRundownProtection(&v->Reads)) return FALSE;
+    F2_READER *reader = ClaimReader(v);
+    if (!reader) {
+        ExReleaseRundownProtection(&v->Reads);
+        return FALSE;
+    }
+    reader->Node = *node;
+    ExReleaseResourceLite(&v->Gate);
+    __try {
+        int rc = f2_read_cancellable(&reader->Fs, &reader->Node, offset, out, length, done, &irp->Cancel);
+        *status = ReadStatus(&reader->Io, rc);
+    } __finally {
+        InterlockedExchange(&reader->Busy, 0);
+        ExReleaseRundownProtection(&v->Reads);
+        ExAcquireResourceExclusiveLite(&v->Gate, TRUE);
+    }
+    return TRUE;
 }
 
 typedef struct {
@@ -263,9 +371,9 @@ static VOID FreeReadBuffers(F2_VCB *v)
     if (v->Scratch) ExFreePoolWithTag(v->Scratch, F2_TAG);
     v->Scratch = NULL;
     v->Fs.scratch = NULL;
-    if (v->Bounce) ExFreePoolWithTag(v->Bounce, F2_TAG);
-    v->Bounce = NULL;
-    v->BounceBlocks = 0;
+    if (v->Io.Bounce) ExFreePoolWithTag(v->Io.Bounce, F2_TAG);
+    v->Io.Bounce = NULL;
+    v->Io.BounceBlocks = 0;
     v->Fs.read_blocks = NULL;
 }
 
@@ -287,11 +395,11 @@ static VOID FreeVolume(_In_ __drv_freesMem(Mem) PDEVICE_OBJECT device)
  * On dismount, ownership of Spare passes to the I/O manager. */
 static NTSTATUS AllocateBuffers(_Inout_ F2_VCB *v)
 {
-    v->Bounce = ExAllocatePool2(POOL_FLAG_NON_PAGED, F2_BLOCK, F2_TAG);
+    v->Io.Bounce = ExAllocatePool2(POOL_FLAG_NON_PAGED, F2_BLOCK, F2_TAG);
     v->Scratch = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*v->Scratch), F2_TAG);
     v->Spare = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(VPB), F2_TAG);
-    if (v->Bounce) v->BounceBlocks = 1;
-    return v->Bounce && v->Scratch && v->Spare ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
+    if (v->Io.Bounce) v->Io.BounceBlocks = 1;
+    return v->Io.Bounce && v->Scratch && v->Spare ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
 }
 
 static VOID EnableReadBatches(F2_VCB *v)
@@ -299,9 +407,9 @@ static VOID EnableReadBatches(F2_VCB *v)
     /* Keep the original block buffer if the larger allocation fails. */
     PVOID bounce = ExAllocatePool2(POOL_FLAG_NON_PAGED, F2_MAX_READ_BLOCKS * F2_BLOCK, F2_TAG);
     if (!bounce) return;
-    ExFreePoolWithTag(v->Bounce, F2_TAG);
-    v->Bounce = bounce;
-    v->BounceBlocks = F2_MAX_READ_BLOCKS;
+    ExFreePoolWithTag(v->Io.Bounce, F2_TAG);
+    v->Io.Bounce = bounce;
+    v->Io.BounceBlocks = F2_MAX_READ_BLOCKS;
     v->Fs.read_blocks = ReadBlocks;
 }
 
@@ -333,6 +441,7 @@ NTSTATUS F2Mount(PDRIVER_OBJECT driver, PIO_STACK_LOCATION stack)
     }
     InitializeListHead(&v->Files);
     ExInitializeRundownProtection(&v->Lifetime);
+    ExInitializeRundownProtection(&v->Reads);
     v->RetireWork = IoAllocateWorkItem(device);
     if (!v->RetireWork) {
         FreeVolume(device);
@@ -395,6 +504,7 @@ NTSTATUS F2Mount(PDRIVER_OBJECT driver, PIO_STACK_LOCATION stack)
 NTSTATUS F2Verify(F2_VCB *v, PVPB vpb)
 {
     if (v->Dismounted || v->Vpb != vpb) return STATUS_WRONG_VOLUME;
+    F2DrainReads(v);
     F2DropLinkIndex(v);
     F2DropNames(v);
     F2_VOLUME *check = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*check), F2_TAG);
@@ -473,6 +583,7 @@ VOID F2Detach(F2_VCB *v)
     if (v->Dismounted) return;
     v->DismountPending = FALSE;
     v->Dismounted = TRUE;
+    F2DrainReads(v);
     FreeReadBuffers(v);
     v->LockOwner = NULL;
     KIRQL saved;

@@ -418,9 +418,30 @@ The [combined tests](tests/test_combined.py) use Linux images with
 Merkle trees uncompressed in both images. A separate in-memory case
 exercises compressed tree blocks.
 
+## Parallel reads
+
+An ordinary file read of at least 128 KiB can run while another thread
+lists a directory or reads another file on the same volume. At
+`PASSIVE_LEVEL` the driver claims one of eight private readers under
+the volume lock and releases the lock for the block reads. Each reader
+has its own inode snapshot, parser cache, I/O status and 128 KiB transfer
+buffer. The driver allocates these readers on demand. They add about
+2.5 MiB of nonpaged memory per volume when all eight have been allocated.
+
+Small requests, inline data, paging I/O, compressed files and fs-verity
+use the original locked path. It also handles requests when all readers
+are busy or the driver cannot allocate a reader.
+
+The recovery arrays are immutable for the lifetime of the mount snapshot.
+Readers hold [rundown protection](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exwaitforrundownprotectionrelease)
+on that snapshot and release it **before** reacquiring the volume lock.
+Verification and removal hold the lock, wait for those readers and discard
+their caches before replacing or freeing the snapshot. On return the
+driver checks the volume and open handle again before publishing a read.
+
 ## Cancellation and dismount
 
-Requests on one volume are serialized. The parser checks for cancellation
+The parser checks for cancellation
 while mapping blocks and before each data transfer. An outstanding read
 must finish before the driver can reuse the buffer. A cancelled request
 reports zero bytes transferred.
@@ -483,7 +504,10 @@ the Windows tests.
 The [bulk test](tests/Test-GuestBulk.ps1) copies a non-sparse file larger
 than 4 GiB to NTFS. With `-Phase Copy -CompareNtfs`, it also times a second
 copy on that NTFS volume. The first copy has just been hashed, so the
-second copy may read cached data. The concurrent test compares a single
+second copy may read cached data. With `-Phase Browse` the test times
+directory listings and opening a second file to read 4 KiB during the
+copy. It reports the median, 95th percentile and maximum for each operation.
+The concurrent test compares a single
 reader with eight independent readers making the same requests on two
 files. The optional [parser test](tests/test_bulk.py) verifies each 1 MiB
 chunk and counts both requests and blocks. Pass `--single-block` to disable
