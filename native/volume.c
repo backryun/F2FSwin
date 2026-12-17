@@ -116,7 +116,7 @@ static int TransferBlocks(const F2_VCB *v, F2_BLOCK_IO *io, BOOLEAN verifying,
     IoFreeIrp(request);
     io->Status = status;
     if (!NT_SUCCESS(status)) return F2_IO;
-    RtlCopyMemory(out, io->Bounce, bytes);
+    if (out != io->Bounce) RtlCopyMemory(out, io->Bounce, bytes);
     return F2_OK;
 }
 

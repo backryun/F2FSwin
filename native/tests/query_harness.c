@@ -207,6 +207,35 @@ int f2_inode(F2_VOLUME *v, uint32_t ino, F2_NODE *out)
     return F2_OK;
 }
 
+static ULONG batchCalls;
+static int batchError;
+static BOOLEAN adjacent;
+
+static int UnusedRead(void *context, uint64_t block, uint32_t count, uint8_t *out)
+{
+    (void)context; (void)block; (void)count; (void)out;
+    Check(FALSE);
+    return F2_IO;
+}
+
+int f2_inode_batch(F2_VOLUME *v, uint32_t ino, uint8_t *buffer, uint32_t units,
+                   F2_STORE_INODE store, void *context)
+{
+    (void)v; (void)buffer; (void)units;
+    ++batchCalls;
+    if (batchError) return batchError;
+    F2_NODE node = {0};
+    node.kind = F2_FILE;
+    node.links = 1;
+    node.ino = ino;
+    store(context, &node, 1);
+    if (adjacent && ino % F2_INODE_GROUP != F2_INODE_GROUP - 1) {
+        ++node.ino;
+        store(context, &node, 1);
+    }
+    return F2_OK;
+}
+
 int f2_readlink(F2_VOLUME *v, const F2_NODE *node, uint8_t *out, uint32_t capacity, uint32_t *done)
 {
     UNREFERENCED_PARAMETER(v);
@@ -858,6 +887,55 @@ static void Indexes(void)
     puts("PASS hash probes, Windows spelling index, 70,000 names, resumed ID scans, I/O retry and cache release.");
 }
 
+static void BatchedListing(void)
+{
+    UNICODE_STRING filtered = RTL_CONSTANT_STRING(L"n0000100?");
+    UNICODE_STRING all = RTL_CONSTANT_STRING(L"*");
+    volume.Fs.read_blocks = UnusedRead;
+    syntheticCount = 100;
+    Handle();
+    Check(RunQ(FileNamesInformation, 0, sizeof(output), NULL) == STATUS_SUCCESS);
+    Handle();
+    Check(RunQ(FileDirectoryInformation, 0, sizeof(output), &filtered) == STATUS_SUCCESS);
+    Handle();
+    Check(RunQ(FileDirectoryInformation, SL_RETURN_SINGLE_ENTRY, sizeof(output), NULL) == STATUS_SUCCESS);
+    Check(RunQ(FileDirectoryInformation, 0, 256, NULL) == STATUS_SUCCESS && !batchCalls);
+    F2DropInodes(&volume);
+    Handle();
+    batchError = F2_BATCH_IO;
+    volume.Io.Status = STATUS_VERIFY_REQUIRED;
+    Check(RunQ(FileDirectoryInformation, 0, sizeof(output), NULL) == STATUS_VERIFY_REQUIRED && !ccb.Cursor);
+    volume.Io.Status = STATUS_IO_DEVICE_ERROR;
+    batchError = F2_IO;
+    Check(RunQ(FileDirectoryInformation, 0, sizeof(output), NULL) == STATUS_IO_DEVICE_ERROR && !ccb.Cursor);
+    batchError = F2_BATCH_IO;
+    failInode = 1;
+    Check(RunQ(FileDirectoryInformation, 0, sizeof(output), NULL) == STATUS_IO_DEVICE_ERROR && !ccb.Cursor);
+    Check(RunQ(FileDirectoryInformation, 0, sizeof(output), NULL) == STATUS_SUCCESS && ccb.Cursor > 16);
+    Check(batchCalls == 3);
+    F2DropInodes(&volume);
+    Handle();
+    batchError = 0;
+    batchCalls = 0;
+    Check(RunQ(FileDirectoryInformation, 0, sizeof(output), &all) == STATUS_SUCCESS);
+    Check(batchCalls == 16 && ccb.Cursor > 16);
+    F2DropInodes(&volume);
+    Handle();
+    adjacent = TRUE;
+    batchCalls = 0;
+    ULONG reads = inodeCalls;
+    while (RunQ(FileFullDirectoryInformation, 0, sizeof(output), NULL) == STATUS_SUCCESS)
+        Check(written && ccb.Cursor <= syntheticCount);
+    Check(ccb.Cursor == syntheticCount && batchCalls == 50 && inodeCalls == reads);
+    F2DropInodes(&volume);
+    F2DropNames(&volume);
+    Handle();
+    volume.Fs.read_blocks = NULL;
+    volume.Io.Status = STATUS_SUCCESS;
+    Check(!allocations);
+    puts("PASS directory read-ahead, filters, throttling, verify, failed batch and single-page retry.");
+}
+
 static void LargeListing(void)
 {
     F2_NODE node;
@@ -919,6 +997,7 @@ static void LargeListing(void)
     Check(F2ChildInode(&volume, 1002, &node) == F2_OK && node.ino == 1002 && inodeCalls == reads + 1);
     F2DropInodes(&volume);
     Check(F2ChildInode(&volume, 33770, &node) == F2_OK && inodeCalls == reads + 2);
+    BatchedListing();
     syntheticCount = 0;
     volume.Fs.root = fcb.Node = saved;
     Handle();

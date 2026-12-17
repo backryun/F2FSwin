@@ -141,6 +141,16 @@ int f2_mount(F2_VOLUME *v, F2_READ_BLOCK read_block, void *context, uint64_t cap
              F2_RESERVE reserve, F2_SCRATCH *scratch, F2_GROW grow);
 int f2_same_recovery(const F2_VOLUME *a, const F2_VOLUME *b);
 int f2_inode(F2_VOLUME *v, uint32_t ino, F2_NODE *out);
+/* Optional directory read-ahead. All returned inode numbers lie in the
+ * same aligned group of 32 as ino. The callback copies each node before
+ * returning and must not issue I/O. The buffer may be the I/O bounce
+ * buffer. F2_END means use f2_inode instead. Only F2_BATCH_IO indicates
+ * a transfer failure that may be confined to an unrelated neighbor. */
+#define F2_INODE_GROUP 32u
+#define F2_BATCH_IO 10
+typedef void (*F2_STORE_INODE)(void *context, const F2_NODE *node, int empty_ea);
+int f2_inode_batch(F2_VOLUME *v, uint32_t ino, uint8_t *buffer, uint32_t units,
+                   F2_STORE_INODE store, void *context);
 /* Read raw, aligned xattr entries with no header or terminator. Supply
  * F2_XATTR_MAX bytes of caller-owned scratch and discard it on error. */
 int f2_xattrs(F2_VOLUME *v, const F2_NODE *node, uint8_t *storage, uint32_t capacity, uint32_t *used);

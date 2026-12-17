@@ -824,6 +824,13 @@ static uint32_t recovery_owner(const F2_VOLUME *v, uint32_t address)
     return 0;
 }
 
+static int valid_footer(const F2_VOLUME *v, const uint8_t *page, uint32_t nid,
+                        uint32_t owner, uint32_t node_offset)
+{
+    const uint8_t *footer = page + NODE_FOOTER(v);
+    return le32(footer) == nid && le32(footer + 4) == owner && le32(footer + 8) >> 3 == node_offset;
+}
+
 static int map_node(F2_VOLUME *v, uint32_t nid, uint32_t owner, uint32_t node_offset,
     unsigned slot, uint32_t *block, uint8_t *version)
 {
@@ -848,8 +855,7 @@ static int map_node(F2_VOLUME *v, uint32_t nid, uint32_t owner, uint32_t node_of
         return status;
     if (record && crc32(SUPER_MAGIC, v->scratch[slot], v->block_size) != record->crc)
         return F2_BAD;
-    const uint8_t *footer = v->scratch[slot] + NODE_FOOTER(v);
-    if (le32(footer) != nid || le32(footer + 4) != owner || le32(footer + 8) >> 3 != node_offset)
+    if (!valid_footer(v, v->scratch[slot], nid, owner, node_offset))
         return F2_BAD;
     *block = address;
     if (version)
@@ -993,6 +999,78 @@ int f2_inode(F2_VOLUME *v, uint32_t ino, F2_NODE *out)
     int status = map_node(v, ino, ino, 0, INODE_PAGE, &address, NULL);
     if (status != F2_OK) return status;
     return parse_inode(v, ino, address, v->scratch[INODE_PAGE], 0, out);
+}
+
+/* Only follow consecutive inode mappings on the requested NAT page and
+ * in the same live node segment. checkpoint_nat honors journal overrides.
+ * The requested mapping has already brought both tables into scratch. */
+static int adjacent_inode(F2_VOLUME *v, uint32_t ino, uint32_t address)
+{
+    uint32_t owner, block;
+    uint8_t version;
+    return checkpoint_nat(v, ino, &owner, &block, &version) == F2_OK &&
+        owner == ino && block == address && check_live_block(v, block, 1) == F2_OK;
+}
+
+static int empty_inode_ea(const F2_VOLUME *v, const uint8_t *page, const F2_NODE *node)
+{
+    if (node->xattr_nid) return 0;
+    uint32_t bytes = node->xattr_words * 4u;
+    if (bytes && bytes < XATTR_HEADER_SIZE) return 0;
+    for (uint32_t i = INODE_NIDS(v) - bytes; i < INODE_NIDS(v); ++i)
+        if (page[i]) return 0;
+    return 1;
+}
+
+int f2_inode_batch(F2_VOLUME *v, uint32_t ino, uint8_t *buffer, uint32_t units,
+                   F2_STORE_INODE store, void *context)
+{
+    if (!v->read_blocks || !buffer || !store || v->recovery.count || v->recovery.orphan_count)
+        return F2_END;
+    uint32_t stride = v->block_size / F2_BLOCK;
+    if (units > v->read_limit) units = v->read_limit;
+    uint32_t width = F2_INODE_GROUP;
+    while (width > 1 && width * stride > units) width /= 2;
+    if (width == 1) return F2_END;
+    for (uint32_t i = 0; i < v->journal_count; ++i)
+        if (v->journal[i].nid == ino) return F2_END;
+
+    uint32_t owner, block;
+    uint8_t version;
+    int status = checkpoint_nat(v, ino, &owner, &block, &version);
+    if (status != F2_OK) return status;
+    if (owner != ino) return F2_BAD;
+    status = check_live_block(v, block, 1);
+    if (status != F2_OK) return status;
+
+    uint32_t left = 0, right = 0, pos = ino % width;
+    uint32_t nat = ino % NAT_PER_BLOCK(v);
+    uint32_t offset = (block - v->main_blk) % BLOCKS_PER_SEGMENT;
+    while (left < pos && left < nat && left < offset &&
+           adjacent_inode(v, ino - left - 1, block - left - 1)) ++left;
+    while (pos + right + 1 < width && nat + right + 1 < NAT_PER_BLOCK(v) &&
+           offset + right + 1 < BLOCKS_PER_SEGMENT &&
+           adjacent_inode(v, ino + right + 1, block + right + 1)) ++right;
+    uint32_t count = left + 1 + right;
+    if (count == 1) return F2_END;
+    if (v->read_blocks(v->context, (uint64_t)(block - left) * stride, count * stride, buffer) != F2_OK)
+        return F2_BATCH_IO;
+
+    /* No further reads while using the shared transfer buffer. Validate the
+     * demand page first. A malformed neighbor cannot poison a later lookup. */
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t index = (left + i) % count;
+        uint32_t nid = ino - left + index;
+        const uint8_t *page = buffer + index * v->block_size;
+        F2_NODE node;
+        if (!valid_footer(v, page, nid, nid, 0) ||
+            parse_inode(v, nid, block - left + index, page, 0, &node) != F2_OK) {
+            if (!i) return F2_BAD;
+            continue;
+        }
+        store(context, &node, empty_inode_ea(v, page, &node));
+    }
+    return F2_OK;
 }
 
 /* mkfs -O ro has no SSA. Even current summary entries can contain stale

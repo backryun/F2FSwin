@@ -635,16 +635,18 @@ MatchName(UNICODE_STRING *pattern, UNICODE_STRING *name, BOOLEAN ignoreCase,
     return STATUS_SUCCESS;
 }
 
-/* The volume gate protects these pages. Cache only parsed inodes reached
- * through a directory entry. The key is the full inode number, including
- * on a collision. Verification drops all pages before checking the media. */
+/* The volume gate protects these pages. A cache hit requires both a name
+ * resolution and a matching full inode number. Verification drops all pages
+ * before checking the media. */
 #define INODES_PER_PAGE 512u
+#define MAX_UNUSED_BATCHES 16u
 typedef struct _F2_INODE_ROW {
     F2_NODE Node;
     ULONG EaSize;
-    BOOLEAN EaValid;
+    BOOLEAN EaValid, Prefetched;
 } INODE_ROW;
 C_ASSERT(sizeof(INODE_ROW) * INODES_PER_PAGE <= 65536u);
+C_ASSERT(INODES_PER_PAGE % F2_INODE_GROUP == 0);
 
 VOID F2DropInodes(F2_VCB *v)
 {
@@ -672,6 +674,27 @@ static VOID RememberInode(INODE_ROW *row, const F2_NODE *node)
     if (row && row->Node.ino != node->ino) {
         row->Node = *node;
         row->EaValid = FALSE;
+        row->Prefetched = FALSE;
+    }
+}
+
+typedef struct {
+    F2_VCB *Volume;
+    ULONG Requested;
+} INODE_BATCH;
+
+static void StoreInode(void *context, const F2_NODE *node, int emptyEa)
+{
+    INODE_BATCH *batch = context;
+    INODE_ROW *row = InodeRow(batch->Volume, node->ino, FALSE);
+    /* All neighbors are in the same allocated page. Never evict an
+     * existing entry to speculate about an unrelated file. */
+    if (!row || (row->Node.ino && node->ino != batch->Requested)) return;
+    RememberInode(row, node);
+    row->Prefetched = node->ino != batch->Requested;
+    if (emptyEa) {
+        row->EaSize = 0;
+        row->EaValid = TRUE;
     }
 }
 
@@ -685,11 +708,31 @@ int F2ChildInode(F2_VCB *v, ULONG ino, F2_NODE *node)
     return f2_inode(&v->Fs, ino, node);
 }
 
-static NTSTATUS DirectoryInode(F2_VCB *v, const F2_NODE *parent, ULONG ino, BOOLEAN needEa,
-                               F2_NODE *node, PULONG eaSize)
+static NTSTATUS DirectoryInode(F2_VCB *v, F2_CCB *ccb, ULONG ino, BOOLEAN needEa,
+                               BOOLEAN batch, F2_NODE *node, PULONG eaSize)
 {
-    INODE_ROW *row = InodeRow(v, ino, !parent->inline_data && parent->size > 2u * v->Fs.block_size);
+    const F2_NODE *parent = &ccb->Fcb->Node;
+    BOOLEAN large = !parent->inline_data && parent->size > 2u * v->Fs.block_size;
+    INODE_ROW *row = InodeRow(v, ino, large);
+    if (batch && large && row && ino && row->Node.ino != ino &&
+        ccb->UnusedBatches < MAX_UNUSED_BATCHES && v->Fs.read_blocks) {
+        INODE_BATCH context = {v, ino};
+        int code = f2_inode_batch(&v->Fs, ino, v->Io.Bounce, v->Io.BounceBlocks, StoreInode, &context);
+        if (code == F2_OK) {
+            ++ccb->UnusedBatches;
+        } else if (code == F2_BATCH_IO) {
+            /* A neighboring sector may be unreadable. Retry just the demand
+             * page below, without swallowing a media change. */
+            if (v->Io.Status == STATUS_VERIFY_REQUIRED || v->Io.Status == STATUS_MEDIA_CHANGED)
+                return v->Io.Status;
+            ccb->UnusedBatches = MAX_UNUSED_BATCHES;
+        } else if (code != F2_END) {
+            return F2Status(v, code);
+        }
+    }
     if (row && ino && row->Node.ino == ino) {
+        if (row->Prefetched && ccb->UnusedBatches) --ccb->UnusedBatches;
+        row->Prefetched = FALSE;
         *node = row->Node;
     } else {
         int code = f2_inode(&v->Fs, ino, node);
@@ -783,6 +826,9 @@ F2QueryDirectory(F2_VCB *v, F2_CCB *ccb, PIO_STACK_LOCATION stack,
         }
     }
 
+    BOOLEAN batch = !BooleanFlagOn(stack->Flags, SL_RETURN_SINGLE_ENTRY | SL_INDEX_SPECIFIED) &&
+        !noUpdate && size >= F2_BLOCK &&
+        (!pattern->Length || (pattern->Length == sizeof(WCHAR) && pattern->Buffer[0] == L'*'));
     name.Buffer = nameBuffer;
     name.MaximumLength = sizeof(nameBuffer);
     for (;;) {
@@ -827,8 +873,8 @@ F2QueryDirectory(F2_VCB *v, F2_CCB *ccb, PIO_STACK_LOCATION stack,
 
         ULONG eaSize = 0;
         if (format->Type != FileNamesInformation) {
-            status = DirectoryInode(v, parent, entry.ino,
-                                    format->Type != FileDirectoryInformation, &node, &eaSize);
+            status = DirectoryInode(v, ccb, entry.ino,
+                                    format->Type != FileDirectoryInformation, batch, &node, &eaSize);
             if (!NT_SUCCESS(status)) {
                 if (*written != 0) status = STATUS_SUCCESS;
                 break;

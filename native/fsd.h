@@ -33,6 +33,7 @@ typedef struct _F2_CCB {
     BOOLEAN Volume;
     BOOLEAN Cleaned;
     BOOLEAN FirstQuery;
+    UCHAR UnusedBatches;
     ULONG OpenId; /* mount-local trace identifier, never a pointer */
     UNICODE_STRING Name; /* owned full path with leading slash; empty for raw volume */
     UNICODE_STRING LinkTarget; /* verified volume path on a no-follow handle */

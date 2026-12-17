@@ -294,6 +294,21 @@ or allocation failure falls back to the parser. Verification and dismount
 discard the metadata and name caches. See the [Windows measurements](tests/HyperV.md)
 for first and repeat scans of 24,580 entries.
 
+During an unfiltered listing with attributes, the driver can read up
+to 32 adjacent 4 KiB inodes or eight 16 KiB inodes in the existing
+128 KiB transfer buffer. Each run stays within a NAT page and a node
+segment. The parser checks the live allocation bit and owner of every
+mapping, then validates each footer and inode, including its checksum
+when present. Only an absent or all-zero inline EA area with no external
+attributes can bypass the normal EA size query.
+
+The directory cursor still controls output order. The driver skips
+read-ahead for single-entry, indexed and names-only queries, small
+buffers, and volumes with replay or orphan records. A handle pauses
+after 16 batches without a useful hit. Each first use of a prefetched
+entry restores one batch. A failed transfer retries the requested inode
+alone unless the device reports a media change or requires verification.
+
 The volume's `CASEFOLD` feature enables per-directory matching. Only a
 directory marked `+F` uses [Unicode 12.1 tables](vendor/unicode/README.md).
 For ordinary opens and literal directory queries, [f2unicode.c](f2unicode.c)
