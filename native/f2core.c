@@ -110,13 +110,13 @@
 enum {
     INODE_PAGE, NAT_PAGE, NODE_PAGE, PAYLOAD_PAGE,
     CP_FIRST_PAGE, CP_SECOND_PAGE, CP_OTHER_PAGE, NAT_BITMAP_PAGE,
-    SIT_PAGE, SIT_BITMAP_PAGE, DATA_SUMMARY_PAGE
+    SIT_PAGE, SIT_BITMAP_PAGE, DATA_SUMMARY_PAGE, DIRECTORY_PAGE
 };
 
 _Static_assert(sizeof(F2_VOLUME) <= 55u * 1024u, "volume storage exceeds budget");
 _Static_assert(sizeof(((F2_VOLUME *)0)->sit_journal[0].record) == SIT_RECORD_SIZE,
     "wrong SIT journal record storage");
-_Static_assert(DATA_SUMMARY_PAGE + 1 == F2_CACHE_PAGES, "wrong cache page count");
+_Static_assert(DIRECTORY_PAGE + 1 == F2_CACHE_PAGES, "wrong cache page count");
 _Static_assert(2u * F2_MAX_BLOCK <= F2_XATTR_MAX,
     "insufficient xattr storage");
 
@@ -1300,13 +1300,20 @@ static uint32_t missing_leaf(const F2_VOLUME *v, uint32_t ino, uint32_t offset)
     return 0;
 }
 
+/* Listing a directory alternates between its inode and each child's inode.
+ * Keep the parent available without displacing the child's inline data. */
+static unsigned inode_slot(const F2_NODE *node)
+{
+    return node->kind == F2_DIR ? DIRECTORY_PAGE : INODE_PAGE;
+}
+
 static int address_for_page(F2_VOLUME *v, const F2_NODE *node, uint8_t inode_version,
     F2_PATH_NODE cached[3], uint64_t page_index, uint32_t *address)
 {
     /* The checkpoint comparison buffers are free after mount. Cache each level
      * separately so sequential reads don't keep reloading parent nodes. */
     static const unsigned node_pages[] = { NODE_PAGE, CP_FIRST_PAGE, CP_SECOND_PAGE };
-    const uint8_t *inode = v->scratch[INODE_PAGE];
+    const uint8_t *inode = v->scratch[inode_slot(node)];
     uint32_t block, parent_nid = node->ino, parent_offset;
     uint8_t parent_version = inode_version;
     if (page_index < node->addresses) {
@@ -1534,7 +1541,7 @@ static int load_inode_page(F2_VOLUME *v, const F2_NODE *node, uint8_t *version)
         node->addresses > (INODE_NIDS(v) - node->data_start) / 4)
         return F2_BAD;
     uint32_t address;
-    int status = map_node(v, node->ino, node->ino, 0, INODE_PAGE, &address, version);
+    int status = map_node(v, node->ino, node->ino, 0, inode_slot(node), &address, version);
     if (status != F2_OK)
         return status;
     return address == node->block ? F2_OK : F2_BAD;
@@ -1836,7 +1843,7 @@ static int directory_scan(F2_VOLUME *v, const F2_NODE *dir, uint64_t *cursor,
     uint32_t level = 0, depth = 0, bias = 0;
     uint64_t base_page = 0, bucket_end = 0;
     if (probe) {
-        const uint8_t *inode = v->scratch[INODE_PAGE];
+        const uint8_t *inode = v->scratch[DIRECTORY_PAGE];
         depth = le32(inode + 72);
         bias = inode[347];
         if (!depth || depth > 63) return F2_END;
@@ -1856,7 +1863,7 @@ static int directory_scan(F2_VOLUME *v, const F2_NODE *dir, uint64_t *cursor,
         }
         const uint8_t *p;
         if (dir->inline_data) {
-            p = v->scratch[INODE_PAGE] + dir->data_start;
+            p = v->scratch[DIRECTORY_PAGE] + dir->data_start;
         } else {
             uint32_t block;
             status = address_for_page(v, dir, inode_version, cached, page, &block);

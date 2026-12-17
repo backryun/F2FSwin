@@ -45,7 +45,7 @@ enum {
     FOLD_EXPANDING_DIR, FOLD_EXPANDING_FILE
 };
 static BOOLEAN TestLinks;
-static ULONG nextCalls, probeCalls, syntheticCount, failNext;
+static ULONG nextCalls, probeCalls, syntheticCount, failNext, inodeCalls, failInode;
 static int probeResult = F2_END;
 static const struct {
     ULONG parent;
@@ -173,6 +173,8 @@ int f2_xattrs(F2_VOLUME *v, const F2_NODE *node, uint8_t *storage, uint32_t capa
 int f2_inode(F2_VOLUME *v, uint32_t ino, F2_NODE *out)
 {
     UNREFERENCED_PARAMETER(v);
+    ++inodeCalls;
+    if (failInode && !--failInode) return F2_IO;
     memset(out, 0, sizeof(*out));
     out->ino = ino;
     if (syntheticCount && ino >= 1000 && ino - 1000 < syntheticCount) {
@@ -856,6 +858,74 @@ static void Indexes(void)
     puts("PASS hash probes, Windows spelling index, 70,000 names, resumed ID scans, I/O retry and cache release.");
 }
 
+static void LargeListing(void)
+{
+    F2_NODE node;
+    F2_CCB resolved;
+    F2_NODE saved = volume.Fs.root;
+    volume.Fs.root.size = 40960;
+    fcb.Node = volume.Fs.root;
+    syntheticCount = 600;
+    Handle();
+    Check(RunQ(FileDirectoryInformation, SL_RETURN_SINGLE_ENTRY, sizeof(output), NULL) == STATUS_SUCCESS);
+    Check(ccb.Cursor == 1);
+    /* An EOF reached by skipping ahead cannot publish a partial index. */
+    irp.Parameters.QueryDirectory.FileIndex = syntheticCount;
+    Check(RunQ(FileNamesInformation, SL_INDEX_SPECIFIED, sizeof(output), NULL) == STATUS_NO_MORE_FILES);
+    ULONG probes = probeCalls;
+    Check(ResolvePath(L"\\n00001599", NULL, SL_CASE_SENSITIVE, 0, &resolved, &node) == STATUS_SUCCESS);
+    Check(node.ino == 1599 && probeCalls > probes);
+    ReleasePath(&resolved);
+
+    /* Filtered scans must index skipped names too. Revisit a short-buffer row. */
+    Handle();
+    UNICODE_STRING pattern = RTL_CONSTANT_STRING(L"n0000100?");
+    Check(RunQ(FileNamesInformation, 0, 14, &pattern) == STATUS_BUFFER_OVERFLOW && ccb.Cursor == 0);
+    Check(RunQ(FileFullDirectoryInformation, 0, sizeof(output), NULL) == STATUS_SUCCESS);
+    Check(RunQ(FileFullDirectoryInformation, 0, sizeof(output), NULL) == STATUS_NO_MORE_FILES);
+    Handle();
+    probes = probeCalls;
+    ULONG calls = nextCalls;
+    Check(ResolvePath(L"\\N00001599", NULL, 0, 0, &resolved, &node) == STATUS_SUCCESS && node.ino == 1599);
+    ReleasePath(&resolved);
+    ULONG reads = inodeCalls;
+    Check(ResolvePath(L"\\N00001000", NULL, 0, 0, &resolved, &node) == STATUS_SUCCESS && node.ino == 1000);
+    ReleasePath(&resolved);
+    Check(probeCalls == probes && nextCalls == calls && inodeCalls == reads);
+    Check(RunQ(FileFullDirectoryInformation, SL_RETURN_SINGLE_ENTRY, sizeof(output), NULL) == STATUS_SUCCESS);
+    Check(inodeCalls == reads);
+    F2DropNames(&volume);
+    F2DropInodes(&volume);
+    Check(!allocations);
+
+    /* Failure to allocate a page must leave the live path usable. */
+    Handle();
+    irp.Parameters.QueryDirectory.FileIndex = 1;
+    failAllocation = 1;
+    Check(RunQ(FileDirectoryInformation, SL_INDEX_SPECIFIED | SL_RETURN_SINGLE_ENTRY,
+               sizeof(output), NULL) == STATUS_SUCCESS && !allocations);
+    failInode = 1;
+    Check(RunQ(FileDirectoryInformation, SL_RETURN_SINGLE_ENTRY, sizeof(output), NULL) ==
+          STATUS_IO_DEVICE_ERROR && ccb.Cursor == 2);
+    Check(RunQ(FileDirectoryInformation, SL_RETURN_SINGLE_ENTRY, sizeof(output), NULL) == STATUS_SUCCESS);
+    Check(ccb.Cursor == 3);
+    /* The same slot now holds a different full inode number. */
+    syntheticCount = 40000;
+    irp.Parameters.QueryDirectory.FileIndex = 32768 + 2;
+    Check(RunQ(FileDirectoryInformation, SL_INDEX_SPECIFIED | SL_RETURN_SINGLE_ENTRY,
+               sizeof(output), NULL) == STATUS_SUCCESS);
+    reads = inodeCalls;
+    Check(F2ChildInode(&volume, 33770, &node) == F2_OK && node.ino == 33770 && inodeCalls == reads);
+    Check(F2ChildInode(&volume, 1002, &node) == F2_OK && node.ino == 1002 && inodeCalls == reads + 1);
+    F2DropInodes(&volume);
+    Check(F2ChildInode(&volume, 33770, &node) == F2_OK && inodeCalls == reads + 2);
+    syntheticCount = 0;
+    volume.Fs.root = fcb.Node = saved;
+    Handle();
+    Check(!allocations);
+    puts("PASS large listings, partial scans, filters, retries, cache collisions and release.");
+}
+
 static void Paths(void)
 {
     static VPB testVpb;
@@ -864,6 +934,7 @@ static void Paths(void)
     volume.Vpb = &testVpb;
     HardLinks();
     Indexes();
+    LargeListing();
     CheckPath(L"\\", L"\\", LINK_ROOT, F2_DIR, 3);
     CheckPath(L"\\alias.bin", L"\\Alias.bin", LINK_DATA, F2_FILE, 3);
     CheckPath(L"\\Sub\\Hard.bin", L"\\Sub\\Hard.bin", LINK_DATA, F2_FILE, 3);
@@ -1128,6 +1199,29 @@ static void ExtendedAttributes(void)
     Handle();
     Check(RunQ(FileIdExtdDirectoryInformation, SL_RETURN_SINGLE_ENTRY, sizeof(output), NULL) == STATUS_SUCCESS);
     Check(((PFILE_ID_EXTD_DIR_INFORMATION)output)->EaSize == 76);
+    /* A suppressed EA error must not become a persistent zero in a large
+     * directory. Retry I/O failures and reuse only a successful size. */
+    fcb.Node.ino = 3;
+    fcb.Node.size = 40960;
+    fcb.Node.inline_data = 0;
+    Handle();
+    EaError = F2_BAD;
+    Check(RunQ(FileFullDirectoryInformation, SL_RETURN_SINGLE_ENTRY, sizeof(output), NULL) == STATUS_SUCCESS);
+    Check(!((PFILE_FULL_DIR_INFORMATION)output)->EaSize);
+    Handle();
+    EaError = F2_IO;
+    Check(RunQ(FileFullDirectoryInformation, SL_RETURN_SINGLE_ENTRY, sizeof(output), NULL) == STATUS_IO_DEVICE_ERROR);
+    Handle();
+    EaError = F2_OK;
+    Check(RunQ(FileFullDirectoryInformation, SL_RETURN_SINGLE_ENTRY, sizeof(output), NULL) == STATUS_SUCCESS);
+    Check(((PFILE_FULL_DIR_INFORMATION)output)->EaSize == 76);
+    Handle();
+    EaError = F2_IO;
+    Check(RunQ(FileFullDirectoryInformation, SL_RETURN_SINGLE_ENTRY, sizeof(output), NULL) == STATUS_SUCCESS);
+    Check(((PFILE_FULL_DIR_INFORMATION)output)->EaSize == 76);
+    F2DropNames(&volume);
+    F2DropInodes(&volume);
+    EaError = F2_OK;
     EaMode = FALSE;
     Handle();
     Check(allocations == 0);

@@ -52,6 +52,7 @@ typedef struct {
 } F2_BLOCK_IO;
 
 #define F2_MAX_READERS 8u
+#define F2_INODE_BUCKETS 64u
 typedef struct _F2_VCB {
     PDEVICE_OBJECT Target;
     FILE_FS_SECTOR_SIZE_INFORMATION Sectors;
@@ -82,6 +83,7 @@ typedef struct _F2_VCB {
     F2_SCRATCH *Scratch;
     struct _F2_WALK *LinkIndex;
     struct _F2_NAMES *Names;
+    struct _F2_INODE_ROW *Inodes[F2_INODE_BUCKETS];
     F2_VOLUME Fs;
 } F2_VCB;
 
@@ -102,6 +104,10 @@ NTSTATUS F2Resolve(F2_VCB *v, PIO_STACK_LOCATION sp, F2_CCB *c, F2_NODE *node);
 NTSTATUS F2OpenId(F2_VCB *v, PCUNICODE_STRING id, F2_CCB *c, F2_NODE *node);
 VOID F2DropLinkIndex(F2_VCB *v);
 VOID F2DropNames(F2_VCB *v);
+VOID F2IndexName(F2_VCB *v, const F2_NODE *dir, uint64_t cursor, uint64_t next,
+                 const F2_ENTRY *entry, PCUNICODE_STRING name);
+VOID F2DropInodes(F2_VCB *v);
+int F2ChildInode(F2_VCB *v, ULONG ino, F2_NODE *node);
 NTSTATUS F2QueryLinks(F2_VCB *v, const F2_NODE *node, BOOLEAN full, PVOID buffer, ULONG size, PULONG_PTR written);
 NTSTATUS F2LinkDirectory(F2_VCB *v, const F2_CCB *parent, const F2_NODE *link, BOOLEAN *directory);
 NTSTATUS F2NameKey(const F2_VCB *v, PCUNICODE_STRING name, F2_NAME_KEY *key);

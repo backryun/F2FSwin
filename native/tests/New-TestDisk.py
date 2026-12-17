@@ -919,6 +919,8 @@ def main():
                          help="Create a separate disk with a conflicting recovery block claim.")
     options.add_argument("--lookup", dest="layout", action="store_const", const=LOOKUP,
                          help="Create a large Linux 7.3.8 directory with three aliases.")
+    options.add_argument("--many", type=Path, metavar="WORKDIR",
+                         help="Pack the optional large directory from make_lookup_fixture.py --many.")
     options.add_argument("--links", dest="layout", action="store_const", const=LINKS_READ_ONLY,
                          help="Create a read-only Linux 7.3.8 disk with hard and symbolic links.")
     options.add_argument("--lz4", dest="layout", action="store_const", const=LZ4_READ_ONLY,
@@ -940,7 +942,20 @@ def main():
     parser.set_defaults(layout=READ_ONLY)
     args = parser.parse_args()
     layout = args.layout
-    if layout in (CLAIMS16, DIRS16, FOLD16, EA16, NOIC16):
+    if args.many:
+        work = args.many.resolve()
+        digest = (work / "many-7.3.8.sha256").read_text(encoding="ascii").strip()
+        if len(digest) != 64 or any(ch not in "0123456789abcdef" for ch in digest):
+            parser.error("invalid directory fixture SHA-256")
+        layout = DiskLayout(
+            "many-7.3.8", Fixture(work / "many-7.3.8.img.gz", digest, "F2FS Many"),
+            UUID("2621854e-4b38-41ab-a851-0b26de98de26"),
+            UUID("ed6208b6-8e87-4448-a511-bb507dc66de2"),
+            UUID("09ea7c63-57da-49c7-8e68-54e3ccbf041f"),
+            GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
+        )
+        configure_geometry(256 * MIB, 63)
+    elif layout in (CLAIMS16, DIRS16, FOLD16, EA16, NOIC16):
         configure_geometry(512 * MIB, 63)
     elif layout in (PACKED_SSA, PLAIN_SSA, WIDE, COMBINED, READONLY16, READONLY16_PACKED,
                     READONLY16_CONFLICT, ORPHANS4, ORPHANS16, ORPHANS_CONFLICT, FSYNC4, FSYNC16, FSYNC_BAD,

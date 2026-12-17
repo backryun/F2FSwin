@@ -38,7 +38,8 @@ typedef struct _CHILD_PAGE {
     ULONG Used;
 } CHILD_PAGE;
 typedef struct _F2_NAMES {
-    ULONG Ino, Pages;
+    ULONG Ino, Pages, Building;
+    uint64_t NextCursor;
     CHILD_PAGE *Page;
     CHILD_ROW *Bucket[NAME_BUCKETS];
 } NAMES;
@@ -79,6 +80,34 @@ static BOOLEAN AddName(NAMES *names, ULONG ino, PCUNICODE_STRING name)
     row->Next = names->Bucket[hash % NAME_BUCKETS];
     names->Bucket[hash % NAME_BUCKETS] = row;
     return TRUE;
+}
+
+/* Directory queries may restart, skip entries, interleave handles or retry
+ * the last row of a short buffer. Only extend an unbroken prefix from zero.
+ * Ino stays zero until the parser reports EOF at the end of that prefix. */
+VOID F2IndexName(F2_VCB *v, const F2_NODE *dir, uint64_t cursor, uint64_t next,
+                 const F2_ENTRY *entry, PCUNICODE_STRING name)
+{
+    NAMES *names = v->Names;
+    if (dir->casefold || dir->inline_data || dir->size <= 2u * v->Fs.block_size) return;
+    if (names && names->Ino == dir->ino) return;
+    if (!names || names->Building != dir->ino) {
+        if (cursor || !entry) return;
+        F2DropNames(v);
+        names = ExAllocatePool2(POOL_FLAG_PAGED, sizeof(*names), F2_TAG);
+        if (!names) return;
+        names->Building = dir->ino;
+        v->Names = names;
+    }
+    if (cursor != names->NextCursor) return;
+    if (!entry) {
+        names->Ino = dir->ino;
+        names->Building = 0;
+    } else if (name && !AddName(names, entry->ino, name)) {
+        F2DropNames(v);
+    } else {
+        names->NextCursor = next;
+    }
 }
 
 static int Probe(F2_VCB *v, F2_NODE *dir, PCUNICODE_STRING part, const F2_NAME_KEY *key, F2_ENTRY *entry)
@@ -131,7 +160,7 @@ static NTSTATUS Child(F2_VCB *v, F2_NODE *node, PCUNICODE_STRING part, BOOLEAN s
                     spelling->Length = candidate.Length;
                     RtlCopyMemory(spelling->Buffer, candidate.Buffer, candidate.Length);
                 }
-                return F2Status(v, f2_inode(&v->Fs, entry.ino, node));
+                return F2Status(v, F2ChildInode(v, entry.ino, node));
             }
         } else if (rc != F2_END) {
             return F2Status(v, rc);
@@ -189,7 +218,7 @@ static NTSTATUS Child(F2_VCB *v, F2_NODE *node, PCUNICODE_STRING part, BOOLEAN s
     }
     if (ambiguous) return STATUS_OBJECT_NAME_COLLISION;
     if (!found) return STATUS_OBJECT_NAME_NOT_FOUND;
-    return F2Status(v, f2_inode(&v->Fs, found, node));
+    return F2Status(v, F2ChildInode(v, found, node));
 }
 
 /* Resolve Linux paths here, never in the Windows object namespace. The

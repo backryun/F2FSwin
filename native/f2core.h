@@ -7,7 +7,7 @@
 #include <stdint.h>
 #define F2_BLOCK 4096u
 #define F2_MAX_BLOCK 16384u
-#define F2_CACHE_PAGES 11u
+#define F2_CACHE_PAGES 12u
 #define F2_OK 0
 #define F2_END 1
 #define F2_BAD 2

@@ -635,6 +635,83 @@ MatchName(UNICODE_STRING *pattern, UNICODE_STRING *name, BOOLEAN ignoreCase,
     return STATUS_SUCCESS;
 }
 
+/* The volume gate protects these pages. Cache only parsed inodes reached
+ * through a directory entry. The key is the full inode number, including
+ * on a collision. Verification drops all pages before checking the media. */
+#define INODES_PER_PAGE 512u
+typedef struct _F2_INODE_ROW {
+    F2_NODE Node;
+    ULONG EaSize;
+    BOOLEAN EaValid;
+} INODE_ROW;
+C_ASSERT(sizeof(INODE_ROW) * INODES_PER_PAGE <= 65536u);
+
+VOID F2DropInodes(F2_VCB *v)
+{
+    for (ULONG i = 0; i < RTL_NUMBER_OF(v->Inodes); ++i) {
+        if (v->Inodes[i]) {
+            ExFreePoolWithTag(v->Inodes[i], F2_TAG);
+            v->Inodes[i] = NULL;
+        }
+    }
+}
+
+static INODE_ROW *InodeRow(F2_VCB *v, ULONG ino, BOOLEAN allocate)
+{
+    ULONG bucket = ino / INODES_PER_PAGE % F2_INODE_BUCKETS;
+    INODE_ROW *page = v->Inodes[bucket];
+    if (!page && allocate) {
+        page = ExAllocatePool2(POOL_FLAG_PAGED, sizeof(*page) * INODES_PER_PAGE, F2_TAG);
+        v->Inodes[bucket] = page;
+    }
+    return page ? &page[ino % INODES_PER_PAGE] : NULL;
+}
+
+static VOID RememberInode(INODE_ROW *row, const F2_NODE *node)
+{
+    if (row && row->Node.ino != node->ino) {
+        row->Node = *node;
+        row->EaValid = FALSE;
+    }
+}
+
+int F2ChildInode(F2_VCB *v, ULONG ino, F2_NODE *node)
+{
+    INODE_ROW *row = InodeRow(v, ino, FALSE);
+    if (row && ino && row->Node.ino == ino) {
+        *node = row->Node;
+        return F2_OK;
+    }
+    return f2_inode(&v->Fs, ino, node);
+}
+
+static NTSTATUS DirectoryInode(F2_VCB *v, const F2_NODE *parent, ULONG ino, BOOLEAN needEa,
+                               F2_NODE *node, PULONG eaSize)
+{
+    INODE_ROW *row = InodeRow(v, ino, !parent->inline_data && parent->size > 2u * v->Fs.block_size);
+    if (row && ino && row->Node.ino == ino) {
+        *node = row->Node;
+    } else {
+        int code = f2_inode(&v->Fs, ino, node);
+        if (code != F2_OK) return F2Status(v, code);
+        RememberInode(row, node);
+    }
+    if (!needEa) return STATUS_SUCCESS;
+    if (row && row->EaValid) {
+        *eaSize = row->EaSize;
+        return STATUS_SUCCESS;
+    }
+    NTSTATUS status = F2EaSize(v, node, eaSize);
+    /* Never cache the fallback for a malformed optional attribute stream.
+     * Explicit EA queries must still report corruption. */
+    if (status == STATUS_FILE_CORRUPT_ERROR) return STATUS_SUCCESS;
+    if (NT_SUCCESS(status) && row) {
+        row->EaSize = *eaSize;
+        row->EaValid = TRUE;
+    }
+    return status;
+}
+
 NTSTATUS
 F2QueryDirectory(F2_VCB *v, F2_CCB *ccb, PIO_STACK_LOCATION stack,
                  PVOID buffer, ULONG size, PULONG_PTR written)
@@ -691,6 +768,11 @@ F2QueryDirectory(F2_VCB *v, F2_CCB *ccb, PIO_STACK_LOCATION stack,
     if (BooleanFlagOn(stack->Flags, SL_INDEX_SPECIFIED))
         cursor = stack->Parameters.QueryDirectory.FileIndex;
 
+    /* An absolute open after enumeration will resolve the parent again. */
+    const F2_NODE *parent = &ccb->Fcb->Node;
+    if (!cursor && !parent->inline_data && parent->size > 2u * v->Fs.block_size)
+        RememberInode(InodeRow(v, parent->ino, TRUE), parent);
+
     F2_NAME_KEY key;
     BOOLEAN fold = ccb->Fcb->Node.casefold && ignoreCase && LiteralPattern(pattern);
     if (fold) {
@@ -705,12 +787,13 @@ F2QueryDirectory(F2_VCB *v, F2_CCB *ccb, PIO_STACK_LOCATION stack,
     name.MaximumLength = sizeof(nameBuffer);
     for (;;) {
         uint64_t candidate = cursor;
-        int code = f2_next(&v->Fs, &ccb->Fcb->Node, &candidate, &entry);
+        int code = f2_next(&v->Fs, parent, &candidate, &entry);
         BOOLEAN linkDirectory = FALSE;
         BOOLEAN matches;
         ULONG_PTR recordBytes;
 
         if (code == F2_END) {
+            F2IndexName(v, parent, cursor, cursor, NULL, NULL);
             status = *written != 0 ? STATUS_SUCCESS : initial ? STATUS_NO_SUCH_FILE : STATUS_NO_MORE_FILES;
             break;
         }
@@ -720,9 +803,11 @@ F2QueryDirectory(F2_VCB *v, F2_CCB *ccb, PIO_STACK_LOCATION stack,
         }
 
         if (!NT_SUCCESS(F2DecodeName(&entry, &name))) {
+            F2IndexName(v, parent, cursor, candidate, &entry, NULL);
             cursor = candidate;
             continue;
         }
+        F2IndexName(v, parent, cursor, candidate, &entry, &name);
         status = MatchName(pattern, &name, ignoreCase, fold ? &key : NULL, &matches);
         if (!NT_SUCCESS(status)) {
             if (*written != 0)
@@ -742,23 +827,14 @@ F2QueryDirectory(F2_VCB *v, F2_CCB *ccb, PIO_STACK_LOCATION stack,
 
         ULONG eaSize = 0;
         if (format->Type != FileNamesInformation) {
-            code = f2_inode(&v->Fs, entry.ino, &node);
-            if (code != F2_OK) {
-                status = *written != 0 ? STATUS_SUCCESS : F2Status(v, code);
+            status = DirectoryInode(v, parent, entry.ino,
+                                    format->Type != FileDirectoryInformation, &node, &eaSize);
+            if (!NT_SUCCESS(status)) {
+                if (*written != 0) status = STATUS_SUCCESS;
                 break;
             }
             if (node.kind == F2_SYMLINK && !node.unsupported) {
                 status = F2LinkDirectory(v, ccb, &node, &linkDirectory);
-                if (!NT_SUCCESS(status)) {
-                    if (*written != 0) status = STATUS_SUCCESS;
-                    break;
-                }
-            }
-            if (format->Type != FileDirectoryInformation) {
-                status = F2EaSize(v, &node, &eaSize);
-                /* A malformed optional attribute stream must not hide later
-                 * children. Explicit EA queries still report corruption. */
-                if (status == STATUS_FILE_CORRUPT_ERROR) status = STATUS_SUCCESS;
                 if (!NT_SUCCESS(status)) {
                     if (*written != 0) status = STATUS_SUCCESS;
                     break;

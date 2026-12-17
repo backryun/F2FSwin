@@ -391,6 +391,7 @@ static VOID FreeReadBuffers(F2_VCB *v)
 {
     F2DropLinkIndex(v);
     F2DropNames(v);
+    F2DropInodes(v);
     FreeWorkspace(v);
     FreeRecovery(&v->Fs);
     if (v->Scratch) ExFreePoolWithTag(v->Scratch, F2_TAG);
@@ -532,6 +533,7 @@ NTSTATUS F2Verify(F2_VCB *v, PVPB vpb)
     F2DrainReads(v);
     F2DropLinkIndex(v);
     F2DropNames(v);
+    F2DropInodes(v);
     F2_VOLUME *check = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*check), F2_TAG);
     if (!check) return STATUS_INSUFFICIENT_RESOURCES;
     ULONGLONG capacity = 0;

@@ -71,6 +71,34 @@ def check_all(dll, data):
         return node, last, entries[last], addresses
 
 
+def check_listing(dll, data):
+    trace = Trace(data)
+    with opened(dll, trace) as vol:
+        parent = vol.inode(4)
+        cursor = c.c_uint64()
+        # Alternate parent and child inode loads just as a detailed listing does.
+        rc, first = vol.next_entry(parent, cursor)
+        assert rc == OK
+        vol.inode(first.ino)
+        trace.blocks.clear()
+        for _ in range(8195):
+            rc, entry = vol.next_entry(parent, cursor)
+            assert rc == OK
+            assert vol.inode(entry.ino).ino == entry.ino
+        assert vol.next_entry(parent, cursor)[0] == END
+        assert parent.block not in trace.blocks
+        # Replacing the directory page must invalidate its old address even on error.
+        root = vol.inode(3)
+        assert vol.next_entry(root, c.c_uint64())[0] == OK
+        trace.failed.add(parent.block)
+        cursor.value = 0
+        assert vol.next_entry(parent, cursor)[0] == IO and not cursor.value
+        trace.failed.clear()
+        rc, again = vol.next_entry(parent, cursor)
+        assert rc == OK and again.ino == first.ino
+    print("PASS parent inode retained across 8,195 children, directory switch, I/O error and retry.")
+
+
 def check_errors(dll, data, node, last, ino, addresses):
     trace = Trace(data)
     with opened(dll, trace) as vol:
@@ -106,6 +134,7 @@ def main():
     data = fixture("lookup-7.3.8")
     assert hashlib.sha256(data).hexdigest() == "c221927dcfee6c7461ccef2132ff7670fedfda48fbb7b68c5899945f5272e4cc"
     check_errors(dll, data, *check_all(dll, data))
+    check_listing(dll, data)
 
 
 if __name__ == "__main__":

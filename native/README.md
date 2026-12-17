@@ -222,8 +222,10 @@ block boundary. Compact summaries can use the full 16 KiB block after
 the journals. Their entries start at byte 4,086 for ordinary 16 KiB
 summaries and byte 1,014 for packed summaries. Windows reports a 16 KiB
 allocation unit in both cases.
-The parser uses eleven caller-owned cache pages outside the device
-extension and invalidates them before media verification.
+The parser uses twelve caller-owned cache pages outside the device
+extension and invalidates them before media verification. A separate
+page for the directory inode keeps each child lookup from evicting its
+parent during enumeration.
 
 The [16 KiB Linux fixture](../tests/fixtures/wide-7.3.8.txt) includes both
 compressed files and separate files protected by fs-verity.
@@ -277,6 +279,20 @@ large directory per volume using Windows case-insensitive hashes. It
 publishes the index only after reaching the end. A matching hash still
 requires a name comparison. The index uses at most 2 MiB of name storage
 plus its bucket table. If allocation fails the scan continues without it.
+
+[Directory queries](query.c) can build the same index. They include names
+skipped by a filter and extend only a contiguous scan starting at offset
+zero. A short output buffer can cause a retry. An indexed seek to the end
+cannot publish an incomplete directory.
+
+For directories larger than two blocks, enumeration also saves validated
+inode metadata in up to 64 paged pool allocations of 512 entries each
+(3.25 MiB per volume on x64). A subsequent lookup must resolve the name
+and match the full inode number before it can reuse an entry. The cache
+stores successful EA sizes separately and holds no file contents. A miss
+or allocation failure falls back to the parser. Verification and dismount
+discard the metadata and name caches. See the [Windows measurements](tests/HyperV.md)
+for first and repeat scans of 24,580 entries.
 
 The volume's `CASEFOLD` feature enables per-directory matching. Only a
 directory marked `+F` uses [Unicode 12.1 tables](vendor/unicode/README.md).

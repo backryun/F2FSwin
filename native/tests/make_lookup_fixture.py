@@ -19,7 +19,7 @@ $bb mount -t f2fs -o rw,inline_data,inline_dentry /dev/vda /mnt/f2fs
 cd /mnt/f2fs
 $bb mkdir many
 i=10000
-while test "$i" -lt 18192; do
+while test "$i" -lt @END@; do
     echo "$i" >"many/document-$i.txt"
     i=$((i+1))
 done
@@ -39,7 +39,7 @@ $bb poweroff -f
 VERIFY = r"""
 $bb mount -t f2fs -o ro,norecovery /dev/vda /mnt/f2fs
 cd /mnt/f2fs
-test "$($bb ls -1 many | $bb wc -l)" -eq 8196
+test "$($bb ls -1 many | $bb wc -l)" -eq @COUNT@
 test "$($bb stat -c '%h' shared.bin)" = 3
 for name in sub/alias.bin many/other.bin; do
     test "$($bb stat -c '%i' "$name")" = "$($bb stat -c '%i' shared.bin)"
@@ -47,7 +47,7 @@ done
 test "$($bb cat many/한글-lookup.txt)" = original
 $bb stat -c 'name=%n size=%s inode=%i links=%h' many shared.bin many/other.bin sub/alias.bin
 i=10000
-while test "$i" -lt 18192; do
+while test "$i" -lt @END@; do
     read contents < "many/document-$i.txt"
     test "$contents" = "$i"
     i=$((i+1))
@@ -64,17 +64,26 @@ def main():
     parser.add_argument("--runtime", type=Path, required=True)
     parser.add_argument("--tools", type=Path, required=True)
     parser.add_argument("--workdir", type=Path, required=True)
+    parser.add_argument("--many", action="store_true", help="Build the optional 24,580-entry benchmark image.")
     args = parser.parse_args()
+    count = 24576 if args.many else 8192
+    length = 2 * IMAGE_BYTES if args.many else IMAGE_BYTES
+    stem = "many-7.3.8" if args.many else STEM
+    setup = SETUP.replace("262144", str(length // 512))
+    write = WRITE.replace("@END@", str(10000 + count))
+    if args.many:
+        write = write.replace("F2FS-LOOKUP", "F2FS-MANY")
+    verify = VERIFY.replace("@END@", str(10000 + count)).replace("@COUNT@", str(count + 4))
     work = args.workdir.resolve()
     work.mkdir(parents=True, exist_ok=False)
     runtime = args.runtime.resolve(strict=True)
     kernel, files = kernel_files(runtime)
     (work / "vmlinuz-virt").write_bytes(kernel)
-    initramfs(work / "write.gz", files | tool_files(args.tools.resolve(strict=True)), SETUP + WRITE)
-    initramfs(work / "verify.gz", files, SETUP + VERIFY)
-    image = work / f"{STEM}.img"
+    initramfs(work / "write.gz", files | tool_files(args.tools.resolve(strict=True)), setup + write)
+    initramfs(work / "verify.gz", files, setup + verify)
+    image = work / f"{stem}.img"
     with image.open("xb") as output:
-        output.truncate(IMAGE_BYTES)
+        output.truncate(length)
     run_vm(runtime, work, image.name, "write.gz", work / "write.log", "LOOKUP-WRITTEN")
     with image.open("rb") as f:
         digest = hashlib.file_digest(f, "sha256").hexdigest()
@@ -82,11 +91,13 @@ def main():
     with image.open("rb") as f:
         if hashlib.file_digest(f, "sha256").hexdigest() != digest:
             raise ValueError("Read-only verification changed the image")
-    archive = work / f"{STEM}.img.gz"
+    archive = work / f"{stem}.img.gz"
     with image.open("rb") as source, archive.open("xb") as output:
         with gzip.GzipFile(filename="", mode="wb", fileobj=output, mtime=0) as stream:
             shutil.copyfileobj(source, stream)
-    print("PASS Linux 7.3.8, 8,192 numbered files, case variants, Unicode and three hard links")
+    if args.many:
+        (work / f"{stem}.sha256").write_text(digest + "\n", encoding="ascii")
+    print(f"PASS Linux 7.3.8, {count:,} numbered files, case variants, Unicode and three hard links")
     print(digest, image.name)
     print(hashlib.sha256(archive.read_bytes()).hexdigest(), archive.name)
 
