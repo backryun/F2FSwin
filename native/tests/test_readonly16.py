@@ -66,6 +66,15 @@ def check_files(dll, data, features):
             assert vol.read(bulk, 0, 8 * BLOCK) == (OK, expected)
             if batch:
                 assert (FIRST * 4, 32) in image.batches
+                for units in (64, 128, 256):
+                    dll.set_read_limit(vol.handle, units)
+                    image.batches.clear()
+                    pages = units // 4
+                    expected = b"".join(bytes([65 + i % 26]) * BLOCK for i in range(pages + 2))
+                    assert vol.read(bulk, 0, len(expected)) == (OK, expected)
+                    assert (FIRST * 4, units) in image.batches
+                    assert ((FIRST + pages) * 4, 8) in image.batches
+                    assert max(count for _, count in image.batches) == units
             else:
                 assert not image.batches
     print(f"PASS 16 KiB RO {features:#x}, four Linux hashes, eight segment edges, direct node and EOF.")

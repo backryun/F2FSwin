@@ -80,12 +80,13 @@ node at each depth of the block tree. A node ID and its logical offset must
 both match before the parser reuses that node. Each data block still gets
 its own allocation check.
 
-For an uncompressed file, the parser groups up to 32 consecutive 4 KiB
-blocks or eight 16 KiB blocks into one 128 KiB read. Both the file offsets and
-the locations on disk must be contiguous. Partial pages, holes and
-compression-enabled files keep their existing paths. The driver tries to
-allocate a 128 KiB nonpaged buffer per mounted volume. If that fails, it
-keeps the initial buffer and reads in 4 KiB units.
+For an uncompressed file, the parser groups complete, consecutive blocks
+into one read. Both the file offsets and the locations on disk must be
+contiguous. The shared path uses up to 128 KiB per read, or 32 blocks of
+4 KiB each. [Private readers](#parallel-reads) can transfer up to 1 MiB
+(256 blocks of 4 KiB or 64 blocks of 16 KiB). Partial pages, holes and
+compression-enabled files keep their existing paths. If the shared
+128 KiB allocation fails, the driver keeps its original 4 KiB buffer.
 
 [driver.c](driver.c) dispatches I/O requests and rejects changes to the
 volume. The parser has no block write callback. It does not apply Linux
@@ -424,9 +425,16 @@ An ordinary file read of at least 128 KiB can run while another thread
 lists a directory or reads another file on the same volume. At
 `PASSIVE_LEVEL` the driver claims one of eight private readers under
 the volume lock and releases the lock for the block reads. Each reader
-has its own inode snapshot, parser cache, I/O status and 128 KiB transfer
-buffer. The driver allocates these readers on demand. They add about
-2.5 MiB of nonpaged memory per volume when all eight have been allocated.
+has its own inode snapshot, parser cache, I/O status and transfer buffer.
+The driver allocates each reader on demand with a 128 KiB buffer.
+
+The first two readers can grow their buffers to 256 KiB, 512 KiB or
+1 MiB when both the request and the remaining file data are that large.
+Growth happens outside the volume lock. A failed allocation leaves the
+old buffer usable. The other six readers stay at 128 KiB. This adds up
+to 1.75 MiB of retained nonpaged storage per volume over the original
+eight-reader budget of about 2.5 MiB. During growth the old and new
+buffers briefly coexist.
 
 Small requests, inline data, paging I/O, compressed files and fs-verity
 use the original locked path. It also handles requests when all readers
@@ -507,11 +515,14 @@ copy on that NTFS volume. The first copy has just been hashed, so the
 second copy may read cached data. With `-Phase Browse` the test times
 directory listings and opening a second file to read 4 KiB during the
 copy. It reports the median, 95th percentile and maximum for each operation.
-The concurrent test compares a single
+Use `-PassThru` with `Copy` or `Browse` for one object per verified copy.
+With `Browse` the object includes the sample count and both p95 values
+in milliseconds. The concurrent test compares a single
 reader with eight independent readers making the same requests on two
 files. The optional [parser test](tests/test_bulk.py) verifies each 1 MiB
-chunk and counts both requests and blocks. Pass `--single-block` to disable
-batching for comparison. See the [Hyper-V guide](tests/HyperV.md) for
+chunk and counts both requests and blocks. Use `--batch-kib` with 128,
+256, 512 or 1024 to check a specific cap, or `--single-block` to disable
+batching. See the [Hyper-V guide](tests/HyperV.md) for
 fixture generation, timings and test conditions.
 
 [LZO tests](tests/test_lzo.py) exercise individual instructions and read

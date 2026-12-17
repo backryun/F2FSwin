@@ -75,7 +75,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dll", type=Path)
     parser.add_argument("directory", type=Path, help="Output directory from New-BulkDisk.py")
-    parser.add_argument("--single-block", action="store_true", help="Disable the optional batch callback.")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--single-block", action="store_true", help="Disable the optional batch callback.")
+    mode.add_argument("--batch-kib", type=int, choices=(128, 256, 512, 1024),
+                      help="Set and check the maximum contiguous payload read in KiB.")
     args = parser.parse_args()
     dll = ctypes.CDLL(str(args.dll.resolve()))
     bind(dll)
@@ -88,12 +91,16 @@ def main():
         source = CountingImage(partition, batch=not args.single_block)
         source.reset_counts()
         with opened(dll, source) as volume:
+            if args.batch_kib:
+                dll.set_read_limit(volume.handle, args.batch_kib // 4)
             info, label = volume.volume_info()
             assert label == "F2FS-BULK", label
             files = dict(volume.directory(volume.inode(info[5])))
             assert files.keys() == SIZES.keys() == manifest["files"].keys(), files.keys()
             for name, node in files.items():
                 check_file(volume, name, node, manifest["files"][name])
+                if args.batch_kib:
+                    assert source.largest_batch * 4 == args.batch_kib, (name, source.largest_batch)
     print("PASS reads across 4 GiB and short reads at EOF")
 
 

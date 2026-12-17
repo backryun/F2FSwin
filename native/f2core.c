@@ -641,6 +641,7 @@ int f2_mount(F2_VOLUME *v, F2_READ_BLOCK read_block, void *context, uint64_t cap
     if (capacity < 2u * F2_BLOCK)
         return F2_NOT_F2FS;
     v->read_block = read_block;
+    v->read_limit = F2_DEFAULT_READ_BLOCKS;
     v->reserve = reserve;
     v->context = context;
     v->bytes = capacity;
@@ -1686,7 +1687,8 @@ int f2_read_cancellable(F2_VOLUME *v, const F2_NODE *node, uint64_t offset, uint
         uint32_t units = v->block_size / F2_BLOCK;
         if (v->read_blocks && !node->cluster_pages && block && take == v->block_size) {
             uint32_t full = (length - copied) / v->block_size;
-            while (count < full && count < F2_MAX_READ_BLOCKS / units) {
+            uint32_t limit = v->read_limit < F2_MAX_READ_BLOCKS ? v->read_limit : F2_MAX_READ_BLOCKS;
+            while (count < full && count < limit / units) {
                 if (cancel && *cancel)
                     return F2_CANCELLED;
                 uint32_t next;

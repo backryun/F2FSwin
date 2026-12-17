@@ -18,7 +18,8 @@
 #define F2_NO_MEMORY 7
 #define F2_INTEGRITY 8
 #define F2_HASH_ERROR 9
-#define F2_MAX_READ_BLOCKS 32u
+#define F2_DEFAULT_READ_BLOCKS 32u
+#define F2_MAX_READ_BLOCKS 256u
 #define F2_MAX_CLUSTER_PAGES 256u
 #define F2_MAX_CLUSTER_BYTES (F2_MAX_CLUSTER_PAGES * F2_MAX_BLOCK)
 #define F2_XATTR_MAX (2u * F2_MAX_BLOCK)
@@ -119,6 +120,7 @@ typedef struct {
     uint64_t decoded_first;
     uint32_t decoded_ino, decoded_block, decoded_pages, decoded_mode;
     F2_READ_BLOCKS read_blocks; /* Install after a successful mount. */
+    uint32_t read_limit; /* Maximum run in 4 KiB units, independent of block_size. */
     F2_HASH hash;
     uint32_t *orphans; /* Sorted inode numbers, separate from reusable workspace. */
     F2_LOG_NODE *log; /* One allocation with five trailing arrays of log indices. */

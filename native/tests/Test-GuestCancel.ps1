@@ -55,6 +55,7 @@ namespace F2FSwinTests
         {
             public volatile bool Ready;
             public volatile bool StartRead;
+            public volatile bool EnteringRead;
             public volatile bool ReadReturned;
             public volatile bool ControllerFinished;
             public uint ThreadId;
@@ -114,6 +115,7 @@ namespace F2FSwinTests
                         return;
 
                     uint bytes;
+                    attempt.EnteringRead = true;
                     bool read = ReadFile(file, buffer, (uint)buffer.Length, out bytes, IntPtr.Zero);
                     attempt.ReadError = read ? 0 : Marshal.GetLastWin32Error();
                     attempt.BytesRead = bytes;
@@ -157,6 +159,12 @@ namespace F2FSwinTests
                             if (thread.IsInvalid)
                                 throw new Win32Exception(Marshal.GetLastWin32Error(), "Opening the reader thread failed.");
                             attempt.StartRead = true;
+                            // The worker may still be sleeping in its startup spin.
+                            // Start the short retry window just before ReadFile.
+                            while (!attempt.EnteringRead && !attempt.ReadReturned &&
+                                   RemainingMilliseconds(clock, timeoutMilliseconds) > 0)
+                                Thread.Yield();
+                            long start = clock.ElapsedMilliseconds;
                             SpinWait retry = new SpinWait();
                             while (!attempt.ReadReturned && RemainingMilliseconds(clock, timeoutMilliseconds) > 0)
                             {
@@ -170,7 +178,12 @@ namespace F2FSwinTests
                                 if (error != ErrorNotFound)
                                     throw new Win32Exception(error, "CancelSynchronousIo failed.");
                                 ++attempt.NoPendingIoCalls;
-                                retry.SpinOnce();
+                                // SpinOnce eventually sleeps for a timer tick, which
+                                // can outlast the entire read on a fast disk.
+                                if (clock.ElapsedMilliseconds - start < 25)
+                                    Thread.SpinWait(256);
+                                else
+                                    retry.SpinOnce();
                             }
                         }
                     }

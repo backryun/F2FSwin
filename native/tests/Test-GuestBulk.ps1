@@ -8,11 +8,13 @@ param(
     [string]$Letter = 'T',
     [ValidateRange(2,16)][int]$Workers = 8,
     [ValidateRange(4,128)][int]$ReadsPerWorker = 16,
-    [switch]$CompareNtfs
+    [switch]$CompareNtfs,
+    [switch]$PassThru
 )
 Set-StrictMode -Version 2
 $ErrorActionPreference = 'Stop'
 if ($CompareNtfs -and $Phase -ne 'Copy') { throw 'Use -CompareNtfs with -Phase Copy.' }
+if ($PassThru -and $Phase -eq 'Concurrent') { throw 'Use -PassThru with Copy or Browse.' }
 $expectedSizes = @{ 'bulk.bin' = 4GB + 12345L; 'sidecar.bin' = 16MB }
 $expected = Get-Content -LiteralPath $Manifest -Raw -Encoding UTF8 | ConvertFrom-Json
 $chunkBytes = 1MB
@@ -309,6 +311,7 @@ if ($Phase -in 'Copy','Browse') {
     }
 
     function Test-BulkCopy([string]$SourcePath, [string]$Destination) {
+        $result = [ordered]@{ Source = $SourcePath }
         Write-Host ('Copying {0:N0} bytes from {1} to NTFS.' -f $expectedSizes['bulk.bin'], $SourcePath)
         if ($Phase -eq 'Browse') {
             $samples = [F2FSwinTests.Bulk]::Browse($mount.Root, $sidecarPath, $SourcePath, $Destination)
@@ -317,8 +320,14 @@ if ($Phase -in 'Copy','Browse') {
                 $values = $samples[$i]
                 $count = $values.Length
                 $metric = @('List', 'Open+4KiB')[$i - 1]
-                '{0} n={1} p50={2:F3} ms p95={3:F3} ms max={4:F3} ms' -f $metric, $count,
-                    $values[[math]::Ceiling($count * 0.50) - 1], $values[[math]::Ceiling($count * 0.95) - 1], $values[-1]
+                $p95 = $values[[math]::Ceiling($count * 0.95) - 1]
+                if ($PassThru) {
+                    $result.Samples = $count
+                    $result[@('ListP95ms','OpenP95ms')[$i - 1]] = [math]::Round($p95, 3)
+                } else {
+                    '{0} n={1} p50={2:F3} ms p95={3:F3} ms max={4:F3} ms' -f $metric, $count,
+                        $values[[math]::Ceiling($count * 0.50) - 1], $p95, $values[-1]
+                }
             }
             if ((Get-FileHash -LiteralPath $sidecarPath).Hash -ne $expected.files.'sidecar.bin'.sha256) {
                 throw 'Sidecar SHA-256 mismatch.'
@@ -337,12 +346,12 @@ if ($Phase -in 'Copy','Browse') {
         $hash = (Get-FileHash -LiteralPath $Destination).Hash.ToLowerInvariant()
         if ($hash -cne $expected.files.'bulk.bin'.sha256) { throw "Copied SHA-256 mismatch ($hash)." }
 
-        [pscustomobject]@{
-            Bytes = $length
-            CopySeconds = [math]::Round($copySeconds, 3)
-            CopyMiBPerSecond = [math]::Round($length / (1MB * $copySeconds), 2)
-            Sha256 = $hash
-        } | Format-List
+        $result.Bytes = $length
+        $result.CopySeconds = [math]::Round($copySeconds, 3)
+        $result.CopyMiBPerSecond = [math]::Round($length / (1MB * $copySeconds), 2)
+        $result.Sha256 = $hash
+        if ($PassThru) { return [pscustomobject]$result }
+        [pscustomobject]$result | Format-List
         'PASS full NTFS copy, matching length and SHA-256'
     }
 

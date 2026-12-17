@@ -13,7 +13,8 @@ import sys
 import zlib
 
 BLOCK_SIZE = 4096
-MAX_READ_BLOCKS = 32
+DEFAULT_READ_BLOCKS = 32
+MAX_READ_BLOCKS = 256
 BLOCKS_PER_SEGMENT = 512
 SIT_RECORD_SIZE = 74
 SIT_PER_BLOCK = BLOCK_SIZE // SIT_RECORD_SIZE
@@ -69,6 +70,8 @@ def bind(dll):
     dll.workspace_bytes.restype = c.c_uint32
     dll.set_read_blocks.argtypes = [c.c_void_p, READ_BLOCKS]
     dll.set_read_blocks.restype = None
+    dll.set_read_limit.argtypes = [c.c_void_p, c.c_uint32]
+    dll.set_read_limit.restype = None
     dll.delete_volume.argtypes = [c.c_void_p]
     dll.delete_volume.restype = None
     dll.inspect_volume.argtypes = [c.c_void_p, c.POINTER(c.c_uint64), c.POINTER(c.c_uint16)]
@@ -633,12 +636,16 @@ def test_batched_reads(dll, data, node, first_pointer):
                 flag.value = 1
             return result
 
-    source = RecordingImage()
-    length = (MAX_READ_BLOCKS + 3) * BLOCK_SIZE
-    with opened(dll, source) as volume:
-        assert volume.read(node, 1, length) == (OK, contents[1:length + 1])
-        assert source.payload == [(first, 1), (first + 1, MAX_READ_BLOCKS),
-                                  (first + MAX_READ_BLOCKS + 1, 2), (first + MAX_READ_BLOCKS + 3, 1)]
+    for requested in (None, 64, 128, MAX_READ_BLOCKS, 0xffffffff):
+        source = RecordingImage()
+        limit = min(requested or DEFAULT_READ_BLOCKS, MAX_READ_BLOCKS)
+        length = (limit + 3) * BLOCK_SIZE
+        with opened(dll, source) as volume:
+            if requested is not None:
+                dll.set_read_limit(volume.handle, requested)
+            assert volume.read(node, 1, length) == (OK, contents[1:length + 1])
+            assert source.payload == [(first, 1), (first + 1, limit),
+                                      (first + limit + 1, 2), (first + limit + 3, 1)]
 
     main = u32(data, 1024 + 92)
     ssa = u32(data, 1024 + 88)
@@ -677,6 +684,14 @@ def test_batched_reads(dll, data, node, first_pointer):
             assert volume.read(node, 0, 2 * BLOCK_SIZE) == (BAD, b"")
             assert image.payload == []
 
+    # Validate even the last page of a 1 MiB run before submitting any payload.
+    last_owner = RecordingImage()
+    last_owner.flip(summary_entry(pages[MAX_READ_BLOCKS - 1]))
+    with opened(dll, last_owner) as volume:
+        dll.set_read_limit(volume.handle, MAX_READ_BLOCKS)
+        assert volume.read(node, 0, MAX_READ_BLOCKS * BLOCK_SIZE) == (BAD, b"")
+        assert last_owner.payload == []
+
     error = RecordingImage()
     error.failed.add(first + 1)
     with opened(dll, error) as volume:
@@ -686,11 +701,12 @@ def test_batched_reads(dll, data, node, first_pointer):
         assert volume.read(node, 0, 2 * BLOCK_SIZE) == (OK, contents[:2 * BLOCK_SIZE])
 
     # Cancellation of the final or an intermediate transfer discards the whole read.
-    for blocks in (2, MAX_READ_BLOCKS + 2):
+    for blocks in (2, MAX_READ_BLOCKS, MAX_READ_BLOCKS + 2):
         cancel = RecordingImage()
         cancel.cancel = True
         size = blocks * BLOCK_SIZE
         with opened(dll, cancel) as volume:
+            dll.set_read_limit(volume.handle, MAX_READ_BLOCKS)
             buffer = (c.c_uint8 * size)()
             done = c.c_uint32(0xffffffff)
             flag.value = 0

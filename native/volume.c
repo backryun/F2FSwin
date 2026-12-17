@@ -131,17 +131,18 @@ static int ReadBlock(void *context, uint64_t block, uint8_t *out)
     return ReadBlocks(context, block, 1, out);
 }
 
-/* Pool allocations larger than a page are page aligned. Keep the transfer
- * area first so that the lower stack can use the same MDL rules as above.
- * Each reader retains its own validated page cache until media verification. */
+/* Only the first two slots can grow. This bounds additional nonpaged
+ * transfer storage at 2 * (1024 - 128) KiB per volume. */
+#define F2_LARGE_READERS 2u
+
 typedef struct _F2_READER {
-    UCHAR Buffer[F2_MAX_READ_BLOCKS * F2_BLOCK];
     UCHAR Pages[F2_CACHE_PAGES][F2_MAX_BLOCK];
     F2_VOLUME Fs;
     F2_BLOCK_IO Io;
     F2_NODE Node;
     const F2_VCB *Volume;
     volatile LONG Busy;
+    BOOLEAN CanGrow;
 } F2_READER;
 
 static int PrivateBlocks(void *context, uint64_t block, uint32_t count, uint8_t *out)
@@ -153,6 +154,22 @@ static int PrivateBlocks(void *context, uint64_t block, uint32_t count, uint8_t 
 static int PrivateBlock(void *context, uint64_t block, uint8_t *out)
 {
     return PrivateBlocks(context, block, 1, out);
+}
+
+/* Only the slot owner can change the buffer. Grow in powers of two and
+ * retain the current buffer on failure. Each allocation is page aligned. */
+static VOID GrowReadBuffer(F2_READER *reader, uint64_t bytes)
+{
+    ULONG blocks = reader->Io.BounceBlocks;
+    while (blocks <= F2_MAX_READ_BLOCKS / 2 && 2 * blocks * F2_BLOCK <= bytes)
+        blocks *= 2;
+    if (blocks == reader->Io.BounceBlocks) return;
+    PVOID buffer = ExAllocatePool2(POOL_FLAG_NON_PAGED, blocks * F2_BLOCK, F2_TAG);
+    if (!buffer) return;
+    ExFreePoolWithTag(reader->Io.Bounce, F2_TAG);
+    reader->Io.Bounce = buffer;
+    reader->Io.BounceBlocks = blocks;
+    reader->Fs.read_limit = blocks;
 }
 
 /* Gate protects insertion and removal. Busy lets a reader hand its slot
@@ -167,10 +184,15 @@ static F2_READER *ClaimReader(F2_VCB *v)
         }
         reader = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*reader), F2_TAG);
         if (!reader) return NULL;
+        reader->Io.Bounce = ExAllocatePool2(POOL_FLAG_NON_PAGED, F2_DEFAULT_READ_BLOCKS * F2_BLOCK, F2_TAG);
+        if (!reader->Io.Bounce) {
+            ExFreePoolWithTag(reader, F2_TAG);
+            return NULL;
+        }
         reader->Busy = 1;
         reader->Volume = v;
-        reader->Io.Bounce = reader->Buffer;
-        reader->Io.BounceBlocks = F2_MAX_READ_BLOCKS;
+        reader->CanGrow = i < F2_LARGE_READERS;
+        reader->Io.BounceBlocks = F2_DEFAULT_READ_BLOCKS;
         /* Only the immutable recovery arrays are borrowed. Never use the
          * mount's scratch, decoded data, hash provider or workspace. */
         F2_VOLUME *fs = &reader->Fs;
@@ -198,6 +220,7 @@ VOID F2DrainReads(F2_VCB *v)
     for (ULONG i = 0; i < F2_MAX_READERS; ++i) {
         if (v->Readers[i]) {
             NT_ASSERT(!v->Readers[i]->Busy);
+            ExFreePoolWithTag(v->Readers[i]->Io.Bounce, F2_TAG);
             ExFreePoolWithTag(v->Readers[i], F2_TAG);
             v->Readers[i] = NULL;
         }
@@ -209,7 +232,7 @@ BOOLEAN F2TryPrivateRead(F2_VCB *v, const F2_NODE *node, uint64_t offset, PUCHAR
                          uint32_t length, uint32_t *done, PIRP irp, NTSTATUS *status)
 {
     if (node->inline_data || node->verity || node->compression || node->cluster_pages ||
-        node->unsupported || length < F2_MAX_READ_BLOCKS * F2_BLOCK ||
+        node->unsupported || length < F2_DEFAULT_READ_BLOCKS * F2_BLOCK ||
         FlagOn(irp->Flags, IRP_PAGING_IO) || KeGetCurrentIrql() != PASSIVE_LEVEL ||
         !v->Fs.read_blocks || !ExAcquireRundownProtection(&v->Reads)) return FALSE;
     F2_READER *reader = ClaimReader(v);
@@ -220,6 +243,8 @@ BOOLEAN F2TryPrivateRead(F2_VCB *v, const F2_NODE *node, uint64_t offset, PUCHAR
     reader->Node = *node;
     ExReleaseResourceLite(&v->Gate);
     __try {
+        if (reader->CanGrow && offset < reader->Node.size && !irp->Cancel)
+            GrowReadBuffer(reader, min(length, reader->Node.size - offset));
         int rc = f2_read_cancellable(&reader->Fs, &reader->Node, offset, out, length, done, &irp->Cancel);
         *status = ReadStatus(&reader->Io, rc);
     } __finally {
@@ -405,11 +430,11 @@ static NTSTATUS AllocateBuffers(_Inout_ F2_VCB *v)
 static VOID EnableReadBatches(F2_VCB *v)
 {
     /* Keep the original block buffer if the larger allocation fails. */
-    PVOID bounce = ExAllocatePool2(POOL_FLAG_NON_PAGED, F2_MAX_READ_BLOCKS * F2_BLOCK, F2_TAG);
+    PVOID bounce = ExAllocatePool2(POOL_FLAG_NON_PAGED, F2_DEFAULT_READ_BLOCKS * F2_BLOCK, F2_TAG);
     if (!bounce) return;
     ExFreePoolWithTag(v->Io.Bounce, F2_TAG);
     v->Io.Bounce = bounce;
-    v->Io.BounceBlocks = F2_MAX_READ_BLOCKS;
+    v->Io.BounceBlocks = F2_DEFAULT_READ_BLOCKS;
     v->Fs.read_blocks = ReadBlocks;
 }
 
