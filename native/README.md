@@ -499,12 +499,21 @@ mapping before I/O, even if the read fails. Volume verification clears
 the mappings. This optimization requires the multi-block callback and
 is disabled on volumes with replay or orphan records.
 
-On 4 KiB volumes these readers divide each 16 KiB scratch buffer for
-data summaries and the three node tree levels into four independent
-slots. The low two bits of the summary block address or node ID select
-the slot. A collision replaces only that slot. The parser retains the
-full block address or node identity for matching. No extra page buffers
-are allocated. A 16 KiB volume still uses each buffer as a single page.
+On 4 KiB volumes these readers divide the existing 16 KiB buffers for
+data summaries, the three node tree levels and the segment information
+table (SIT) into four slots each. The low two bits of the summary block
+address or node ID select the slot. The SIT reserves two slots each for
+node and data segments. Both can reuse a matching page in either pair.
+The parser checks the full block address or node identity on every hit.
+A 16 KiB volume still uses each buffer as a single page.
+
+When consecutive physical data blocks cross a segment boundary, the
+reader can fetch four aligned pages of the segment summary area (SSA)
+in one transfer. The group must fit within the main segment count and
+the transfer limit. Checkpoint summaries are read individually. All four
+slots are invalidated before the transfer. On a retryable device error
+the reader retries only the requested page. It checks each summary
+entry against the node ID, offset and NAT version when the block is used.
 
 An ordinary file read of at least 128 KiB can run while another thread
 lists a directory or reads another file on the same volume. At

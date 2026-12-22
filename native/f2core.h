@@ -9,8 +9,8 @@
 #define F2_MAX_BLOCK 16384u
 #define F2_CACHE_PAGES 12u
 #define F2_CACHE_WAYS (F2_MAX_BLOCK / F2_BLOCK)
-/* Four scratch pages can each hold multiple 4 KiB blocks. */
-#define F2_CACHE_KEYS (F2_CACHE_PAGES + 4u * (F2_CACHE_WAYS - 1u))
+/* Five scratch pages can each hold multiple 4 KiB blocks. */
+#define F2_CACHE_KEYS (F2_CACHE_PAGES + 5u * (F2_CACHE_WAYS - 1u))
 #define F2_OK 0
 #define F2_END 1
 #define F2_BAD 2
@@ -39,7 +39,8 @@
 
 typedef int (*F2_READ_BLOCK)(void *context, uint64_t block, uint8_t *out);
 /* Optional synchronous read of 2..F2_MAX_READ_BLOCKS consecutive blocks.
- * Fill the entire (possibly unaligned) output or return an error. */
+ * Fill the entire (possibly unaligned) output or return an error. Return
+ * F2_BATCH_IO only if a smaller demand read may safely be retried. */
 typedef int (*F2_READ_BLOCKS)(void *context, uint64_t block, uint32_t count, uint8_t *out);
 /* Two independent buffers share one per-volume budget. A reservation
  * stays valid until the next reservation of the same slot or detach.
@@ -119,6 +120,7 @@ typedef struct {
     struct { uint32_t segment; uint8_t record[74]; } sit_journal[26];
     uint32_t checkpoint_block, scratch_valid, scratch_address[F2_CACHE_KEYS];
     uint32_t mapped_nodes; /* Slots with a validated checkpoint mapping. */
+    uint32_t last_data; /* Previous checked physical address, for SSA read-ahead only. */
     uint8_t node_version[F2_CACHE_KEYS];
     uint8_t (*scratch)[F2_MAX_BLOCK];
     uint32_t cluster_blocks[F2_MAX_CLUSTER_PAGES - 1u];

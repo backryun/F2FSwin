@@ -11,7 +11,7 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_core import BLOCK_SIZE, FILE, Image, OK, bind, opened, u32
+from test_core import BLOCK_SIZE, FILE, IO, Image, OK, bind, opened, u32
 
 MIB = 1 << 20
 BOUNDARY = 1 << 32
@@ -21,10 +21,19 @@ SIZES = {"bulk.bin": BOUNDARY + 12345, "sidecar.bin": 16 * MIB}
 class CountingImage(Image):
     regions = None
 
+    def __init__(self, partition, *, batch):
+        super().__init__(partition, batch=batch)
+        self.boundaries = tuple(u32(partition, 1024 + i) for i in (80, 84, 88, 92))
+        sit, nat, ssa, main = self.boundaries
+        assert u32(partition, 1024 + 16) == 12 and sit < nat < ssa < main
+        self.reset_counts()
+
     def reset_counts(self):
         self.single_reads = 0
         self.batch_reads = 0
         self.batched_blocks = 0
+        self.summary_batches = 0
+        self.summary_blocks = 0
         self.largest_batch = 0
 
     def read_block(self, context, index, dest):
@@ -37,9 +46,19 @@ class CountingImage(Image):
         return super().read_block(context, index, dest)
 
     def read_blocks(self, context, index, count, dest):
-        self.batch_reads += 1
-        self.batched_blocks += count
-        self.largest_batch = max(self.largest_batch, count)
+        _, _, ssa, main = self.boundaries
+        if index < main:
+            if index < ssa or index % 4 or count != 4 or index + count > main:
+                self.invalid_batch = (index, count)
+                return IO
+            self.summary_batches += 1
+            self.summary_blocks += count
+            if self.regions is not None:
+                self.regions["SSA"] += 1
+        else:
+            self.batch_reads += 1
+            self.batched_blocks += count
+            self.largest_batch = max(self.largest_batch, count)
         return super().read_blocks(context, index, count, dest)
 
 
@@ -63,10 +82,11 @@ def check_file(volume, name, node, reference):
         if offset >= BOUNDARY - MIB:
             tail.extend(data)
     assert digest.hexdigest() == reference["sha256"], name
-    calls = source.single_reads + source.batch_reads
-    blocks = source.single_reads + source.batched_blocks
+    calls = source.single_reads + source.batch_reads + source.summary_batches
+    blocks = source.single_reads + source.batched_blocks + source.summary_blocks
     print(f"{name}: {calls:,} backing reads for {len(chunks):,} sequential requests "
-          f"({source.single_reads:,} single, {source.batch_reads:,} batched, "
+          f"({source.single_reads:,} single, {source.batch_reads:,} payload batches, "
+          f"{source.summary_batches:,} SSA batches, "
           f"{blocks:,} blocks, largest batch {source.largest_batch} blocks)")
     if source.batch_callback is not None:
         assert source.batch_reads and source.batched_blocks > source.batch_reads, name
@@ -84,12 +104,9 @@ def profile_window(dll, partition, manifest):
     # payload blocks must arrive through the multi-block callback, leaving
     # single reads in the main area attributable to node pages.
     start = 4096 - 128
-    sit, nat, ssa, main = (u32(partition, 1024 + i) for i in (80, 84, 88, 92))
-    assert u32(partition, 1024 + 16) == 12 and sit < nat < ssa < main
     hashes = manifest["files"]["bulk.bin"]["chunks"]
     for kib in (64, 128, 256, 512, 1024):
         source = CountingImage(partition, batch=True)
-        source.reset_counts()
         with opened(dll, source) as volume:
             dll.set_read_limit(volume.handle, kib // 4)
             files = dict(volume.directory(volume.inode(3)))
@@ -97,7 +114,6 @@ def profile_window(dll, partition, manifest):
             assert node.size == SIZES["bulk.bin"]
             source.reset_counts()
             source.regions = Counter()
-            source.boundaries = (sit, nat, ssa, main)
             buf = (ctypes.c_uint8 * MIB)()
             done = ctypes.c_uint32()
             step = kib * 1024
@@ -109,9 +125,10 @@ def profile_window(dll, partition, manifest):
                     assert rc == OK and done.value == step, (chunk, pos, rc, done.value)
                 assert hashlib.sha256(buf).hexdigest() == hashes[chunk], chunk
             assert source.batched_blocks * BLOCK_SIZE == 128 * MIB
-            assert sum(source.regions.values()) == source.single_reads
+            metadata = source.single_reads + source.summary_batches
+            assert sum(source.regions.values()) == metadata
             print(f"PASS {kib} KiB, 128 MiB SHA-256, payload {source.batch_reads}, "
-                  f"metadata {source.single_reads} {dict(source.regions)}", flush=True)
+                  f"metadata {metadata} {dict(source.regions)}, SSA batches {source.summary_batches}", flush=True)
 
 
 def main():
@@ -136,7 +153,6 @@ def main():
             profile_window(dll, partition, manifest)
             return
         source = CountingImage(partition, batch=not args.single_block)
-        source.reset_counts()
         with opened(dll, source) as volume:
             if args.batch_kib:
                 dll.set_read_limit(volume.handle, args.batch_kib // 4)

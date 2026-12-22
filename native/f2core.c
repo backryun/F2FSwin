@@ -175,10 +175,10 @@ static int read_fs_block(F2_VOLUME *v, uint32_t address, uint8_t *out)
     return F2_OK;
 }
 
-/* One summary page and one page per tree depth. Preserve the original
+/* One summary page, one page per tree depth and the SIT. Preserve the original
  * slot for the first block so mount and single-page callers can keep
  * using it. Additional slots use only the spare bytes on 4 KiB volumes. */
-static const unsigned split_pages[] = { DATA_SUMMARY_PAGE, NODE_PAGE, CP_FIRST_PAGE, CP_SECOND_PAGE };
+static const unsigned split_pages[] = { DATA_SUMMARY_PAGE, NODE_PAGE, CP_FIRST_PAGE, CP_SECOND_PAGE, SIT_PAGE };
 _Static_assert(F2_CACHE_KEYS == F2_CACHE_PAGES +
     sizeof(split_pages) / sizeof(split_pages[0]) * (F2_CACHE_WAYS - 1u), "wrong cache key count");
 _Static_assert(F2_CACHE_KEYS <= 32, "cache masks too small");
@@ -262,8 +262,22 @@ static int bitmap_selects_second(F2_VOLUME *v, uint32_t start, uint32_t bit,
     return F2_OK;
 }
 
+/* Node and data segments often use distant SIT pages. Keep them in
+ * separate halves of the existing scratch page, sharing hits when both
+ * live on the same page. Mount, recovery and 16 KiB use the original slot. */
+static unsigned sit_slot(const F2_VOLUME *v, uint32_t sit, int is_node)
+{
+    unsigned slot = cache_slot(v, 4, (sit & 1u) + (is_node ? 2u : 0u));
+    if ((v->scratch_valid & (1u << slot)) && v->scratch_address[slot] == sit)
+        return slot;
+    unsigned other = cache_slot(v, 4, (sit & 1u) + (is_node ? 0u : 2u));
+    if ((v->scratch_valid & (1u << other)) && v->scratch_address[other] == sit)
+        return other;
+    return slot;
+}
+
 /* A returned record can point into SIT_PAGE. Consume it before the next lookup. */
-static int sit_record(F2_VOLUME *v, uint32_t segment, const uint8_t **result)
+static int find_sit_record(F2_VOLUME *v, uint32_t segment, int is_node, const uint8_t **result)
 {
     const uint8_t *entry = NULL;
     for (uint32_t i = 0; i < v->sit_journal_count; ++i) {
@@ -280,15 +294,21 @@ static int sit_record(F2_VOLUME *v, uint32_t segment, const uint8_t **result)
             return status;
         /* Unlike NAT, the two SIT copies are contiguous halves. */
         uint32_t sit = v->sit + index + (second ? v->sit_bytes * 8 : 0);
-        status = load_page(v, sit, SIT_PAGE);
+        unsigned slot = sit_slot(v, sit, is_node);
+        status = load_page(v, sit, slot);
         if (status != F2_OK)
             return status;
-        entry = v->scratch[SIT_PAGE] + (segment % SIT_PER_BLOCK(v)) * SIT_RECORD_SIZE;
+        entry = cache_page(v, slot) + (segment % SIT_PER_BLOCK(v)) * SIT_RECORD_SIZE;
         if (!valid_sit_record(entry))
             return F2_BAD;
     }
     *result = entry;
     return F2_OK;
+}
+
+static int sit_record(F2_VOLUME *v, uint32_t segment, const uint8_t **result)
+{
+    return find_sit_record(v, segment, 0, result);
 }
 
 static int check_live_block(F2_VOLUME *v, uint32_t address, int is_node)
@@ -297,13 +317,45 @@ static int check_live_block(F2_VOLUME *v, uint32_t address, int is_node)
         return F2_BAD;
     uint32_t relative = address - v->main_blk;
     const uint8_t *entry;
-    int status = sit_record(v, relative / BLOCKS_PER_SEGMENT, &entry);
+    int status = find_sit_record(v, relative / BLOCKS_PER_SEGMENT, is_node, &entry);
     if (status != F2_OK)
         return status;
     uint32_t type = le16(entry) >> SIT_TYPE_SHIFT;
     if ((type >= DATA_SUMMARIES) != is_node ||
         !msb_bit(entry + 2, relative % BLOCKS_PER_SEGMENT))
         return F2_BAD;
+    return F2_OK;
+}
+
+/* On a sequential segment crossing, four aligned SSA pages fit exactly
+ * in the existing 16 KiB summary buffer. Checkpoint summaries always use
+ * individual reads. Never treat prefetched bytes as proof of ownership. */
+static int load_summary(F2_VOLUME *v, uint32_t summary, unsigned slot, uint32_t address)
+{
+    if ((v->scratch_valid & (1u << slot)) && v->scratch_address[slot] == summary)
+        return F2_OK;
+    if (slot != DATA_SUMMARY_PAGE || v->block_size != F2_BLOCK || !v->read_blocks ||
+        v->read_limit < F2_CACHE_WAYS || v->recovery.count || v->recovery.orphan_count ||
+        summary < v->ssa || summary % F2_CACHE_WAYS || address != v->last_data + 1 ||
+        (address - v->main_blk) % BLOCKS_PER_SEGMENT ||
+        (uint64_t)(summary - v->ssa) + F2_CACHE_WAYS > main_segments(v))
+        return load_page(v, summary, slot);
+
+    uint32_t mask = 1u << slot;
+    for (unsigned i = 1; i < F2_CACHE_WAYS; ++i) {
+        unsigned next = cache_slot(v, 0, summary + i);
+        if ((v->scratch_valid & (1u << next)) && v->scratch_address[next] == summary + i)
+            return load_page(v, summary, slot);
+        mask |= 1u << next;
+    }
+    /* A short or failed read may have overwritten every old slot. */
+    v->scratch_valid &= ~mask;
+    int rc = v->read_blocks(v->context, summary, F2_CACHE_WAYS, v->scratch[DATA_SUMMARY_PAGE]);
+    if (rc == F2_BATCH_IO) return load_page(v, summary, slot);
+    if (rc != F2_OK) return F2_IO;
+    for (unsigned i = 0; i < F2_CACHE_WAYS; ++i)
+        v->scratch_address[cache_slot(v, 0, summary + i)] = summary + i;
+    v->scratch_valid |= mask;
     return F2_OK;
 }
 
@@ -343,7 +395,7 @@ static int check_data_owner(F2_VOLUME *v, uint32_t address, uint32_t nid, uint32
     }
 
     unsigned slot = cache_slot(v, 0, summary);
-    int status = load_page(v, summary, slot);
+    int status = load_summary(v, summary, slot, address);
     if (status != F2_OK)
         return status;
     const uint8_t *page = cache_page(v, slot) + start;
@@ -352,6 +404,7 @@ static int check_data_owner(F2_VOLUME *v, uint32_t address, uint32_t nid, uint32
     const uint8_t *entry = page + entry_pos;
     if (le32(entry) != nid || le16(entry + 5) != offset || entry[4] != version)
         return F2_BAD;
+    v->last_data = address;
     return F2_OK;
 }
 

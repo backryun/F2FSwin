@@ -6,11 +6,12 @@ from collections import Counter
 import ctypes as c
 import hashlib
 from pathlib import Path
+import struct
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from random_layout import BLOCK, COUNT, FILE_HASH, FIRST, FIRST_SUMMARY, START, fragment
-from test_core import BAD, IO, Image, OK, bind, fixture, opened, page
+from test_core import BAD, BATCH_IO, IO, Image, OK, bind, fixture, opened, page, sit_location, u32
 
 
 def offsets(pages):
@@ -87,6 +88,102 @@ def test_summary_replacement(dll, sample):
     print("PASS summary collisions, failed replacement, independent slot and cached owner checks.")
 
 
+def redirect_block(image, target, version=0):
+    # Move logical block 2561 of large.bin to the start of an unused segment.
+    sample = image.data
+    pointer = 8193 * BLOCK + 670 * 4
+    assert u32(sample, pointer) == 10241
+    segment, bit, _, table, _, record = sit_location(sample, target)
+    assert bit == 0 and not (u32(sample, record) & 0x3ff)
+    image.mutate(pointer, struct.pack("<I", target))
+    image.mutate(record, struct.pack("<HB", 0x401, 0x80))
+    summary = u32(sample, 1024 + 88) + segment
+    image.mutate(summary * BLOCK, struct.pack("<IBH", 254, version, 670))
+    image.mutate(target * BLOCK, page(sample, 10241))
+    return table
+
+
+def test_sit_replacement(dll, sample):
+    # The final segment uses a different SIT page from the node and its
+    # other data. A failed read must leave the original page usable.
+    image = Image(sample, batch=True)
+    other = redirect_block(image, 32256)
+    first = sit_location(sample, 10240)[3]
+    assert first != other
+    with opened(dll, image) as volume:
+        node = volume.inode(249)
+        start = 2560 * BLOCK
+        assert volume.read(node, start, BLOCK) == (OK, page(sample, 10240))
+        image.failed.update((first, other))
+        assert volume.read(node, start + BLOCK, BLOCK) == (IO, b"")
+        assert volume.read(node, start, BLOCK) == (OK, page(sample, 10240))
+        image.failed.remove(other)
+        assert volume.read(node, start + BLOCK, BLOCK) == (OK, page(sample, 10241))
+        image.failed.add(other)
+        assert volume.read(node, start, BLOCK) == (OK, page(sample, 10240))
+        assert volume.read(node, start + BLOCK, BLOCK) == (OK, page(sample, 10241))
+    print("PASS separate SIT pages survive alternating reads and a failed refill.")
+
+
+def test_summary_batch(dll, sample):
+    # Logical block 2560 starts segment 12, the first page of an aligned SSA run.
+    boundary = 2560 * BLOCK
+    summary = FIRST_SUMMARY + 3
+    first = 10240
+
+    class Window(Image):
+        def __init__(self, error=OK):
+            super().__init__(sample, batch=True)
+            self.error = error
+            self.runs = []
+
+        def read_blocks(self, context, index, count, dest):
+            self.runs.append((index, count))
+            if self.error:
+                c.memset(dest, 0xa5, count * BLOCK)
+                return self.error
+            return super().read_blocks(context, index, count, dest)
+
+    for error, fail_demand, expected in ((BATCH_IO, False, OK), (BATCH_IO, True, IO), (IO, False, IO)):
+        image = Window(error)
+        with opened(dll, image) as volume:
+            node = volume.inode(249)
+            assert volume.read(node, boundary - BLOCK, BLOCK) == (OK, page(sample, first - 1))
+            if fail_demand:
+                image.failed.add(summary)
+            data = page(sample, first) if expected == OK else b""
+            assert volume.read(node, boundary, BLOCK) == (expected, data)
+            assert image.runs == [(summary, 4)]
+            # The failed batch dirtied all slots, including the one just used.
+            image.failed.add(summary - 1)
+            assert volume.read(node, boundary - BLOCK, BLOCK) == (IO, b"")
+
+    for sequential in (False, True):
+        image = Window()
+        with opened(dll, image) as volume:
+            node = volume.inode(249)
+            if sequential:
+                dll.set_read_limit(volume.handle, 3)
+                assert volume.read(node, boundary - BLOCK, BLOCK)[0] == OK
+            assert volume.read(node, boundary, BLOCK) == (OK, page(sample, first))
+            assert not image.runs
+
+    # Point the following logical block into segment 13. Its summary must
+    # be served from the preceding batch and checked only when referenced.
+    for version in (0, 1):
+        image = Window()
+        redirect_block(image, first + 512, version)
+        with opened(dll, image) as volume:
+            node = volume.inode(249)
+            assert volume.read(node, boundary - BLOCK, BLOCK)[0] == OK
+            assert volume.read(node, boundary, BLOCK) == (OK, page(sample, first))
+            assert image.runs == [(summary, 4)]
+            image.failed.add(summary + 1)
+            expected = (BAD, b"") if version else (OK, page(sample, first + 1))
+            assert volume.read(node, boundary + BLOCK, BLOCK) == expected
+    print("PASS bounded SSA reads, demand retry, failed batch eviction and prefetched ownership.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dll", type=Path)
@@ -101,6 +198,8 @@ def main():
     profile(dll, fragment(sample), "fragmented", reference, args.compare)
     if not args.compare:
         test_summary_replacement(dll, sample)
+        test_sit_replacement(dll, sample)
+        test_summary_batch(dll, sample)
 
 
 if __name__ == "__main__":

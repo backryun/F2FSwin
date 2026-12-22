@@ -9,11 +9,10 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_core import (
-    BAD, BLOCK_SIZE, CANCELLED, END, FILE, FIXTURES, IO, OK, SIT_RECORD_SIZE, Image, Node, bind, fixture,
+    BAD, BATCH_IO, BLOCK_SIZE, CANCELLED, END, FILE, FIXTURES, IO, OK, SIT_RECORD_SIZE, Image, Node, bind, fixture,
     opened, rewrite_inode, sit_location, sit_without_block, u32,
 )
 
-BATCH_IO = 10
 Direct = c.c_uint32 * 4
 STORE = c.CFUNCTYPE(None, c.c_void_p, c.POINTER(Node), c.c_int, c.c_void_p, c.POINTER(Direct))
 

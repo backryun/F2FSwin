@@ -116,6 +116,10 @@ static int TransferBlocks(const F2_VCB *v, F2_BLOCK_IO *io, BOOLEAN verifying,
     }
     IoFreeIrp(request);
     io->Status = status;
+    /* Only a local device error can be confined to a speculative page.
+     * Preserve verification, media changes and cancellation for the caller. */
+    if (count > 1 && (status == STATUS_DEVICE_DATA_ERROR || status == STATUS_CRC_ERROR ||
+                      status == STATUS_IO_DEVICE_ERROR)) return F2_BATCH_IO;
     if (!NT_SUCCESS(status)) return F2_IO;
     if (out != io->Bounce) RtlCopyMemory(out, io->Bounce, bytes);
     return F2_OK;
@@ -204,6 +208,7 @@ static F2_READER *ClaimReader(F2_VCB *v)
         fs->scratch = reader->Pages;
         fs->scratch_valid = 0;
         fs->mapped_nodes = 0;
+        fs->last_data = 0;
         fs->decoded = NULL;
         fs->previous = NULL;
         fs->reserve = NULL;
@@ -560,6 +565,7 @@ NTSTATUS F2Verify(F2_VCB *v, PVPB vpb)
          * backing pages, including when verification returns a retryable error. */
         v->Fs.scratch_valid = 0;
         v->Fs.mapped_nodes = 0;
+        v->Fs.last_data = 0;
         int rc = f2_mount(check, ReadBlock, v, min(capacity, v->Capacity),
                           ReserveWorkspace, v->Scratch, GrowRecovery);
         v->Verifying = FALSE;
