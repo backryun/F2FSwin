@@ -709,17 +709,64 @@ def test_batched_reads(dll, data, node, first_pointer):
         assert segment not in struct.unpack_from("<III", checkpoint(data)[1], 84)
         return (ssa + segment) * BLOCK_SIZE + 7 * slot
 
-    fragment = RecordingImage()
-    order = (0, 1, 5, 6, 4, 2, 3)
-    fragment.mutate(first_pointer, struct.pack("<7I", *(pages[i] for i in order)))
-    for logical, original in enumerate(order):
-        record = summary_entry(pages[original])
-        assert struct.unpack_from("<IBH", data, record) == (node.ino, 0, original)
-        fragment.mutate(record + 5, struct.pack("<H", logical))
+    def reordered(order):
+        image = RecordingImage()
+        image.mutate(first_pointer, struct.pack(f"<{len(order)}I", *(pages[i] for i in order)))
+        for logical, original in enumerate(order):
+            record = summary_entry(pages[original])
+            assert struct.unpack_from("<IBH", data, record) == (node.ino, 0, original)
+            image.mutate(record + 5, struct.pack("<H", logical))
+        return image, b"".join(page(data, pages[i]) for i in order)
+
+    # Include both ends of the byte-sized index range. All mappings must
+    # be checked before submitting the first physical run of the window.
+    shuffled = list(range(MAX_READ_BLOCKS))
+    random.Random(917).shuffle(shuffled)
+    for order in ((0, 1, 5, 6, 4, 2, 3), list(reversed(range(MAX_READ_BLOCKS))), shuffled):
+        fragment, expected = reordered(order)
+        with opened(dll, fragment) as volume:
+            dll.set_read_limit(volume.handle, MAX_READ_BLOCKS)
+            assert volume.read(node, 0, len(expected)) == (OK, expected)
+            assert fragment.payload == [(first, len(order))]
+        fragment.payload.clear()
+        fragment.flip(summary_entry(pages[order[-1]]) + 4)
+        with opened(dll, fragment) as volume:
+            dll.set_read_limit(volume.handle, MAX_READ_BLOCKS)
+            assert volume.read(node, 0, len(expected)) == (BAD, b"")
+            assert not fragment.payload
+
+    # Never bridge the two unrequested blocks, even when the device
+    # would fail a read of either one. Abort on an error in the second run.
+    fragment, expected = reordered((6, 0, 5, 1, 7, 2))
+    fragment.failed.update((first + 3, first + 4, first + 6))
     with opened(dll, fragment) as volume:
-        expected = b"".join(page(data, pages[i]) for i in order)
+        assert volume.read(node, 0, len(expected)) == (IO, b"")
+        assert fragment.payload == [(first, 3), (first + 5, 3)]
+        fragment.failed.remove(first + 6)
+        fragment.payload.clear()
+        fragment.cancel = True
+        buffer = (c.c_uint8 * len(expected))()
+        done = c.c_uint32(0xffffffff)
+        result = dll.f2_read_cancellable(volume.handle, c.byref(node), 0, buffer, len(expected),
+                                         c.byref(done), c.byref(flag))
+        assert (result, done.value, fragment.payload) == (CANCELLED, 0, [(first, 3)])
+        fragment.cancel = False
+        flag.value = 0
         assert volume.read(node, 0, len(expected)) == (OK, expected)
-        assert fragment.payload == [(first, 2), (first + 5, 2), (first + 4, 1), (first + 2, 2)]
+
+    fragment, expected = reordered((2, 0, 1, 3, 6, 4, 5, 7))
+    with opened(dll, fragment) as volume:
+        dll.set_read_limit(volume.handle, 4)
+        assert volume.read(node, 0, len(expected)) == (OK, expected)
+        assert fragment.payload == [(first, 4), (first + 4, 4)]
+    fragment.mutate(first_pointer + 3 * 4, bytes(4))
+    fragment.failed.add(first + 3)
+    fragment.payload.clear()
+    with opened(dll, fragment) as volume:
+        expected = expected[:3 * BLOCK_SIZE] + bytes(BLOCK_SIZE) + expected[4 * BLOCK_SIZE:]
+        assert volume.read(node, 0, len(expected)) == (OK, expected)
+        assert fragment.payload == [(first, 3), (first + 4, 4)]
+    print("PASS reordered reads, bounds, gaps, holes, corrupt owner, I/O error, cancellation and retry.")
 
     sparse = RecordingImage()
     sparse.mutate(first_pointer + 2 * 4, bytes(4))

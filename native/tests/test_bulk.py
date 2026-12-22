@@ -30,6 +30,7 @@ class CountingImage(Image):
 
     def reset_counts(self):
         self.single_reads = 0
+        self.payload_singles = 0
         self.batch_reads = 0
         self.batched_blocks = 0
         self.summary_batches = 0
@@ -40,6 +41,13 @@ class CountingImage(Image):
         self.single_reads += 1
         if self.regions is not None:
             sit, nat, ssa, main = self.boundaries
+            if self.fragmented:
+                # The pinned test window spans 64 closed segments with
+                # one intervening node segment, as in New-BulkDisk.py.
+                segment = (index - main) // 512
+                if 1994 <= segment <= 2058 and segment != 2048:
+                    self.payload_singles += 1
+                    return super().read_block(context, index, dest)
             region = ("checkpoint" if index < sit else "SIT" if index < nat else
                       "NAT" if index < ssa else "SSA" if index < main else "nodes")
             self.regions[region] += 1
@@ -100,9 +108,8 @@ def check_file(volume, name, node, reference):
 
 
 def profile_window(dll, partition, manifest):
-    # Use the last 128 whole MiB below 4 GiB. On this dense fixture all
-    # payload blocks must arrive through the multi-block callback, leaving
-    # single reads in the main area attributable to node pages.
+    # Use the last 128 whole MiB below 4 GiB. Older readers fetch each
+    # interleaved page separately. Keep those reads out of node counts.
     start = 4096 - 128
     hashes = manifest["files"]["bulk.bin"]["chunks"]
     for kib in (64, 128, 256, 512, 1024):
@@ -113,6 +120,8 @@ def profile_window(dll, partition, manifest):
             node = files["bulk.bin"]
             assert node.size == SIZES["bulk.bin"]
             source.reset_counts()
+            source.fragmented = manifest["partition_sha256"] == (
+                "7b09445b4aafd65af65025974bfbd38f733b33089529c4f2f0fda4233c05f0d5")
             source.regions = Counter()
             buf = (ctypes.c_uint8 * MIB)()
             done = ctypes.c_uint32()
@@ -124,10 +133,11 @@ def profile_window(dll, partition, manifest):
                                      out, step, ctypes.byref(done))
                     assert rc == OK and done.value == step, (chunk, pos, rc, done.value)
                 assert hashlib.sha256(buf).hexdigest() == hashes[chunk], chunk
-            assert source.batched_blocks * BLOCK_SIZE == 128 * MIB
-            metadata = source.single_reads + source.summary_batches
+            assert (source.batched_blocks + source.payload_singles) * BLOCK_SIZE == 128 * MIB
+            payload = source.payload_singles + source.batch_reads
+            metadata = source.single_reads - source.payload_singles + source.summary_batches
             assert sum(source.regions.values()) == metadata
-            print(f"PASS {kib} KiB, 128 MiB SHA-256, payload {source.batch_reads}, "
+            print(f"PASS {kib} KiB, 128 MiB SHA-256, payload {payload}, "
                   f"metadata {metadata} {dict(source.regions)}, SSA batches {source.summary_batches}", flush=True)
 
 

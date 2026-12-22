@@ -55,20 +55,31 @@ def profile(dll, data, label, reference, compare):
                 rc, buf = volume.read(node, (START + i) * BLOCK, pages * BLOCK)
                 assert rc == OK and buf == reference[i * BLOCK:(i + pages) * BLOCK], (label, pages, i, rc)
             if not compare:
-                payload = 256 if label == "contiguous" else 256 * pages
+                payload = 256 if label == "contiguous" else 256 * min(pages, 4)
                 assert image.calls == {"node": 4, "SSA": 4, "data": payload}, image.calls
             print(f"PASS {label} {pages * 4:2} KiB {image.calls.total()} reads {dict(image.calls)}")
 
 
 def test_summary_replacement(dll, sample):
-    # Segments 6 and 10 share a slot. A failed refill must evict its
-    # previous occupant, while the summary for segment 9 stays usable.
-    image = Image(sample, batch=True)
+    # Segments 6 and 10 have the same low address bits. Both should fit.
     first, other, collision = FIRST_SUMMARY - 3, FIRST_SUMMARY, FIRST_SUMMARY + 1
+    image = Image(sample, batch=True)
+    with opened(dll, image) as volume:
+        node = volume.inode(249)
+        for _ in range(2):
+            assert volume.read(node, 0, BLOCK) == (OK, page(sample, 7168))
+            assert volume.read(node, (START + 512) * BLOCK, BLOCK) == (OK, page(sample, FIRST + 512))
+            image.failed.update((first, collision))
+
+    # Fill all four slots before the failed refill. It must evict only
+    # the oldest page, while the summary for segment 9 stays usable.
+    image = Image(sample, batch=True)
     with opened(dll, image) as volume:
         node = volume.inode(249)
         assert volume.read(node, 0, BLOCK) == (OK, page(sample, 7168))
         assert volume.read(node, START * BLOCK, BLOCK) == (OK, page(sample, FIRST))
+        for i in (1024, 1536):
+            assert volume.read(node, (START + i) * BLOCK, BLOCK) == (OK, page(sample, FIRST + i))
         image.failed.update((first, other, collision))
         assert volume.read(node, (START + 512) * BLOCK, BLOCK) == (IO, b"")
         assert volume.read(node, 0, BLOCK) == (IO, b"")

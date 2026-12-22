@@ -501,8 +501,10 @@ is disabled on volumes with replay or orphan records.
 
 On 4 KiB volumes these readers divide the existing 16 KiB buffers for
 data summaries, the three node tree levels and the segment information
-table (SIT) into four slots each. The low two bits of the summary block
-address or node ID select the slot. The SIT reserves two slots each for
+table (SIT) into four slots each. Node IDs select slots by their low
+two bits. The reader searches all four summary slots and replaces them
+in rotation so interleaved segments can share the cache even when their
+addresses have the same low bits. The SIT reserves two slots each for
 node and data segments. Both can reuse a matching page in either pair.
 The parser checks the full block address or node identity on every hit.
 A 16 KiB volume still uses each buffer as a single page.
@@ -514,6 +516,18 @@ the transfer limit. Checkpoint summaries are read individually. All four
 slots are invalidated before the transfer. On a retryable device error
 the reader retries only the requested page. It checks each summary
 entry against the node ID, offset and NAT version when the block is used.
+
+If an ordinary read encounters a physical gap, the parser can group
+adjacent blocks anywhere within the current request. It checks each
+mapping in file order, sorts the indices of the validated blocks by
+disk address and reads each contiguous run once. For runs that need
+reordering it copies pages from the reader's existing transfer buffer
+to their file offsets before issuing the next read. The window contains
+at most 256 whole 4 KiB blocks and stops at a hole, the transfer limit
+or the end of the request. It never reads across an unrequested gap.
+This path requires at least four full blocks available in the window.
+Compressed files, fs-verity, replay and orphan records use their existing
+read paths.
 
 An ordinary file read of at least 128 KiB can run while another thread
 lists a directory or reads another file on the same volume. At
@@ -670,6 +684,12 @@ chunk and counts both requests and blocks. Use `--batch-kib` with 128,
 batching. Use `--profile` to count payload and metadata reads for requests
 from 64 KiB to 1 MiB. The guest's `-Phase Sequential` times the same
 128 MiB just below 4 GiB, excluding the per-MiB hash checks.
+To interleave that window across groups of four segments, pass
+`--fragmented` to [New-BulkDisk.py](tests/New-BulkDisk.py) with
+f2fs-tools 1.17.0. The generator checks the entire source image against
+the pinned layout before changing the temporary image. Use separate
+output directories and attach only one copy at a time, since both
+layouts share the same disk and partition identifiers.
 The [random read test](tests/Test-GuestRandom.ps1) compares the same
 4–64 KiB seeks in a contiguous extent and a copy interleaved across
 four segments. The [parser test](tests/test_random.py) checks the data

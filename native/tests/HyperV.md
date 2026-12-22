@@ -2,6 +2,34 @@
 
 시험 결과의 SHA-256과 수치는 각 절에 명시된 당시 빌드를 기준으로 한다.
 
+## 단편화된 대용량 파일의 읽기와 복사 · 2026년 12월 23일
+
+[생성기](New-BulkDisk.py)의 `--fragmented` 옵션은 `bulk.bin`(4,294,979,641바이트)에서 4 GiB 직전 128 MiB만 재배치한다. 4 KiB 블록을 네 세그먼트에 번갈아 놓고 8 MiB마다 다음 네 세그먼트로 이동한다. 노드 세그먼트는 건너뛴다. 블록 주소, SSA 소유권 항목과 inode 체크섬을 갱신하고 기존 연속 구간 정보를 지웠다. Linux의 `fsck.f2fs --dry-run -f`가 통과했다. 연속 배치 원본과 단편화 사본의 파일 전체 SHA-256은 `fc63b6265d6e5dfb24cc8ba9be067b486101167dee85f9cb411b26dc6ec844f3`이다.
+
+Windows 11 x64 게스트에서 `7e41d03`과 수정 빌드를 차례로 설치했다. 둘 다 `f2fswin.sys`에만 Driver Verifier 표준 검사를 적용했다. [게스트 시험](Test-GuestBulk.ps1)의 `Sequential`로 재배치한 구간을 읽고 `Browse`로 폴더 조회와 다른 파일 열기를 반복하면서 `File.Copy`로 파일 전체를 NTFS에 복사했다. 표는 빌드별 세 번의 중앙값이고 SHA-256 계산 시간은 제외했다.
+
+| 작업 | 변경 전 (MiB/s) | 변경 후 (MiB/s) | 배율 |
+|---|---:|---:|---:|
+| 64 KiB 읽기 | 29.83 | 96.81 | 3.25배 |
+| 128 KiB 읽기 | 30.10 | 166.97 | 5.55배 |
+| 256 KiB 읽기 | 29.69 | 305.14 | 10.28배 |
+| 512 KiB 읽기 | 30.70 | 580.20 | 18.90배 |
+| 1 MiB 읽기 | 29.84 | 955.00 | 32.00배 |
+| 전체 파일 NTFS 복사 | 528.17 | 1,364.78 | 2.58배 |
+
+Hyper-V에서 순차 읽기 세 번의 VHD 읽기 횟수는 508,399회에서 49,162회로 줄었다. 전체 복사 시간은 7.755초에서 3.001초로 줄었다. 복사 중 조회 표본은 709개에서 291개로 달라졌다. 두 시험 모두 VHD 쓰기는 0건이었고 연결 직후 오류 카운터 3은 늘지 않았다. 모든 NTFS 복사본의 해시가 일치했고, 분리한 VHD의 GPT, 파티션, 푸터와 전체 해시도 원본과 일치했다. 수정 빌드는 스레드 1개와 8개로 두 파일의 같은 64개 구간에서 4 GiB 경계와 EOF까지 확인했다.
+
+[파서 시험](test_bulk.py)에서 128 MiB를 1 MiB씩 읽을 때 데이터 호출은 32,768회에서 512회로, SSA 읽기는 1,086회에서 64회로 줄었다. 파일 전체의 하위 읽기 호출은 39,407회에서 6,129회로 줄었고 연속 배치 원본은 두 빌드 모두 5,700회였다. 이 시험은 한 요청 안에서 인접한 물리 블록이 여러 묶음으로 모이는 경우를 측정한다. 모든 블록이 서로 떨어져 있으면 합칠 수 있는 요청이 없다. 측정 시간은 호스트 작업과 디스크 캐시에 따라 달라진다.
+
+WSL에 f2fs-tools 1.17.0을 준비한 뒤 호스트에서 아래 명령으로 재현한다. 생성기는 변환 직전 이미지의 SHA-256이 일치할 때만 재배치한다. 두 배치의 GPT 식별자가 같아서 VM에는 한 번에 한 사본만 연결한다.
+
+```powershell
+$dir = '.lab/fragmented/disks'
+uv run --no-project -- python -I native/tests/New-BulkDisk.py --output-dir $dir --fragmented
+uv run --no-project -- python -I native/tests/test_bulk.py .lab/native_tests/f2core-tests.dll $dir --profile
+uv run --no-project -- python -I native/tests/test_bulk.py .lab/native_tests/f2core-tests.dll $dir --batch-kib 1024
+```
+
 ## 대용량 순차 읽기의 SIT 캐시와 SSA 미리 읽기 · 2026년 12월 23일
 
 Windows 11 x64 게스트에서 `a8d20af`와 수정 빌드를 차례로 시험했다. 두 번 모두 `f2fswin.sys`에만 Driver Verifier 표준 검사를 적용했다. 같은 [시험 디스크](New-BulkDisk.py)의 `bulk.bin`은 4,294,979,641바이트, `sidecar.bin`은 16 MiB다.

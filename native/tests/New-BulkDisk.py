@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import struct
 import subprocess
 import tempfile
 from uuid import UUID
@@ -67,7 +68,68 @@ def write_inputs(source):
     return files
 
 
-def prepare_image(distro, tool_dir, staging):
+def interleave_tail(path):
+    """Interleave four closed segments at a time in the 128 MiB below 4 GiB."""
+    block = 4096
+    # This transformation uses the exact NAT and SSA layout of the pinned
+    # f2fs-tools 1.17.0 image. Never apply it to a different allocation.
+    with path.open("r+b") as image:
+        if hashlib.file_digest(image, "sha256").hexdigest() != (
+                "1ce80724050b3c717b9bd99496c250530da20dbcaf6b56b252a0a7cdf0d6ed0b"):
+            raise ValueError("Unexpected source image for the fragmented bulk layout")
+
+        def read(index, size=block):
+            image.seek(index * block)
+            data = image.read(size)
+            if len(data) != size:
+                raise ValueError("Short read in bulk layout")
+            return bytearray(data)
+
+        def write(index, data):
+            image.seek(index * block)
+            image.write(data)
+
+        # Segment 2048 holds nodes. All other segments in this range
+        # contain only data of bulk.bin. Keep every allocation bit intact.
+        segments = [s for s in range(1994, 2059) if s != 2048]
+        nat = read(2560 + 2)
+        nodes = {}
+        for start in range(0, len(segments), 4):
+            group = segments[start:start + 4]
+            first = [11264 + s * 512 for s in group]
+            data = [read(b, 512 * block) for b in first]
+            summaries = [read(8704 + s) for s in group]
+            for lane, segment in enumerate(group):
+                summary = bytearray(summaries[lane])
+                payload = bytearray(512 * block)
+                for j in range(512):
+                    src, i = divmod(4 * j + lane, 512)
+                    entry = summaries[src][7 * i:7 * i + 7]
+                    nid, version, slot = struct.unpack("<IBH", entry)
+                    ver, owner, addr = struct.unpack_from("<BII", nat, (nid - 910) * 9)
+                    if owner != 4 or version != ver or slot >= 1018:
+                        raise ValueError("Unexpected summary owner")
+                    if addr not in nodes:
+                        nodes[addr] = read(addr)
+                    if struct.unpack_from("<I", nodes[addr], 4 * slot)[0] != first[src] + i:
+                        raise ValueError("Unexpected data pointer")
+                    struct.pack_into("<I", nodes[addr], 4 * slot, first[lane] + j)
+                    summary[7 * j:7 * j + 7] = entry
+                    payload[j * block:(j + 1) * block] = data[src][i * block:(i + 1) * block]
+                write(first[lane], payload)
+                write(8704 + segment, summary)
+        for addr, raw in nodes.items():
+            write(addr, raw)
+        # Drop the cached extent and refresh the inode checksum.
+        inode = read(13312)
+        inode[348:360] = bytes(12)
+        inode[368:372] = bytes(4)
+        seed = FS_ID.bytes + inode[-20:-16] + inode[68:72]
+        struct.pack_into("<I", inode, 368, zlib.crc32(seed + inode) ^ 0xffffffff)
+        write(13312, inode)
+
+
+def prepare_image(distro, tool_dir, staging, fragmented):
     def wsl(*args, **kwargs):
         return subprocess.run(["wsl.exe", "--distribution", distro, "--exec", *args],
                               check=True, **kwargs)
@@ -94,6 +156,8 @@ def prepare_image(distro, tool_dir, staging):
         wsl(tool("mkfs.f2fs"), "-t", "0", "-l", VOLUME_LABEL, "-U", str(FS_ID),
             "-r", "-T", "1700000000", "-O", features, linux_image)
         wsl(tool("sload.f2fs"), "-f", linux_work + "/source", "-T", "1700000000", linux_image)
+        if fragmented:
+            interleave_tail(work / "bulk.img")
         wsl(tool("fsck.f2fs"), "--dry-run", "-f", linux_image)
         print("Packing the verified partition into a fixed VHD", flush=True)
         return pack_image(work / "bulk.img", staging, files)
@@ -148,6 +212,8 @@ def main():
     parser.add_argument("--output-dir", required=True, type=Path)
     parser.add_argument("--distro", default="Ubuntu-26.04", help="WSL distribution to run f2fs-tools.")
     parser.add_argument("--wsl-tools", help="Absolute Linux directory containing extracted f2fs-tools.")
+    parser.add_argument("--fragmented", action="store_true",
+                        help="Interleave the last 128 MiB below 4 GiB on the pinned 1.17.0 layout.")
     parser.add_argument("--verify-copy", type=Path, metavar="VHD",
                         help="Compare a detached copy with the original without mounting either.")
     args = parser.parse_args()
@@ -175,7 +241,7 @@ def main():
             parser.error("the VHD or manifest already exists")
         with tempfile.TemporaryDirectory(dir=output) as temp:
             staging = Path(temp)
-            manifest = prepare_image(args.distro, args.wsl_tools, staging)
+            manifest = prepare_image(args.distro, args.wsl_tools, staging, args.fragmented)
             staged_manifest = staging / manifest_path.name
             staged_manifest.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
             staged_vhd = staging / vhd.name

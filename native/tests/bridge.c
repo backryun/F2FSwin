@@ -21,6 +21,7 @@ static int hash_test(void *context, uint32_t digest_bytes, const uint8_t *data,
 typedef struct {
     F2_VOLUME fs;
     F2_SCRATCH scratch;
+    uint8_t *transfer;
     uint8_t *buffer[F2_WORK_COUNT];
     uint32_t bytes[F2_WORK_COUNT], limit;
 } TEST_VOLUME;
@@ -120,6 +121,10 @@ TEST_API uint32_t workspace_bytes(F2_VOLUME *volume)
 
 TEST_API void set_read_blocks(F2_VOLUME *volume, F2_READ_BLOCKS callback)
 {
+    TEST_VOLUME *v = (TEST_VOLUME *)volume;
+    if (callback && !v->transfer)
+        v->transfer = malloc(F2_MAX_READ_BLOCKS * F2_BLOCK);
+    volume->read_buffer = v->transfer;
     volume->read_blocks = callback;
 }
 
@@ -136,11 +141,13 @@ TEST_API F2_VOLUME *new_volume(void)
 TEST_API void delete_volume(F2_VOLUME *volume)
 {
     if (volume) {
+        TEST_VOLUME *v = (TEST_VOLUME *)volume;
         free(volume->orphans);
         free(volume->log);
         free(volume->runs);
+        free(v->transfer);
         for (unsigned i = 0; i < F2_WORK_COUNT; ++i)
-            free(((TEST_VOLUME *)volume)->buffer[i]);
+            free(v->buffer[i]);
     }
     free(volume);
 }

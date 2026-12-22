@@ -175,6 +175,7 @@ static VOID GrowReadBuffer(F2_READER *reader, uint64_t bytes)
     reader->Io.Bounce = buffer;
     reader->Io.BounceBlocks = blocks;
     reader->Fs.read_limit = blocks;
+    reader->Fs.read_buffer = buffer;
 }
 
 /* Gate protects insertion and removal. Busy lets a reader hand its slot
@@ -205,10 +206,12 @@ static F2_READER *ClaimReader(F2_VCB *v)
         fs->context = reader;
         fs->read_block = PrivateBlock;
         fs->read_blocks = PrivateBlocks;
+        fs->read_buffer = reader->Io.Bounce;
         fs->scratch = reader->Pages;
         fs->scratch_valid = 0;
         fs->mapped_nodes = 0;
         fs->last_data = 0;
+        fs->summary_next = 0;
         fs->decoded = NULL;
         fs->previous = NULL;
         fs->reserve = NULL;
@@ -415,6 +418,7 @@ static VOID FreeReadBuffers(F2_VCB *v)
     v->Io.Bounce = NULL;
     v->Io.BounceBlocks = 0;
     v->Fs.read_blocks = NULL;
+    v->Fs.read_buffer = NULL;
 }
 
 static VOID FreeVolume(_In_ __drv_freesMem(Mem) PDEVICE_OBJECT device)
@@ -451,6 +455,7 @@ static VOID EnableReadBatches(F2_VCB *v)
     v->Io.Bounce = bounce;
     v->Io.BounceBlocks = F2_DEFAULT_READ_BLOCKS;
     v->Fs.read_blocks = ReadBlocks;
+    v->Fs.read_buffer = bounce;
 }
 
 NTSTATUS F2Mount(PDRIVER_OBJECT driver, PIO_STACK_LOCATION stack)
@@ -566,6 +571,7 @@ NTSTATUS F2Verify(F2_VCB *v, PVPB vpb)
         v->Fs.scratch_valid = 0;
         v->Fs.mapped_nodes = 0;
         v->Fs.last_data = 0;
+        v->Fs.summary_next = 0;
         int rc = f2_mount(check, ReadBlock, v, min(capacity, v->Capacity),
                           ReserveWorkspace, v->Scratch, GrowRecovery);
         v->Verifying = FALSE;
@@ -586,6 +592,7 @@ NTSTATUS F2Verify(F2_VCB *v, PVPB vpb)
             check->decode_zstd = DecodeZstd;
             check->hash = HashBytes;
             check->read_blocks = v->Fs.read_blocks;
+            check->read_buffer = v->Fs.read_buffer;
             v->Sectors = sectors;
             FreeRecovery(&v->Fs);
             RtlCopyMemory(&v->Fs, check, sizeof(*check));

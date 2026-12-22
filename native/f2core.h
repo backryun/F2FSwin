@@ -121,9 +121,12 @@ typedef struct {
     uint32_t checkpoint_block, scratch_valid, scratch_address[F2_CACHE_KEYS];
     uint32_t mapped_nodes; /* Slots with a validated checkpoint mapping. */
     uint32_t last_data; /* Previous checked physical address, for SSA read-ahead only. */
+    uint8_t summary_next; /* Rotate individual refills across the summary buffer. */
     uint8_t node_version[F2_CACHE_KEYS];
     uint8_t (*scratch)[F2_MAX_BLOCK];
-    uint32_t cluster_blocks[F2_MAX_CLUSTER_PAGES - 1u];
+    /* Plain reads and cluster decoding never need the address array together. */
+    uint32_t data_blocks[F2_MAX_READ_BLOCKS];
+    uint8_t read_order[F2_MAX_READ_BLOCKS];
     /* Both entries share one file key. A null decoded pointer invalidates
      * both, including when verification takes over either workspace. */
     const uint8_t *decoded, *previous;
@@ -131,6 +134,9 @@ typedef struct {
     uint32_t decoded_ino, decoded_block, decoded_pages, decoded_mode;
     F2_READ_BLOCKS read_blocks; /* Install after a successful mount. */
     uint32_t read_limit; /* Maximum run in 4 KiB units, independent of block_size. */
+    /* Optional private transfer buffer, at least read_limit units. Its
+     * contents expire at the next lower read. Never aliases caller output. */
+    uint8_t *read_buffer;
     F2_HASH hash;
     uint32_t *orphans; /* Sorted inode numbers, separate from reusable workspace. */
     F2_LOG_NODE *log; /* One allocation with five trailing arrays of log indices. */

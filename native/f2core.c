@@ -114,6 +114,8 @@ enum {
 };
 
 _Static_assert(sizeof(F2_VOLUME) <= 55u * 1024u, "volume storage exceeds budget");
+_Static_assert(F2_MAX_READ_BLOCKS >= F2_MAX_CLUSTER_PAGES - 1u, "short cluster address array");
+_Static_assert(F2_MAX_READ_BLOCKS <= UINT8_MAX + 1u, "read index too small");
 _Static_assert(sizeof(((F2_VOLUME *)0)->sit_journal[0].record) == SIT_RECORD_SIZE,
     "wrong SIT journal record storage");
 _Static_assert(DIRECTORY_PAGE + 1 == F2_CACHE_PAGES, "wrong cache page count");
@@ -327,31 +329,46 @@ static int check_live_block(F2_VOLUME *v, uint32_t address, int is_node)
     return F2_OK;
 }
 
-/* On a sequential segment crossing, four aligned SSA pages fit exactly
- * in the existing 16 KiB summary buffer. Checkpoint summaries always use
- * individual reads. Never treat prefetched bytes as proof of ownership. */
-static int load_summary(F2_VOLUME *v, uint32_t summary, unsigned slot, uint32_t address)
+/* Interleaved data segments may straddle a node segment and collide
+ * modulo four. Search all four tags before replacing the oldest page. */
+static int load_summary(F2_VOLUME *v, uint32_t summary, unsigned *slot, uint32_t address)
 {
-    if ((v->scratch_valid & (1u << slot)) && v->scratch_address[slot] == summary)
-        return F2_OK;
-    if (slot != DATA_SUMMARY_PAGE || v->block_size != F2_BLOCK || !v->read_blocks ||
-        v->read_limit < F2_CACHE_WAYS || v->recovery.count || v->recovery.orphan_count ||
-        summary < v->ssa || summary % F2_CACHE_WAYS || address != v->last_data + 1 ||
-        (address - v->main_blk) % BLOCKS_PER_SEGMENT ||
-        (uint64_t)(summary - v->ssa) + F2_CACHE_WAYS > main_segments(v))
-        return load_page(v, summary, slot);
+    *slot = DATA_SUMMARY_PAGE;
+    if (v->block_size != F2_BLOCK || !v->read_blocks || v->recovery.count || v->recovery.orphan_count)
+        return load_page(v, summary, *slot);
 
-    uint32_t mask = 1u << slot;
-    for (unsigned i = 1; i < F2_CACHE_WAYS; ++i) {
-        unsigned next = cache_slot(v, 0, summary + i);
-        if ((v->scratch_valid & (1u << next)) && v->scratch_address[next] == summary + i)
-            return load_page(v, summary, slot);
-        mask |= 1u << next;
+    uint32_t mask = 0;
+    int neighbor = 0;
+    for (unsigned i = 0; i < F2_CACHE_WAYS; ++i) {
+        unsigned key = cache_slot(v, 0, i);
+        mask |= 1u << key;
+        if (!(v->scratch_valid & (1u << key))) continue;
+        uint32_t cached = v->scratch_address[key];
+        if (cached == summary) {
+            *slot = key;
+            return F2_OK;
+        }
+        if (cached > summary && cached - summary < F2_CACHE_WAYS) neighbor = 1;
+    }
+    /* Fetch four aligned SSA pages only at a sequential segment crossing.
+     * Keep checkpoint summaries and already cached neighbors independent. */
+    if (neighbor || v->read_limit < F2_CACHE_WAYS || summary < v->ssa ||
+        summary % F2_CACHE_WAYS || address != v->last_data + 1 ||
+        (address - v->main_blk) % BLOCKS_PER_SEGMENT ||
+        (uint64_t)(summary - v->ssa) + F2_CACHE_WAYS > main_segments(v)) {
+        *slot = cache_slot(v, 0, v->summary_next);
+        int status = load_page(v, summary, *slot);
+        if (status == F2_OK) v->summary_next = (uint8_t)((v->summary_next + 1u) % F2_CACHE_WAYS);
+        return status;
     }
     /* A short or failed read may have overwritten every old slot. */
     v->scratch_valid &= ~mask;
+    v->summary_next = 0;
     int rc = v->read_blocks(v->context, summary, F2_CACHE_WAYS, v->scratch[DATA_SUMMARY_PAGE]);
-    if (rc == F2_BATCH_IO) return load_page(v, summary, slot);
+    if (rc == F2_BATCH_IO) {
+        v->summary_next = 1;
+        return load_page(v, summary, *slot);
+    }
     if (rc != F2_OK) return F2_IO;
     for (unsigned i = 0; i < F2_CACHE_WAYS; ++i)
         v->scratch_address[cache_slot(v, 0, summary + i)] = summary + i;
@@ -394,8 +411,8 @@ static int check_data_owner(F2_VOLUME *v, uint32_t address, uint32_t nid, uint32
         break;
     }
 
-    unsigned slot = cache_slot(v, 0, summary);
-    int status = load_summary(v, summary, slot, address);
+    unsigned slot;
+    int status = load_summary(v, summary, &slot, address);
     if (status != F2_OK)
         return status;
     const uint8_t *page = cache_page(v, slot) + start;
@@ -1703,10 +1720,10 @@ static int read_packed(F2_VOLUME *v, uint8_t *out, uint32_t count, const volatil
     uint32_t limit = run_limit(v);
     for (uint32_t i = 0; i < count;) {
         if (cancel && *cancel) return F2_CANCELLED;
-        uint32_t first = v->cluster_blocks[i];
+        uint32_t first = v->data_blocks[i];
         uint32_t run = 1;
         while (run < limit && run < count - i &&
-               (uint64_t)first + run == v->cluster_blocks[i + run])
+               (uint64_t)first + run == v->data_blocks[i + run])
             ++run;
         if (run == 1) {
             int status = read_fs_block(v, first, out);
@@ -1752,7 +1769,7 @@ static int read_cluster(F2_VOLUME *v, const F2_NODE *node, uint8_t version, F2_P
             continue; /* Trailing reserved slots or released reservations. */
         if (count != i - 1u)
             return F2_BAD;
-        v->cluster_blocks[count++] = address;
+        v->data_blocks[count++] = address;
     }
     if (!count)
         return F2_BAD;
@@ -2039,6 +2056,67 @@ static int listed_address(F2_VOLUME *v, const F2_NODE *node, const F2_DIRECT *di
                                page, direct->block[page], block);
 }
 
+/* A gap interrupted an otherwise batchable read. The first run and the
+ * block immediately after it have already passed the normal mapping checks.
+ * Stop at holes and never include an unrequested block to bridge a gap. */
+static int read_fragments(F2_VOLUME *v, const F2_NODE *node, uint8_t version,
+    F2_PATH_NODE path[3], uint64_t page, uint32_t first, uint32_t next,
+    uint32_t limit, uint32_t *count, uint8_t *out, const volatile uint8_t *cancel)
+{
+    uint32_t *blocks = v->data_blocks;
+    uint8_t *order = v->read_order;
+    uint32_t n = *count;
+    for (uint32_t i = 0; i < n; ++i) blocks[i] = first + i;
+    blocks[n++] = next;
+    while (n < limit) {
+        if (cancel && *cancel) return F2_CANCELLED;
+        int rc = address_for_page(v, node, version, path, page + n, &blocks[n]);
+        if (rc != F2_OK) return rc;
+        if (!blocks[n]) break;
+        ++n;
+    }
+
+    /* Sort only indices, never file data. The window is at most 256
+     * pages. Increasing runs append without searching or moving bytes. */
+    for (uint32_t i = 0; i < n; ++i) {
+        uint32_t pos = i;
+        if (i && blocks[order[i - 1]] > blocks[i]) {
+            uint32_t lo = 0;
+            while (lo < pos) {
+                uint32_t mid = (lo + pos) / 2;
+                if (blocks[order[mid]] < blocks[i]) lo = mid + 1;
+                else pos = mid;
+            }
+            memmove(order + pos + 1, order + pos, i - pos);
+        }
+        order[pos] = (uint8_t)i;
+    }
+
+    for (uint32_t i = 0; i < n;) {
+        if (cancel && *cancel) return F2_CANCELLED;
+        uint32_t start = blocks[order[i]], run = 1;
+        int scatter = 0;
+        while (i + run < n && (uint64_t)start + run == blocks[order[i + run]]) {
+            if (order[i + run] != order[i] + run) scatter = 1;
+            ++run;
+        }
+        uint8_t *dest = scatter ? v->read_buffer : out + order[i] * F2_BLOCK;
+        int rc = run == 1 ? v->read_block(v->context, start, dest) :
+                            v->read_blocks(v->context, start, run, dest);
+        if (rc != F2_OK) return F2_IO;
+        if (scatter) {
+            /* The next lower transfer may overwrite the entire buffer. */
+            for (uint32_t j = 0; j < run; ++j) {
+                if (cancel && *cancel) return F2_CANCELLED;
+                memcpy(out + order[i + j] * F2_BLOCK, dest + j * F2_BLOCK, F2_BLOCK);
+            }
+        }
+        i += run;
+    }
+    *count = n;
+    return F2_OK;
+}
+
 int f2_read_listed(F2_VOLUME *v, const F2_NODE *node, uint64_t offset, uint8_t *out,
                    uint32_t length, uint32_t *done, const volatile uint8_t *cancel,
                    const F2_DIRECT *direct)
@@ -2131,10 +2209,11 @@ int f2_read_listed(F2_VOLUME *v, const F2_NODE *node, uint64_t offset, uint8_t *
                 uint32_t left = node->cluster_pages - (uint32_t)(page % node->cluster_pages);
                 if (limit > left) limit = left;
             }
-            while (count < full && count < limit) {
+            uint32_t next = 0;
+            if (limit > full) limit = full;
+            while (count < limit) {
                 if (cancel && *cancel)
                     return F2_CANCELLED;
-                uint32_t next;
                 status = direct ? listed_address(v, node, direct, inode_version, page + count, &next) :
                     address_for_page(v, node, inode_version, cached, page + count, &next);
                 if (status != F2_OK)
@@ -2142,6 +2221,16 @@ int f2_read_listed(F2_VOLUME *v, const F2_NODE *node, uint64_t offset, uint8_t *
                 if ((uint64_t)block + count != next)
                     break;
                 ++count;
+            }
+            if (count < limit && next && limit >= 4 && v->read_buffer &&
+                v->block_size == F2_BLOCK && !direct && !node->cluster_pages &&
+                !node->compression && !v->recovery.count && !v->recovery.orphan_count) {
+                status = read_fragments(v, node, inode_version, cached, page, block,
+                                        next, limit, &count, out + copied, cancel);
+                if (status != F2_OK) return status;
+                copied += count * F2_BLOCK;
+                offset += count * F2_BLOCK;
+                continue;
             }
         }
         if (cancel && *cancel)
