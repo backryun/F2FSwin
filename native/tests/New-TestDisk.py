@@ -921,6 +921,8 @@ def main():
                          help="Create a large Linux 7.3.8 directory with three aliases.")
     options.add_argument("--many", type=Path, metavar="WORKDIR",
                          help="Pack the optional large directory from make_lookup_fixture.py --many.")
+    options.add_argument("--small", type=Path, metavar="WORKDIR",
+                         help="Pack the optional NTFS copy source from make_lookup_fixture.py --small.")
     options.add_argument("--links", dest="layout", action="store_const", const=LINKS_READ_ONLY,
                          help="Create a read-only Linux 7.3.8 disk with hard and symbolic links.")
     options.add_argument("--lz4", dest="layout", action="store_const", const=LZ4_READ_ONLY,
@@ -942,13 +944,24 @@ def main():
     parser.set_defaults(layout=READ_ONLY)
     args = parser.parse_args()
     layout = args.layout
-    if args.many:
-        work = args.many.resolve()
-        digest = (work / "many-7.3.8.sha256").read_text(encoding="ascii").strip()
+    if args.many or args.small:
+        work = (args.many or args.small).resolve()
+        stem = "many-7.3.8" if args.many else "small-7.3.8"
+        digest = (work / f"{stem}.sha256").read_text(encoding="ascii").strip()
         if len(digest) != 64 or any(ch not in "0123456789abcdef" for ch in digest):
             parser.error("invalid directory fixture SHA-256")
+    if args.small:
         layout = DiskLayout(
-            "many-7.3.8", Fixture(work / "many-7.3.8.img.gz", digest, "F2FS Many"),
+            stem, Fixture(work / f"{stem}.img.gz", digest, "F2FS Small"),
+            UUID("6245aab3-26d7-4ce4-986a-d710243f0875"),
+            UUID("ddef4d0c-954c-42ac-8f59-69a70a3241f0"),
+            UUID("1bc390f5-0894-4730-be7b-22c065024ce1"),
+            GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
+        )
+        configure_geometry(128 * MIB, 17)
+    elif args.many:
+        layout = DiskLayout(
+            stem, Fixture(work / f"{stem}.img.gz", digest, "F2FS Many"),
             UUID("2621854e-4b38-41ab-a851-0b26de98de26"),
             UUID("ed6208b6-8e87-4448-a511-bb507dc66de2"),
             UUID("09ea7c63-57da-49c7-8e68-54e3ccbf041f"),

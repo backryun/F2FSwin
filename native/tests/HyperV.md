@@ -2,6 +2,41 @@
 
 시험 결과의 SHA-256과 수치는 각 절에 명시된 당시 빌드를 기준으로 한다.
 
+## F2FS에서 NTFS로 작은 파일 4,096개 복사 · 2026년 12월 22일
+
+Windows 11 x64 게스트에서 `b30cfff`와 상위 폴더 경로를 재사용하는 빌드를 비교했다. SDK·WDK 10.0.28000.3231을 사용했고 `f2fswin.sys`에만 Driver Verifier 표준 검사를 적용했다. 한 번에 하나씩 같은 고정 VHD의 새 복사본을 연결했다.
+
+[Test-GuestSmallCopy.ps1](Test-GuestSmallCopy.ps1)은 `DirectoryInfo.GetFiles`로 목록을 한 번 읽고 이름순으로 정렬한다. 파일 크기는 64, 512, 2,048, 8,192바이트 순으로 반복되며 각각 1,024개다. 한 회에 11,075,584바이트를 게스트의 NTFS로 복사한다. 복사 시간은 `File.Copy` 루프만 측정했다. 매회 파일 이름, 길이와 SHA-256을 확인하고 복사본을 지운 뒤 다음 회를 시작했다.
+
+| 빌드와 마운트 | 첫 목록 (ms) | 복사 1·2·3회 (ms) | 복사 중앙값 (ms) | VHD 읽기 요청 | 읽은 바이트 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `b30cfff` | 1,759.38 | 6,207.59 / 5,843.15 / 5,624.87 | 5,843.15 | 52,981 | 230,735,872 |
+| 경로 재사용 1 | 1,635.41 | 5,145.01 / 4,360.86 / 4,299.06 | 4,360.86 | 26,568 | 122,548,224 |
+| 경로 재사용 2 | 1,593.51 | 4,274.69 / 4,661.39 / 4,461.99 | 4,461.99 | 26,568 | 122,548,224 |
+
+VHD 열은 드라이브 문자 연결 전부터 검사 종료까지 원본 가상 디스크의 Hyper-V 카운터 증가분이다. 목록 조회와 쓰기 권한 거부 검사도 포함한다. 연결 직후 오류 카운터는 세 번 모두 3이었고 시험 중에는 증가하지 않았다. 쓰기 요청은 0회였다. 분리 후 Verifier가 보고한 페이징 풀과 비페이징 풀 할당은 매번 0이었다. 페이징 풀 최대 사용량은 721,088바이트에서 722,208바이트로 늘었다.
+
+9회에 걸쳐 복사한 파일 36,864개의 이름, 길이와 SHA-256이 모두 일치했다. 분리 후 세 복사본의 GPT, 파티션, 푸터와 전체 SHA-256도 원본과 일치했다.
+
+기존 빌드 3회와 변경 후 6회의 복사 시간 중앙값은 각각 5.843초와 4.411초였다. 기존 빌드부터 순서대로 실행했고 호스트 캐시는 비우지 않았다. 호스트 부하와 NTFS 파일 생성 비용이 포함된 수치다. 이 경로 최적화는 색인을 완성한 뒤 같은 폴더의 파일을 여는 경우에 적용한다.
+
+### 재현
+
+아래 `$runtime`과 `$tools`는 Linux 7.3.8 커널과 시험 도구 디렉터리다. Linux에서 파일을 만든 뒤 `ro,norecovery`로 다시 마운트해 해시 목록과 대조한다.
+
+```powershell
+uv run --no-sync -- python -I native/tests/make_lookup_fixture.py --small --runtime $runtime --tools $tools --workdir .lab/small-linux
+uv run --no-sync -- python -I native/tests/New-TestDisk.py --small .lab/small-linux --output-dir .lab/small-disks
+```
+
+`small-7.3.8.vhd`의 복사본을 시험 VM에 연결한다. `.lab/small-linux/small.sha256`과 [Test-GuestMount.ps1](Test-GuestMount.ps1)을 복사 시험 스크립트와 같은 폴더에 둔다. 게스트에서 패키지 시험 폴더가 있고 드라이버가 실행 중일 때 `.\Test-GuestSmallCopy.ps1 -VMId $vmId -Letter T`를 실행한다. 분리 후 호스트에서 두 번째 명령에 `--verify-copy $copy`를 추가해 원본과 비교한다.
+
+| 대상 | SHA-256 |
+| --- | --- |
+| 변경 전 `f2fswin.sys` (서명 전) | `4976bd25fe1494427bba4c445750c2124839cf05137962cae800cc3e832fc36c` |
+| 변경 후 `f2fswin.sys` (서명 전) | `ad8824a058e22270c25856b44ab04427885b0b76d56f4fa767a9b573eb55e709` |
+| 고정 VHD | `e155588c0e9cd70e3b13df9a54c2e7237baa0e6066282c084ecc25cedb739e2d` |
+
 ## 인접 inode를 묶어서 읽을 때의 첫 목록 조회 · 2026년 12월 17일
 
 아래 24,580개 항목 시험에서 사용한 Windows 11 x64 게스트와 동일한 VHD, SDK·WDK, Driver Verifier 설정을 사용했다. [Test-GuestMany.ps1](Test-GuestMany.ps1)을 실행할 때마다 새 VHD 복사본을 연결했다. 파일 하나를 미리 연 다음 `DirectoryInfo.GetFiles`로 첫 목록 조회와 두 번의 반복 조회를 측정했다. 게스트의 마운트별 캐시는 매번 새로 만들었고 호스트의 저장장치 캐시는 비우지 않았다.

@@ -41,6 +41,11 @@ typedef struct _F2_NAMES {
     ULONG Ino, Pages, Building;
     uint64_t NextCursor;
     CHILD_PAGE *Page;
+    /* One exact absolute prefix for this index, including the last slash. */
+    F2_NODE Directory;
+    USHORT PrefixBytes;
+    BOOLEAN Sensitive;
+    WCHAR Prefix[512];
     CHILD_ROW *Bucket[NAME_BUCKETS];
 } NAMES;
 
@@ -464,6 +469,15 @@ NTSTATUS F2Resolve(F2_VCB *v, PIO_STACK_LOCATION sp, F2_CCB *c, F2_NODE *node)
         return STATUS_NAME_TOO_LONG;
     ULONG n = bytes / sizeof(WCHAR);
     ULONG pos = relative ? (base + slash) / sizeof(WCHAR) : 1;
+    /* Copying siblings would otherwise reload the same ancestors and evict
+     * the child's NAT page on every open. Only skip complete components.
+     * The normal lookup still handles the final name and any links. */
+    NAMES *index = v->Names;
+    if (!relative && index && index->PrefixBytes && index->Sensitive == sensitive &&
+        bytes > index->PrefixBytes && RtlEqualMemory(full, index->Prefix, index->PrefixBytes)) {
+        *node = index->Directory;
+        pos = index->PrefixBytes / sizeof(WCHAR);
+    }
     LINK_LIMIT limit = {0};
     while (pos < n) {
         ULONG start = pos;
@@ -484,6 +498,18 @@ NTSTATUS F2Resolve(F2_VCB *v, PIO_STACK_LOCATION sp, F2_CCB *c, F2_NODE *node)
         n = c->Name.Length / sizeof(WCHAR);
         if (node->kind != F2_SYMLINK) {
             ++pos;
+            /* Child can replace the index. Never retain an alias, a path
+             * rewritten by case folding, or a path reached through a link. */
+            index = v->Names;
+            if (!relative && !c->ThroughLink && pos < n && node->kind == F2_DIR &&
+                index && index->Ino == node->ino && pos <= RTL_NUMBER_OF(index->Prefix) &&
+                pos * sizeof(WCHAR) <= supplied.Length &&
+                RtlEqualMemory(full, supplied.Buffer, pos * sizeof(WCHAR))) {
+                index->Directory = *node;
+                index->Sensitive = sensitive;
+                index->PrefixBytes = (USHORT)(pos * sizeof(WCHAR));
+                RtlCopyMemory(index->Prefix, full, index->PrefixBytes);
+            }
             continue;
         }
 

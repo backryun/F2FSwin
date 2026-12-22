@@ -6,6 +6,7 @@ import gzip
 import hashlib
 from pathlib import Path
 import shutil
+import stat
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -13,6 +14,47 @@ from make_cluster_fixture import run_vm
 from make_lz4_fixture import IMAGE_BYTES, SETUP, initramfs, kernel_files, tool_files
 
 STEM = "lookup-7.3.8"
+SMALL_SIZES = (64, 512, 2048, 8192)
+
+
+def small_files():
+    files = {}
+    hashes = []
+    for i in range(4096):
+        name = f"small/item-{i:04d}.bin"
+        data = hashlib.shake_256(name.encode("ascii")).digest(SMALL_SIZES[i % len(SMALL_SIZES)])
+        files["input/" + name] = (stat.S_IFREG | 0o644, data)
+        hashes.append(hashlib.sha256(data).hexdigest() + "  " + name + "\n")
+    return files, "".join(hashes).encode("ascii")
+
+
+WRITE_SMALL = r"""
+/usr/sbin/mkfs.f2fs -f -t 0 -l F2FS-SMALL -O extra_attr,inode_checksum,sb_checksum /dev/vda
+$bb mount -t f2fs -o rw,inline_data,inline_dentry /dev/vda /mnt/f2fs
+cd /mnt/f2fs
+$bb mkdir small
+for file in /input/small/*; do
+    $bb cp "$file" small/
+done
+cd /
+$bb umount /mnt/f2fs
+$bb sync
+echo LOOKUP-WRITTEN
+$bb poweroff -f
+"""
+
+VERIFY_SMALL = r"""
+$bb mount -t f2fs -o ro,norecovery /dev/vda /mnt/f2fs
+cd /mnt/f2fs
+test "$($bb ls -1 small | $bb wc -l)" -eq 4096
+$bb sha256sum -c /small.sha256 >/dev/null
+cd /
+$bb umount /mnt/f2fs
+echo LOOKUP-VERIFIED
+$bb poweroff -f
+"""
+
+
 WRITE = r"""
 /usr/sbin/mkfs.f2fs -f -t 0 -l F2FS-LOOKUP -O extra_attr,inode_checksum,sb_checksum /dev/vda
 $bb mount -t f2fs -o rw,inline_data,inline_dentry /dev/vda /mnt/f2fs
@@ -64,7 +106,9 @@ def main():
     parser.add_argument("--runtime", type=Path, required=True)
     parser.add_argument("--tools", type=Path, required=True)
     parser.add_argument("--workdir", type=Path, required=True)
-    parser.add_argument("--many", action="store_true", help="Build the optional 24,580-entry benchmark image.")
+    cases = parser.add_mutually_exclusive_group()
+    cases.add_argument("--many", action="store_true", help="Build the optional 24,580-entry benchmark image.")
+    cases.add_argument("--small", action="store_true", help="Build 4,096 small files for the NTFS copy test.")
     args = parser.parse_args()
     count = 24576 if args.many else 8192
     length = 2 * IMAGE_BYTES if args.many else IMAGE_BYTES
@@ -79,8 +123,14 @@ def main():
     runtime = args.runtime.resolve(strict=True)
     kernel, files = kernel_files(runtime)
     (work / "vmlinuz-virt").write_bytes(kernel)
-    initramfs(work / "write.gz", files | tool_files(args.tools.resolve(strict=True)), setup + write)
-    initramfs(work / "verify.gz", files, setup + verify)
+    inputs, checks = {}, {}
+    if args.small:
+        stem, write, verify = "small-7.3.8", WRITE_SMALL, VERIFY_SMALL
+        inputs, manifest = small_files()
+        checks["small.sha256"] = (stat.S_IFREG | 0o644, manifest)
+        (work / "small.sha256").write_bytes(manifest)
+    initramfs(work / "write.gz", files | tool_files(args.tools.resolve(strict=True)) | inputs, setup + write)
+    initramfs(work / "verify.gz", files | checks, setup + verify)
     image = work / f"{stem}.img"
     with image.open("xb") as output:
         output.truncate(length)
@@ -95,9 +145,12 @@ def main():
     with image.open("rb") as source, archive.open("xb") as output:
         with gzip.GzipFile(filename="", mode="wb", fileobj=output, mtime=0) as stream:
             shutil.copyfileobj(source, stream)
-    if args.many:
+    if args.many or args.small:
         (work / f"{stem}.sha256").write_text(digest + "\n", encoding="ascii")
-    print(f"PASS Linux 7.3.8, {count:,} numbered files, case variants, Unicode and three hard links")
+    if args.small:
+        print("PASS Linux 7.3.8, 4,096 small files verified against SHA-256")
+    else:
+        print(f"PASS Linux 7.3.8, {count:,} numbered files, case variants, Unicode and three hard links")
     print(digest, image.name)
     print(hashlib.sha256(archive.read_bytes()).hexdigest(), archive.name)
 

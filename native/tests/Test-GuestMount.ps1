@@ -28,6 +28,7 @@ param(
     [Parameter(ParameterSetName='Links')][switch]$Links,
     [Parameter(ParameterSetName='Lookup')][switch]$Lookup,
     [Parameter(ParameterSetName='Many')][switch]$Many,
+    [Parameter(ParameterSetName='Small')][switch]$Small,
     [Parameter(ParameterSetName='LargeNat')][switch]$LargeNat,
     [Parameter(ParameterSetName='Sectors')][ValidateRange(1,6)][int]$SectorCase,
     [Parameter(ParameterSetName='Control')][switch]$WritableBacking,
@@ -279,6 +280,10 @@ if ($Bulk) {
     $diskBytes = 320GB + 2MB
     $partitionBytes = 320GB
     $writeProbe = 'after.bin'
+} elseif ($Small) {
+    $diskId = [guid]'6245aab3-26d7-4ce4-986a-d710243f0875'
+    $partId = [guid]'ddef4d0c-954c-42ac-8f59-69a70a3241f0'
+    $writeProbe = 'small\item-0000.bin'
 } elseif ($Many) {
     $diskId = [guid]'2621854e-4b38-41ab-a851-0b26de98de26'
     $partId = [guid]'ed6208b6-8e87-4448-a511-bb507dc66de2'

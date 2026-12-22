@@ -45,6 +45,7 @@ enum {
     FOLD_EXPANDING_DIR, FOLD_EXPANDING_FILE
 };
 static BOOLEAN TestLinks;
+static ULONG largeDir;
 static ULONG nextCalls, probeCalls, syntheticCount, failNext, inodeCalls, failInode;
 static int probeResult = F2_END;
 static const struct {
@@ -196,7 +197,7 @@ int f2_inode(F2_VOLUME *v, uint32_t ino, F2_NODE *out)
             out->casefold = ino == FOLD_DIR || ino == FOLD_SUBDIR || ino == FOLD_EXPANDING_DIR;
             out->links = ino == LINK_DATA ? 3 : (out->kind == F2_DIR ? 2 : 1);
             out->size = links[i].target ? (uint64_t)strlen(links[i].target) :
-                (out->kind == F2_DIR ? 0 : 14);
+                (out->kind == F2_DIR ? (ino == largeDir ? 40960 : 0) : 14);
             return F2_OK;
         }
         return F2_BAD;
@@ -1005,6 +1006,60 @@ static void LargeListing(void)
     puts("PASS large listings, partial scans, filters, retries, cache collisions and release.");
 }
 
+static void SiblingOpens(void)
+{
+    F2_CCB resolved;
+    F2_NODE node;
+    largeDir = LINK_NESTED;
+    Check(f2_inode(&volume.Fs, largeDir, &node) == F2_OK);
+    fcb.Node = node;
+    Handle();
+    while (RunQ(FileNamesInformation, 0, sizeof(output), NULL) == STATUS_SUCCESS)
+        Check(written);
+    Check(volume.Names);
+    Handle(); /* Release the search pattern, keeping the volume index. */
+    /* A symlink to the indexed directory must still be followed each time. */
+    for (int i = 0; i < 2; ++i) {
+        ULONG calls = nextCalls;
+        Check(ResolvePath(L"\\directory\\Child", NULL, 0, 0, &resolved, &node) == STATUS_SUCCESS);
+        Check(resolved.ThroughLink && node.ino == LINK_CHILD && nextCalls > calls);
+        ReleasePath(&resolved);
+    }
+    PCWSTR path = L"\\Sub\\Nested\\Child";
+    Check(ResolvePath(path, NULL, 0, 0, &resolved, &node) == STATUS_SUCCESS);
+    ReleasePath(&resolved);
+    ULONG calls = nextCalls, reads = inodeCalls;
+    Check(ResolvePath(L"\\Sub\\Nested\\child", NULL, 0, 0, &resolved, &node) == STATUS_SUCCESS);
+    CheckName(path, resolved.Name.Buffer, resolved.Name.Length);
+    Check(!resolved.ThroughLink && node.ino == LINK_CHILD && nextCalls == calls && inodeCalls == reads + 1);
+    ReleasePath(&resolved);
+    failInode = 1;
+    Check(ResolvePath(path, NULL, 0, 0, &resolved, &node) == STATUS_IO_DEVICE_ERROR);
+    ReleasePath(&resolved);
+    Check(ResolvePath(L"\\Sub\\Nested\\missing", NULL, 0, 0, &resolved, &node) == STATUS_OBJECT_NAME_NOT_FOUND);
+    ReleasePath(&resolved);
+    Check(ResolvePath(L"\\Sub\\Nested\\\\Child", NULL, 0, 0, &resolved, &node) == STATUS_OBJECT_NAME_INVALID);
+    ReleasePath(&resolved);
+    Check(nextCalls == calls);
+    Check(ResolvePath(L"\\Sub\\NestedX\\Child", NULL, 0, 0, &resolved, &node) == STATUS_OBJECT_PATH_NOT_FOUND);
+    ReleasePath(&resolved);
+    Check(ResolvePath(L"\\sub\\Nested\\Child", NULL, SL_CASE_SENSITIVE, 0, &resolved, &node) ==
+          STATUS_OBJECT_PATH_NOT_FOUND);
+    ReleasePath(&resolved);
+    failNext = 1;
+    Check(ResolvePath(path, NULL, SL_CASE_SENSITIVE, 0, &resolved, &node) == STATUS_IO_DEVICE_ERROR);
+    ReleasePath(&resolved);
+    F2DropNames(&volume);
+    F2DropInodes(&volume);
+    failNext = 1;
+    CheckPathError(path, 0, STATUS_IO_DEVICE_ERROR);
+    largeDir = 0;
+    fcb.Node = volume.Fs.root;
+    Handle();
+    Check(!allocations);
+    puts("PASS sibling opens, prefix boundaries, link traversal, case mode, child errors and invalidation.");
+}
+
 static void Paths(void)
 {
     static VPB testVpb;
@@ -1014,6 +1069,7 @@ static void Paths(void)
     HardLinks();
     Indexes();
     LargeListing();
+    SiblingOpens();
     CheckPath(L"\\", L"\\", LINK_ROOT, F2_DIR, 3);
     CheckPath(L"\\alias.bin", L"\\Alias.bin", LINK_DATA, F2_FILE, 3);
     CheckPath(L"\\Sub\\Hard.bin", L"\\Sub\\Hard.bin", LINK_DATA, F2_FILE, 3);

@@ -285,6 +285,13 @@ skipped by a filter and extend only a contiguous scan starting at offset
 zero. A short output buffer can cause a retry. An indexed seek to the end
 cannot publish an incomplete directory.
 
+After a full scan the index can also remember one absolute path to that
+directory, up to 512 UTF-16 code units including the final backslash.
+Opening another child with the same path spelling and case-sensitivity
+mode skips the walk from the root. The driver still resolves the child
+name and checks its inode. Relative opens and paths through symbolic links
+do not populate the prefix. Dropping the index discards the prefix too.
+
 For directories larger than two blocks, enumeration also saves validated
 inode metadata in up to 64 paged pool allocations of 512 entries each
 (3.25 MiB per volume on x64). A subsequent lookup must resolve the name
