@@ -3,3 +3,11 @@
 native/vendor/** -text
 tests/fixtures/*.gz binary
 tests/fixtures/*.xz binary
+
+# Exclude tests, fixtures and development tools from GitHub language statistics.
+native/tests/** -linguist-detectable
+tests/** -linguist-detectable
+tools/** -linguist-detectable
+native/Build.ps1 -linguist-detectable
+native/WindowsKit.ps1 -linguist-detectable
+native/vendor/unicode/generate.py -linguist-detectable
