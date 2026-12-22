@@ -918,6 +918,23 @@ static uint64_t external_slots(const F2_VOLUME *v, uint32_t direct)
     return (uint64_t)direct * (2u + 2u * POINTERS(v) + POINTERS(v) * POINTERS(v));
 }
 
+/* Minimum on-disk i_blocks for a hole-free, uncompressed file. Each level
+ * has two roots in the inode before it needs the next level. Count only
+ * the nodes required to reach EOF, without reading any of them. */
+static uint64_t dense_blocks(const F2_VOLUME *v, const F2_NODE *node, uint64_t pages)
+{
+    uint64_t blocks = 1 + pages + (node->xattr_nid != 0);
+    if (pages <= node->addresses) return blocks;
+    uint32_t slots = POINTERS(v);
+    uint64_t direct = (pages - node->addresses + slots - 1) / slots;
+    blocks += direct;
+    if (direct > 2) {
+        uint64_t indirect = (direct - 2 + slots - 1) / slots;
+        blocks += indirect + (indirect > 2);
+    }
+    return blocks;
+}
+
 static int parse_inode(F2_VOLUME *v, uint32_t ino, uint32_t address, const uint8_t *p,
                        int orphan, F2_NODE *out)
 {
@@ -1027,15 +1044,28 @@ static int parse_inode(F2_VOLUME *v, uint32_t ino, uint32_t address, const uint8
     if (node.kind == F2_SYMLINK && !node.unsupported && (!node.size || node.size > F2_SYMLINK_MAX))
         return F2_BAD;
 
-    /* No F2FS sparse flag. Look for evidence already in the inode without
-     * walking a large file during directory enumeration. i_blocks includes
-     * the inode and may also include nodes, xattrs or preallocation. Never
-     * infer the location of a hole from this count. */
+    /* F2FS has no sparse flag. Preallocation can hide a deficit, so also
+     * inspect the inode's address slots. Only map_page locates data for a
+     * range query. This path must not reuse the shared batch buffer for I/O. */
     if (node.kind == F2_FILE && !node.unsupported && !node.inline_data &&
         !node.cluster_pages && !node.verity) {
         uint64_t pages = (node.size + v->block_size - 1) / v->block_size;
-        if (pages > le64(p + 24) - 1)
+        if (dense_blocks(v, &node, pages) > le64(p + 24))
             node.sparse = 1;
+        if (!node.sparse && pages > node.addresses && !v->recovery.count) {
+            /* A whole subtree may be absent even with reservations past
+             * EOF. During replay individual leaves can replace a gap. */
+            uint64_t remaining = pages - node.addresses, width = POINTERS(v);
+            for (unsigned i = 0; i < 5; ++i) {
+                if (!le32(p + INODE_NIDS(v) + 4 * i)) {
+                    node.sparse = 1;
+                    break;
+                }
+                if (remaining <= width) break;
+                remaining -= width;
+                if (i == 1 || i == 3) width *= POINTERS(v);
+            }
+        }
         for (uint32_t i = 0; !node.sparse && i < node.addresses && i < pages; ++i) {
             uint32_t block = le32(p + node.data_start + i * 4u);
             if (!block || block == UINT32_MAX) node.sparse = 1;

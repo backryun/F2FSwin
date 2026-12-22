@@ -193,6 +193,15 @@ SAMPLE_READ_ONLY = DiskLayout(
     UUID("97be445b-25db-487b-87ca-9ef0ff71b25c"),
     GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
 )
+EXTERNAL_HOLE = DiskLayout(
+    "external-hole",
+    Fixture(SAMPLE.path, "80483ba8546278400517eaef0dea3b03e683f2995c885cc73efa0b146002a37a",
+            "F2FS External Hole"),
+    UUID("365c68e6-cca0-45d3-924b-ed812f7a39d5"),
+    UUID("04c49785-8e25-41b3-9558-9cb2b6c18241"),
+    UUID("64a82089-1201-4202-86c6-785502c885c3"),
+    GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
+)
 FRAGMENTED = DiskLayout(
     "fragmented",
     Fixture(SAMPLE.path, "f1cf30f97acabfb815a07432add72a35ac787f8995039f563209d98aa96e85e6",
@@ -651,10 +660,11 @@ def write_disk(path, layout=READ_ONLY):
                 disk.write(block)
                 remaining -= len(block)
             validate(not source.read(1), "fixture length")
-        if layout == FRAGMENTED:
+        if layout in (FRAGMENTED, EXTERNAL_HOLE):
             sys.path.insert(0, str(Path(__file__).resolve().parent))
-            from random_layout import fragment
-            image = fragment(read_at(disk, PARTITION_OFFSET, PARTITION_LENGTH))
+            from random_layout import external_hole, fragment
+            transform = fragment if layout == FRAGMENTED else external_hole
+            image = transform(read_at(disk, PARTITION_OFFSET, PARTITION_LENGTH))
             disk.seek(PARTITION_OFFSET)
             disk.write(image)
         if layout == NOIC_CONFLICT:
@@ -886,6 +896,8 @@ def main():
                          help="Create a separate Linux 7.3.8 test image without the GPT read-only attribute.")
     options.add_argument("--sample", dest="layout", action="store_const", const=SAMPLE_READ_ONLY,
                          help="Create a read-only VHD with the 247-file F2FS sample.")
+    options.add_argument("--external-hole", dest="layout", action="store_const", const=EXTERNAL_HOLE,
+                         help="Remove one data block below the first indirect node of large.bin.")
     options.add_argument("--fragmented", dest="layout", action="store_const", const=FRAGMENTED,
                          help="Interleave 8 MiB of the sample's large.bin across four segments.")
     options.add_argument("--casefold", dest="layout", action="store_const", const=CASEFOLD_READ_ONLY,

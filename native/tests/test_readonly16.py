@@ -131,6 +131,21 @@ def check_checkpoint(dll, data, features):
     reject(dll, image, "RO without a clean unmount")
 
 
+def check_external_hole(dll, data):
+    from test_sparse import allocated, ranges
+    # Extend EOF into the next unallocated slot of the existing direct
+    # node. All 4097 original data blocks and their SIT bits stay intact.
+    image = Image(data, batch=True)
+    end = 4097 * BLOCK
+    image.mutate(INODE * BLOCK + 16, struct.pack("<Q", end + 1))
+    with opened(dll, image) as vol:
+        node = vol.inode(4)
+        assert node.sparse and node.size == end + 1
+        assert allocated(vol, node) == end and ranges(vol, node) == [(0, end)]
+        assert vol.read(node, end, 2) == (OK, b"\0")
+    print("PASS 16 KiB external trailing hole at a one-byte EOF boundary.")
+
+
 def check_allocation(dll, data):
     # Reach both the fourth 4 KiB transfer of an inode and the first direct
     # node. A repeated owner and an unclaimed live bit must each fail mount.
@@ -205,6 +220,7 @@ def main():
         check_files(dll, data, features)
         check_checkpoint(dll, data, features)
         check_journals(dll, data, packed)
+        check_external_hole(dll, data)
         check_allocation(dll, data)
         if not packed:
             check_limit(dll, data)

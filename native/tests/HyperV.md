@@ -2,6 +2,36 @@
 
 시험 결과의 SHA-256과 수치는 각 절에 명시된 당시 빌드를 기준으로 한다.
 
+## 외부 노드의 홀 한 개와 디렉터리 열거 · 2026년 12월 23일
+
+기존 `sample`의 `folder\large.bin`은 13 MiB이고 4 KiB 데이터 블록 3,328개를 쓴다. [시험 디스크 생성기](random_layout.py)는 첫 간접 노드 아래에서 논리 블록 3,000번을 비우고, SIT와 체크포인트의 유효 블록 수, inode의 블록 수와 연속 구간 정보를 갱신한다. 데이터 블록 3,327개에 주소 노드 4개와 inode를 더한 값은 3,332다. 이전 빌드 `f949478`의 파서는 이 파일의 할당 구간을 정확히 반환했지만 희소 속성은 표시하지 않았다.
+
+Windows 11 x64 게스트에서 `f2fswin.sys`에만 Driver Verifier 표준 검사를 적용했다. [희소 파일 시험](Test-GuestSparse.ps1)을 두 번 실행해 디렉터리 목록과 파일 조회 양쪽에서 희소 속성을 확인했다. 길이는 13,631,488바이트, 데이터 사용량은 13,627,392바이트였다. 첫 할당 구간은 0에서 12,288,000바이트, 두 번째는 12,292,096에서 1,339,392바이트였다. 전체 파일의 SHA-256이 일치했고, 0을 저장한 `zeroes.bin`은 일반 파일로 표시됐다.
+
+`--lookup` 볼륨의 `many` 폴더를 게스트에서 두 번 열거했다. 매번 8,196개가 반환됐고 희소 속성이 붙은 항목은 없었다. [호스트 파서 시험](test_inode_batch.py)에서는 변경 전후 모두 같은 목록을 개별 조회로 8,736회, 일괄 조회로 490회의 읽기 호출에 처리했다. 두 VHD는 쓰기 0건이었고 오류 카운터는 연결 직후의 3에서 늘지 않았다. 분리 후 각 사본의 GPT, 파티션, 푸터와 전체 SHA-256을 원본과 대조했다.
+
+호스트에서 아래 명령으로 VHD를 만든다.
+
+```powershell
+uv run --no-project -- python -I native/tests/New-TestDisk.py --external-hole --output-dir .lab/external/disks
+uv run --no-project -- python -I native/tests/New-TestDisk.py --lookup --output-dir .lab/external/disks
+```
+
+[INF 시험 절차](#inf-시험-재현)에 따라 드라이버를 시작하고 두 VHD의 사본을 연결한다. 게스트의 같은 폴더에 `Test-GuestMount.ps1`, `Test-GuestSparse.ps1`, `Test-GuestLookup.ps1`을 두고 관리자 PowerShell에서 실제 VM ID와 드라이브 문자를 지정한다.
+
+```powershell
+.\Test-GuestSparse.ps1 -VMId $vmId -Letter R -ExternalHole
+.\Test-GuestLookup.ps1 -VMId $vmId -Letter T
+1..2 | ForEach-Object {
+    $files = ([IO.DirectoryInfo]'T:\many').GetFiles()
+    if ($files.Count -ne 8196 -or ($files | Where-Object { $_.Attributes -band [IO.FileAttributes]::SparseFile })) {
+        throw 'Unexpected listing'
+    }
+}
+```
+
+사본을 분리한 뒤 각 생성 명령에 `--verify-copy`와 사본 경로를 추가해 검사한다. SDK·WDK 10.0.28000.3231로 빌드한 서명 전 `f2fswin.sys`의 SHA-256은 `54c51577907e7f440c2545a7140c15cc3bebc7fba58faca3e7323366412d5c1d`다.
+
 ## 희소 파일의 할당 구간 조회와 NTFS 복사 · 2026년 12월 23일
 
 Windows 11 x64 게스트에서 `f2fswin.sys`에만 Driver Verifier 표준 검사를 적용했다. [게스트 시험](Test-GuestSparse.ps1)으로 일반 볼륨과 복구 볼륨에서 희소 속성, `GetCompressedFileSizeW` 사용량과 `FSCTL_QUERY_ALLOCATED_RANGES` 결과를 대조했다. 표의 구간은 바이트 단위로 시작 위치와 길이를 나타낸다.

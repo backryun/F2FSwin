@@ -232,8 +232,20 @@ def read_listed(vol, node, direct, offset, length, cancel=0):
 
 
 def check_direct(dll):
+    from random_layout import external_hole
     data = fixture("sample")
     size = BLOCK_SIZE
+    for sparse in (False, True):
+        image = Trace(external_hole(data) if sparse else data)
+        with opened(dll, image) as vol:
+            image.failed.update((8192, 8193, 8194))
+            # Prefetch as a neighbor, then request the inode directly.
+            for requested in (248, 249):
+                rows = batch(vol, requested)
+                assert Node.from_buffer_copy(rows[249][0]).sparse == sparse
+                assert not Node.from_buffer_copy(rows[251][0]).sparse
+            assert image.runs == [(6876, 29)] * 2
+    print("PASS external sparse flag on demand and prefetched inodes without extra transfers.")
     with opened(dll, Trace(data)) as vol:
         mappings = {}
         rows = batch(vol, 249, mappings=mappings)

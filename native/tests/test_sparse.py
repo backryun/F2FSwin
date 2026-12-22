@@ -7,6 +7,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from make_replay_fixture import LARGE, NEW
+from random_layout import external_hole
 from test_core import (BAD, BLOCK_SIZE as B, CANCELLED, END, IO, OK, UNSUPPORTED,
                        Image, bind, fixture, opened, u32, walk)
 
@@ -82,6 +83,59 @@ def mixed(dll):
     print("PASS dense, hole, unwritten reservation, wrong ownership and exact capacity.")
 
 
+def external(dll):
+    raw = external_hole(fixture("sample"))
+    for batch in (False, True):
+        image = Image(raw, batch=batch)
+        with opened(dll, image) as vol:
+            # Metadata alone must distinguish a one-block deficit. Do not
+            # read the two direct leaves or the leaf under the indirect node.
+            image.failed.update((8192, 8193, 8194))
+            node = vol.inode(249)
+            assert node.sparse and node.addresses == 873 and node.size == 3328 * B
+            assert ranges(vol, node, 3000 * B, B, rc=IO) == []
+            image.failed.clear()
+            assert ranges(vol, node) == [(0, 3000 * B), (3001 * B, 327 * B)]
+            assert allocated(vol, node) == 3327 * B
+            assert vol.read(node, 3000 * B, B) == (OK, bytes(B))
+            assert vol.digest(node) == "ca234fe9b4adbd8ea90ed0ffc805beb367346af672df29953bbabea40e20d03d"
+    print("PASS single hole in an indirect leaf, metadata-only detection, retry, size and file hash.")
+
+
+def thresholds(dll):
+    # Exercise the inode fields in isolation. No synthetic node IDs are
+    # dereferenced. The last row covers the maximum logical file size.
+    raw = fixture("sample")
+    p = (B - 24) // 4
+    offset = 6901 * B
+    for extra, nodes in (
+        (0, 0), (1, 1), (p, 1), (p + 1, 2), (2*p, 2),
+        (2*p + 1, 4), (2*p + p**2, 3 + p), (2*p + p**2 + 1, 5 + p),
+        (2*p + 2*p**2, 4 + 2*p), (2*p + 2*p**2 + 1, 7 + 2*p),
+        (2*p + 2*p**2 + p**3, 5 + 3*p + p**2),
+    ):
+        pages = 873 + extra
+        roots = sum(extra > n for n in (0, p, 2*p, 2*p + p**2, 2*p + 2*p**2))
+        for xattr in (0, 257):
+            for deficit in (0, 1):
+                image = Image(raw)
+                total = pages + 1 + nodes + bool(xattr) - deficit
+                image.mutate(offset + 16, struct.pack("<QQ", (pages - 1) * B + 1, total))
+                image.mutate(offset + 76, struct.pack("<I", xattr))
+                ids = [253 + i if i < roots else 0 for i in range(5)]
+                image.mutate(offset + B - 44, struct.pack("<5I", *ids))
+                with opened(dll, image) as vol:
+                    assert vol.inode(249).sparse == deficit, (extra, nodes, xattr, deficit)
+        if roots:
+            # A large block count cannot fill a missing tree root.
+            image = Image(raw)
+            image.mutate(offset + 16, struct.pack("<QQ", pages * B, pages + nodes + 42))
+            image.mutate(offset + B - 44 + 4 * (roots - 1), bytes(4))
+            with opened(dll, image) as vol:
+                assert vol.inode(249).sparse
+    print("PASS sparse thresholds at both direct, both indirect and double-indirect roots with and without xattrs.")
+
+
 def replay(dll):
     with opened(dll, Image(fixture("replay-7.3.8"), batch=True)) as vol:
         files = dict(walk(vol, vol.inode(3)))
@@ -111,5 +165,7 @@ if __name__ == "__main__":
     bind(lib)
     linux(lib)
     mixed(lib)
+    external(lib)
+    thresholds(lib)
     replay(lib)
     protected(lib)

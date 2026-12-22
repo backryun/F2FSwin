@@ -1,11 +1,16 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Query only the known disposable F2FS volumes. The copy goes to guest NTFS.
-[CmdletBinding()]
-param([Parameter(Mandatory)][guid]$VMId, [string]$Letter = 'R', [switch]$Replay)
+[CmdletBinding(DefaultParameterSetName='Standard')]
+param(
+    [Parameter(Mandatory)][guid]$VMId, [string]$Letter = 'R',
+    [Parameter(ParameterSetName='Replay')][switch]$Replay,
+    [Parameter(ParameterSetName='ExternalHole')][switch]$ExternalHole
+)
 Set-StrictMode -Version 2
 $ErrorActionPreference = 'Stop'
 $mode = @{}
 if ($Replay) { $mode.Replay = $true }
+if ($ExternalHole) { $mode.ExternalHole = $true }
 $m = & "$PSScriptRoot\Test-GuestMount.ps1" -VMId $VMId -Letter $Letter @mode
 if (!$m.PartitionReadOnly -or $m.WriteOpenDeniedWin32 -notin 5,19) { throw 'Wrong partition protection.' }
 
@@ -56,25 +61,26 @@ namespace F2FSwinTests {
             return ((long)high << 32) | low;
         }
 
-        public static void Check(string path, long first, long last, int tail) {
+        public static void Check(string path, long first, long last, int tail, int prefix = 4096) {
             uint serial, max, flags;
             Require(GetVolumeInformationW(Path.GetPathRoot(path), IntPtr.Zero, 0, out serial, out max,
                     out flags, IntPtr.Zero, 0) && (flags & 0x80040) == 0x80040, "Missing volume flags");
             Require((File.GetAttributes(path) & FileAttributes.SparseFile) != 0, "Missing sparse flag");
             long allocated = Storage(path);
-            Require(allocated == 8192, "Reported storage " + allocated);
+            long expected = prefix + ((tail + 4095L) / 4096) * 4096;
+            Require(allocated == expected, "Reported storage " + allocated);
             using (FileStream f = File.OpenRead(path)) {
                 Require(f.Length == last + tail, "Length");
                 long[] ranges = Query(f, 0, long.MaxValue, 2);
-                Require(ranges[0] == first && ranges[1] == 4096 && ranges[2] == last &&
+                Require(ranges[0] == first && ranges[1] == prefix && ranges[2] == last &&
                         ranges[3] == tail, "Full ranges");
-                Query(f, first + 4096, last - first - 4096, 0);
+                Query(f, first + prefix, last - first - prefix, 0);
                 Query(f, f.Length, 1, 0);
                 Query(f, 0, 0, 0);
                 ranges = Query(f, last - 13, 17, 1);
                 Require(ranges[0] == last && ranges[1] == 4, "Unaligned window");
                 ranges = Query(f, 0, f.Length, 1, 234, 16);
-                Require(ranges[0] == first && ranges[1] == 4096, "Overflow prefix");
+                Require(ranges[0] == first && ranges[1] == prefix, "Overflow prefix");
                 long next = ranges[0] + ranges[1];
                 ranges = Query(f, next, f.Length - next, 1, 0, 16);
                 Require(ranges[0] == last && ranges[1] == tail, "Continuation");
@@ -84,8 +90,8 @@ namespace F2FSwinTests {
                 Query(f, 0, 1, 0, 87, 16, 15);
                 Query(f, 0, 1, 0, 122, 15);
                 Require(f.Position == 0, "Query changed position");
-                Console.WriteLine("PASS {0} {1} bytes, allocated {2}, ranges {3}+4096 {4}+{5}",
-                                  path, f.Length, allocated, first, last, tail);
+                Console.WriteLine("PASS {0} {1} bytes, allocated {2}, ranges {3}+{4} {5}+{6}",
+                                  path, f.Length, allocated, first, prefix, last, tail);
             }
         }
 
@@ -136,8 +142,21 @@ namespace F2FSwinTests {
 }
 '@
 }
-$files = @(Get-ChildItem -LiteralPath $m.Root -File -Force | Where-Object { $_.Attributes -band [IO.FileAttributes]::SparseFile })
-if ($Replay) {
+$folder = if ($ExternalHole) { Join-Path $m.Root 'folder' } else { $m.Root }
+$files = @(Get-ChildItem -LiteralPath $folder -File -Force | Where-Object { $_.Attributes -band [IO.FileAttributes]::SparseFile })
+if ($ExternalHole) {
+    if ($m.Label -cne 'F2FS-RO' -or $files.Count -ne 1 -or $files[0].Name -cne 'large.bin') {
+        throw 'Wrong external hole listing.'
+    }
+    $source = Join-Path $folder 'large.bin'
+    [F2FSwinTests.Sparse]::Check($source, 0, 3001*4096, 327*4096, 3000*4096)
+    [F2FSwinTests.Sparse]::Dense((Join-Path $folder 'zeroes.bin'))
+    $digest = (Get-FileHash -Algorithm SHA256 -LiteralPath $source).Hash
+    if ($digest -ne 'ca234fe9b4adbd8ea90ed0ffc805beb367346af672df29953bbabea40e20d03d') {
+        throw 'Unexpected external hole contents.'
+    }
+    'PASS external hole file SHA-256 and dense zero-filled file.'
+} elseif ($Replay) {
     if ($m.Label -cne 'F2FS-REPLAY' -or $files.Count -ne 2) { throw 'Wrong replay listing.' }
     [F2FSwinTests.Sparse]::Check(($m.Root+'large.bin'), 4100L*4096, 2300100L*4096, 9)
     [F2FSwinTests.Sparse]::Check(($m.Root+'fresh.bin'), 3100L*4096, 2350100L*4096, 9)

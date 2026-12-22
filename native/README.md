@@ -565,12 +565,17 @@ It merges adjacent logical ranges and clips them to the requested window
 and end of file. On `ERROR_MORE_DATA`, resume at the end of the last
 returned range. Each record takes 16 bytes.
 
-F2FS has no per-file sparse flag. To keep directory listings inexpensive,
-F2FSwin sets `FILE_ATTRIBUTE_SPARSE_FILE` when the inode's block count or
-its own address slots show a hole. Metadata and preallocated blocks can
-mask holes that occur only in external nodes. An explicit range query still
-examines those nodes. For files marked sparse, `GetCompressedFileSizeW`
-counts whole allocated data blocks, excluding metadata.
+F2FS has no per-file sparse flag. F2FSwin calculates how many blocks a
+dense file would need for its data, inode, external attributes and address
+tree. A lower count sets `FILE_ATTRIBUTE_SPARSE_FILE`. The driver also
+checks the inode's data pointers and, outside replay, missing tree roots.
+These checks use only the inode already in memory during enumeration.
+
+Preallocation can still hide a hole inside an existing external node,
+and unwritten reservations there can count as allocated. An explicit
+range query examines those nodes regardless of the sparse flag. For files
+marked sparse, `GetCompressedFileSizeW` counts whole data blocks with
+physical addresses, excluding metadata.
 
 For inline, compressed and fs-verity files, the driver reports the entire
 requested interval within the file. This keeps packed data intact and

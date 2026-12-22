@@ -42,6 +42,7 @@ param(
     [Parameter(ParameterSetName='Lz4')][switch]$Lz4,
     [Parameter(ParameterSetName='Lzo')][switch]$Lzo,
     [Parameter(ParameterSetName='Fragmented')][switch]$Fragmented,
+    [Parameter(ParameterSetName='ExternalHole')][switch]$ExternalHole,
     [Parameter(ParameterSetName='Sample')][switch]$Sample
 )
 $ErrorActionPreference = 'Stop'
@@ -303,6 +304,10 @@ if ($Bulk) {
     $diskId = [guid]'7bf6d25e-4808-4106-8d0c-7d2e61b95137'
     $partId = [guid]'aad0b984-5ab6-48ca-9f82-58d6c3fb518d'
     $writeProbe = 'data.bin'
+} elseif ($ExternalHole) {
+    $diskId = [guid]'365c68e6-cca0-45d3-924b-ed812f7a39d5'
+    $partId = [guid]'04c49785-8e25-41b3-9558-9cb2b6c18241'
+    $writeProbe = 'hello.txt'
 } elseif ($Fragmented) {
     $diskId = [guid]'6a0f6cea-7917-41bc-b2b6-6db3f67afb96'
     $partId = [guid]'e68bec5e-e86e-42c1-b17a-fbfd031aee0e'
