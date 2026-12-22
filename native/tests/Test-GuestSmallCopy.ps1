@@ -2,7 +2,7 @@
 # The guest receives the Linux SHA-256 manifest alongside this script.
 [CmdletBinding()]
 param([Parameter(Mandatory)][guid]$VMId, [string]$Letter = 'T',
-      [ValidateRange(1, 3)][int]$Rounds = 3)
+      [ValidateRange(1, 3)][int]$Rounds = 3, [switch]$BlockFilesOnly)
 
 Set-StrictMode -Version 2
 $ErrorActionPreference = 'Stop'
@@ -36,7 +36,7 @@ namespace F2FSwinTests
     {
         private static readonly int[] Sizes = { 64, 512, 2048, 8192 };
 
-        public static void Run(string source, string destination, string manifest, int rounds)
+        public static void Run(string source, string destination, string manifest, int rounds, bool blocksOnly)
         {
             string[] hashes = File.ReadAllLines(manifest);
             Stopwatch timer = Stopwatch.StartNew();
@@ -53,13 +53,16 @@ namespace F2FSwinTests
                     hashes[i].Substring(64) != "  small/" + name) throw new IOException(name);
                 targets[i] = Path.Combine(destination, name);
             }
+            int first = blocksOnly ? 3 : 0;
+            int step = blocksOnly ? Sizes.Length : 1;
+            int count = files.Length / step;
             using (SHA256 sha = SHA256.Create())
             {
                 for (int round = 1; round <= rounds; ++round)
                 {
                     long[] ticks = new long[Sizes.Length];
                     timer.Restart();
-                    for (int i = 0; i < files.Length; ++i)
+                    for (int i = first; i < files.Length; i += step)
                     {
                         long start = Stopwatch.GetTimestamp();
                         File.Copy(files[i].FullName, targets[i], false);
@@ -67,12 +70,12 @@ namespace F2FSwinTests
                     }
                     timer.Stop();
                     Console.WriteLine("Round {0} copy {1:F2} ms {2:F1} files/s", round,
-                        timer.Elapsed.TotalMilliseconds, files.Length / timer.Elapsed.TotalSeconds);
-                    for (int j = 0; j < Sizes.Length; ++j)
+                        timer.Elapsed.TotalMilliseconds, count / timer.Elapsed.TotalSeconds);
+                    for (int j = first; j < Sizes.Length; ++j)
                         Console.WriteLine("  {0,4} B x1024 {1:F2} ms", Sizes[j], ticks[j] * 1000.0 / Stopwatch.Frequency);
-                    if (Directory.GetFileSystemEntries(destination).Length != files.Length)
+                    if (Directory.GetFileSystemEntries(destination).Length != count)
                         throw new IOException("Unexpected destination count");
-                    for (int i = 0; i < files.Length; ++i)
+                    for (int i = first; i < files.Length; i += step)
                     {
                         byte[] bytes = File.ReadAllBytes(targets[i]);
                         string digest = BitConverter.ToString(sha.ComputeHash(bytes)).Replace("-", "");
@@ -80,11 +83,11 @@ namespace F2FSwinTests
                             !hashes[i].StartsWith(digest, StringComparison.OrdinalIgnoreCase))
                             throw new IOException("SHA-256 mismatch " + targets[i]);
                     }
-                    Console.WriteLine("PASS 4096 names, lengths and SHA-256");
-                    foreach (string target in targets)
+                    Console.WriteLine("PASS {0} names, lengths and SHA-256", count);
+                    for (int i = first; i < files.Length; i += step)
                     {
-                        File.SetAttributes(target, FileAttributes.Normal);
-                        File.Delete(target);
+                        File.SetAttributes(targets[i], FileAttributes.Normal);
+                        File.Delete(targets[i]);
                     }
                 }
             }
@@ -95,6 +98,6 @@ namespace F2FSwinTests
 }
 $dst = Join-Path $lab.FullName ('small-' + [guid]::NewGuid().ToString('N'))
 $null = New-Item -ItemType Directory -Path $dst
-[F2FSwinTests.SmallCopy]::Run((Join-Path $mount.Root 'small'), $dst, $manifest, $Rounds)
+[F2FSwinTests.SmallCopy]::Run((Join-Path $mount.Root 'small'), $dst, $manifest, $Rounds, $BlockFilesOnly.IsPresent)
 [IO.Directory]::Delete($dst, $false)
 'PASS small file copy and write denial.'

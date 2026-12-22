@@ -211,13 +211,20 @@ int f2_inode(F2_VOLUME *v, uint32_t ino, F2_NODE *out)
 static ULONG batchCalls;
 static int batchError;
 static BOOLEAN adjacent;
-static BOOLEAN inlineBatch, failPayload;
+static BOOLEAN inlineBatch, directBatch, failPayload;
 
 static void EmitInode(F2_STORE_INODE store, void *context, F2_NODE *node)
 {
     static UCHAR payload[2048];
+    if (directBatch) {
+        F2_DIRECT direct = {{node->ino, node->ino + 1, 0, 0}};
+        node->size = 8192;
+        node->addresses = 800;
+        store(context, node, 1, NULL, &direct);
+        return;
+    }
     if (!inlineBatch) {
-        store(context, node, 1, NULL);
+        store(context, node, 1, NULL, NULL);
         return;
     }
     node->size = sizeof(payload);
@@ -232,14 +239,14 @@ static void EmitInode(F2_STORE_INODE store, void *context, F2_NODE *node)
         failAllocation = 1;
         failPayload = FALSE;
     }
-    store(context, node, 1, payload);
+    store(context, node, 1, payload, NULL);
     memset(payload, 0xDD, sizeof(payload)); /* The transfer buffer is transient. */
 }
 
 int f2_list_inode(F2_VOLUME *v, uint32_t ino, F2_NODE *out, F2_STORE_INODE store, void *context)
 {
     int status = f2_inode(v, ino, out);
-    if (status == F2_OK && inlineBatch) EmitInode(store, context, out);
+    if (status == F2_OK && (inlineBatch || directBatch)) EmitInode(store, context, out);
     return status;
 }
 
@@ -998,6 +1005,47 @@ static void InlineListing(void)
     puts("PASS inline reads, short EOF, bypass, failed allocation, ring reuse, inode collision and release.");
 }
 
+static void DirectListing(void)
+{
+    F2_NODE node, changed;
+    directBatch = TRUE;
+    syntheticCount = 3;
+    Handle();
+    Check(RunQ(FileDirectoryInformation, SL_RETURN_SINGLE_ENTRY, 512, NULL) == STATUS_SUCCESS);
+    Check(RunQ(FileDirectoryInformation, 0, sizeof(output), NULL) == STATUS_SUCCESS);
+    for (ULONG ino = 1000; ino < 1003; ++ino) {
+        Check(F2ChildInode(&volume, ino, &node) == F2_OK);
+        const F2_DIRECT *direct = F2ListedBlocks(&volume, &node, 0, 0);
+        Check(direct && direct->block[0] == ino && direct->block[1] == ino + 1);
+    }
+    Check(!F2ListedBlocks(&volume, &node, IRP_PAGING_IO, 0));
+    Check(!F2ListedBlocks(&volume, &node, IRP_NOCACHE, 0));
+    Check(!F2ListedBlocks(&volume, &node, 0, FO_NO_INTERMEDIATE_BUFFERING));
+    volume.Fs.recovery.count = 1;
+    Check(!F2ListedBlocks(&volume, &node, 0, 0));
+    volume.Fs.recovery.count = 0;
+    volume.Fs.recovery.orphan_count = 1;
+    Check(!F2ListedBlocks(&volume, &node, 0, 0));
+    volume.Fs.recovery.orphan_count = 0;
+    changed = node;
+    ++changed.block;
+    Check(!F2ListedBlocks(&volume, &changed, 0, 0));
+    directBatch = FALSE;
+    syntheticCount += 32768;
+    irp.Parameters.QueryDirectory.FileIndex = syntheticCount - 1;
+    Check(RunQ(FileDirectoryInformation, SL_INDEX_SPECIFIED | SL_RETURN_SINGLE_ENTRY,
+               sizeof(output), NULL) == STATUS_SUCCESS);
+    Check(!F2ListedBlocks(&volume, &node, 0, 0));
+    Check(F2ChildInode(&volume, node.ino + 32768, &changed) == F2_OK);
+    Check(!F2ListedBlocks(&volume, &changed, 0, 0));
+    Check(F2ChildInode(&volume, 1000, &node) == F2_OK && F2ListedBlocks(&volume, &node, 0, 0));
+    F2DropInodes(&volume);
+    Check(!F2ListedBlocks(&volume, &node, 0, 0));
+    F2DropNames(&volume);
+    Check(!allocations);
+    puts("PASS listed block addresses, bypass, inode identity, collision and invalidation.");
+}
+
 static void BatchedListing(void)
 {
     UNICODE_STRING filtered = RTL_CONSTANT_STRING(L"n0000100?");
@@ -1041,6 +1089,7 @@ static void BatchedListing(void)
     F2DropInodes(&volume);
     F2DropNames(&volume);
     InlineListing();
+    DirectListing();
     Handle();
     volume.Fs.read_blocks = NULL;
     volume.Io.Status = STATUS_SUCCESS;

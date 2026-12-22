@@ -642,9 +642,10 @@ MatchName(UNICODE_STRING *pattern, UNICODE_STRING *name, BOOLEAN ignoreCase,
 #define MAX_UNUSED_BATCHES 16u
 typedef struct _F2_INODE_ROW {
     F2_NODE Node;
+    F2_DIRECT Direct;
     ULONG EaSize, InlinePage;
     USHORT InlineOffset;
-    BOOLEAN EaValid, Prefetched, EmptyEa;
+    BOOLEAN EaValid, Prefetched, EmptyEa, HasDirect;
 } INODE_ROW;
 C_ASSERT(sizeof(INODE_ROW) * INODES_PER_PAGE <= 65536u);
 C_ASSERT(INODES_PER_PAGE % F2_INODE_GROUP == 0);
@@ -684,6 +685,7 @@ static VOID RememberInode(INODE_ROW *row, const F2_NODE *node)
         row->Node = *node;
         row->EaValid = FALSE;
         row->EmptyEa = FALSE;
+        row->HasDirect = FALSE;
         row->InlinePage = 0;
         row->Prefetched = FALSE;
     }
@@ -747,7 +749,21 @@ BOOLEAN F2TryInlineRead(F2_VCB *v, const F2_NODE *node, uint64_t offset, PUCHAR 
     return TRUE;
 }
 
-static void StoreInode(void *context, const F2_NODE *node, int emptyEa, const uint8_t *bytes)
+/* The caller holds Gate until the synchronous read completes. Never give
+ * a private reader a pointer into a paged directory cache. */
+const F2_DIRECT *F2ListedBlocks(F2_VCB *v, const F2_NODE *node, ULONG irpFlags, ULONG fileFlags)
+{
+    if (node->inline_data || node->kind != F2_FILE || node->unsupported || node->verity ||
+        node->compression || node->cluster_pages || v->Fs.recovery.count || v->Fs.recovery.orphan_count ||
+        FlagOn(irpFlags, IRP_NOCACHE | IRP_PAGING_IO) || FlagOn(fileFlags, FO_NO_INTERMEDIATE_BUFFERING))
+        return NULL;
+    INODE_ROW *row = InodeRow(v, node->ino, FALSE);
+    if (!row || !row->HasDirect || !RtlEqualMemory(&row->Node, node, sizeof(*node))) return NULL;
+    return &row->Direct;
+}
+
+static void StoreInode(void *context, const F2_NODE *node, int emptyEa, const uint8_t *bytes,
+                       const F2_DIRECT *direct)
 {
     INODE_BATCH *batch = context;
     INODE_ROW *row = InodeRow(batch->Volume, node->ino, FALSE);
@@ -757,6 +773,10 @@ static void StoreInode(void *context, const F2_NODE *node, int emptyEa, const ui
     RememberInode(row, node);
     row->Prefetched = node->ino != batch->Requested;
     if (bytes) StoreInline(batch->Volume, row, bytes);
+    if (direct) {
+        row->Direct = *direct;
+        row->HasDirect = TRUE;
+    }
     if (emptyEa) {
         row->EmptyEa = TRUE;
         row->EaSize = 0;

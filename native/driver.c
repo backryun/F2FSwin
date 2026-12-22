@@ -175,9 +175,12 @@ static NTSTATUS ReadFileData(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION 
                                  &received, irp->Flags, sp->FileObject->Flags)) {
             hit = TRUE;
             rc = F2_OK;
-        } else
-            rc = f2_read_cancellable(&v->Fs, &c->Fcb->Node, (uint64_t)offset,
-                                     out->Data, out->Length, &received, &irp->Cancel);
+        } else {
+            const F2_DIRECT *direct = KeGetCurrentIrql() == PASSIVE_LEVEL ?
+                F2ListedBlocks(v, &c->Fcb->Node, irp->Flags, sp->FileObject->Flags) : NULL;
+            rc = f2_read_listed(&v->Fs, &c->Fcb->Node, (uint64_t)offset, out->Data,
+                                out->Length, &received, &irp->Cancel, direct);
+        }
         status = rc == F2_OK ? STATUS_SUCCESS : F2Status(v, rc);
         if (c->Fcb->Node.inline_data)
             TraceInline(v, c, irp, sp, hit ? L"hit" : L"parser", before, status);

@@ -1028,10 +1028,19 @@ static void emit_inode(const F2_VOLUME *v, const uint8_t *page, const F2_NODE *n
     /* parse_inode has checked the payload against the address area,
      * excluding the inline xattrs, node IDs and footer. */
     const uint8_t *bytes = NULL;
-    if (node->kind == F2_FILE && node->inline_data && node->size && !node->unsupported &&
-        !node->verity && !node->cluster_pages && !node->compression)
-        bytes = page + node->data_start;
-    store(context, node, empty_inode_ea(v, page, node), bytes);
+    F2_DIRECT direct = {0};
+    const F2_DIRECT *mapping = NULL;
+    if (node->kind == F2_FILE && node->size && !node->unsupported &&
+        !node->verity && !node->cluster_pages && !node->compression) {
+        if (node->inline_data) {
+            bytes = page + node->data_start;
+        } else {
+            for (uint32_t i = 0; i < F2_DIRECT_COUNT && i < node->addresses; ++i)
+                direct.block[i] = le32(page + node->data_start + 4u * i);
+            mapping = &direct;
+        }
+    }
+    store(context, node, empty_inode_ea(v, page, node), bytes, mapping);
 }
 
 int f2_list_inode(F2_VOLUME *v, uint32_t ino, F2_NODE *out, F2_STORE_INODE store, void *context)
@@ -1405,6 +1414,42 @@ static unsigned inode_slot(const F2_NODE *node)
     return node->kind == F2_DIR ? DIRECTORY_PAGE : INODE_PAGE;
 }
 
+/* Both fresh and listed addresses must pass the same per-block checks. */
+static int validate_data_block(F2_VOLUME *v, const F2_NODE *node, uint32_t parent_nid,
+    uint32_t parent_offset, uint8_t parent_version, uint64_t page_index,
+    uint32_t block, uint32_t *address)
+{
+    if (block == UINT32_MAX)
+        block = 0; /* Allocated but unwritten, equivalent to a hole. */
+    if (block == COMPRESS_ADDR) {
+        if (node->kind != F2_FILE || !node->cluster_pages || page_index % node->cluster_pages != 0)
+            return F2_BAD;
+        *address = block;
+        return F2_OK;
+    }
+    if (block != 0) {
+        uint32_t claim = recovery_owner(v, block);
+        if (claim) {
+            const F2_LOG_NODE *r = &v->log[(claim >> 16) - 1];
+            if (r->nid != parent_nid || r->ino != node->ino ||
+                (claim & 0xffffu) != parent_offset || r->version != parent_version)
+                return F2_BAD;
+            *address = block;
+            return F2_OK;
+        }
+        int status = check_live_block(v, block, 0);
+        if (status != F2_OK)
+            return status;
+        if (!(v->features & FEATURE_RO)) {
+            status = check_data_owner(v, block, parent_nid, parent_offset, parent_version);
+            if (status != F2_OK)
+                return status;
+        }
+    }
+    *address = block;
+    return F2_OK;
+}
+
 static int address_for_page(F2_VOLUME *v, const F2_NODE *node, uint8_t inode_version,
     F2_PATH_NODE cached[3], uint64_t page_index, uint32_t *address)
 {
@@ -1483,35 +1528,8 @@ static int address_for_page(F2_VOLUME *v, const F2_NODE *node, uint8_t inode_ver
             block = le32(v->scratch[node_pages[i]] + 4 * path[i]);
         }
     }
-    if (block == UINT32_MAX)
-        block = 0; /* Allocated but unwritten, equivalent to a hole. */
-    if (block == COMPRESS_ADDR) {
-        if (node->kind != F2_FILE || !node->cluster_pages || page_index % node->cluster_pages != 0)
-            return F2_BAD;
-        *address = block;
-        return F2_OK;
-    }
-    if (block != 0) {
-        uint32_t claim = recovery_owner(v, block);
-        if (claim) {
-            const F2_LOG_NODE *r = &v->log[(claim >> 16) - 1];
-            if (r->nid != parent_nid || r->ino != node->ino ||
-                (claim & 0xffffu) != parent_offset || r->version != parent_version)
-                return F2_BAD;
-            *address = block;
-            return F2_OK;
-        }
-        int status = check_live_block(v, block, 0);
-        if (status != F2_OK)
-            return status;
-        if (!(v->features & FEATURE_RO)) {
-            status = check_data_owner(v, block, parent_nid, parent_offset, parent_version);
-            if (status != F2_OK)
-                return status;
-        }
-    }
-    *address = block;
-    return F2_OK;
+    return validate_data_block(v, node, parent_nid, parent_offset, parent_version,
+                               page_index, block, address);
 }
 
 /* Cache a complete decode only. A verity reader must still authenticate
@@ -1725,6 +1743,21 @@ int f2_read(F2_VOLUME *v, const F2_NODE *node, uint64_t offset, uint8_t *out, ui
 int f2_read_cancellable(F2_VOLUME *v, const F2_NODE *node, uint64_t offset, uint8_t *out,
                         uint32_t length, uint32_t *done, const volatile uint8_t *cancel)
 {
+    return f2_read_listed(v, node, offset, out, length, done, cancel, NULL);
+}
+
+static int listed_address(F2_VOLUME *v, const F2_NODE *node, const F2_DIRECT *direct,
+                          uint8_t version, uint64_t page, uint32_t *block)
+{
+    if (page >= F2_DIRECT_COUNT || page >= node->addresses) return F2_BAD;
+    return validate_data_block(v, node, node->ino, (uint32_t)page, version,
+                               page, direct->block[page], block);
+}
+
+int f2_read_listed(F2_VOLUME *v, const F2_NODE *node, uint64_t offset, uint8_t *out,
+                   uint32_t length, uint32_t *done, const volatile uint8_t *cancel,
+                   const F2_DIRECT *direct)
+{
     *done = 0;
     if (cancel && *cancel)
         return F2_CANCELLED;
@@ -1743,7 +1776,22 @@ int f2_read_cancellable(F2_VOLUME *v, const F2_NODE *node, uint64_t offset, uint
     if (length > available)
         length = (uint32_t)available;
     uint8_t inode_version;
-    int status = load_inode_page(v, node, &inode_version);
+    int status;
+    /* Never mix snapshots within a read. Fall back for the entire request
+     * if even the last byte needs an address outside the saved prefix. */
+    uint64_t last = (offset + length - 1) / v->block_size;
+    if (direct && last < F2_DIRECT_COUNT && last < node->addresses &&
+        !node->inline_data && !node->compression && !node->cluster_pages &&
+        !v->recovery.count && !v->recovery.orphan_count) {
+        uint32_t owner, address;
+        status = checkpoint_nat(v, node->ino, &owner, &address, &inode_version);
+        if (status != F2_OK) return status;
+        if (owner != node->ino || address != node->block) return F2_BAD;
+        status = check_live_block(v, address, 1);
+    } else {
+        direct = NULL;
+        status = load_inode_page(v, node, &inode_version);
+    }
     if (status != F2_OK)
         return status;
 
@@ -1769,8 +1817,9 @@ int f2_read_cancellable(F2_VOLUME *v, const F2_NODE *node, uint64_t offset, uint
 
         uint64_t page = offset / v->block_size;
         uint32_t block;
-        const uint8_t *plain;
-        status = resolve_page(v, node, inode_version, cached, page, cancel, &block, &plain);
+        const uint8_t *plain = NULL;
+        status = direct ? listed_address(v, node, direct, inode_version, page, &block) :
+            resolve_page(v, node, inode_version, cached, page, cancel, &block, &plain);
         if (status != F2_OK)
             return status;
         if (plain) {
@@ -1797,7 +1846,8 @@ int f2_read_cancellable(F2_VOLUME *v, const F2_NODE *node, uint64_t offset, uint
                 if (cancel && *cancel)
                     return F2_CANCELLED;
                 uint32_t next;
-                status = address_for_page(v, node, inode_version, cached, page + count, &next);
+                status = direct ? listed_address(v, node, direct, inode_version, page + count, &next) :
+                    address_for_page(v, node, inode_version, cached, page + count, &next);
                 if (status != F2_OK)
                     return status;
                 if ((uint64_t)block + count != next)

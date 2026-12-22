@@ -294,12 +294,23 @@ do not populate the prefix. Dropping the index discards the prefix too.
 
 For directories larger than two blocks, enumeration also saves validated
 inode metadata in up to 64 paged pool allocations of 512 entries each
-(3.5 MiB per volume on x64). A subsequent lookup must resolve the name
+(4 MiB per volume on x64). A subsequent lookup must resolve the name
 and match the full inode number before it can reuse an entry. The cache
 stores successful EA sizes separately. A miss
 or allocation failure falls back to the parser. Verification and dismount
 discard the metadata, inline data and name caches. See the [Windows measurements](tests/HyperV.md)
 for first and repeat scans of 24,580 entries.
+
+For an ordinary file with separate data blocks, each cached inode can
+hold its first four direct addresses. A buffered read within that range
+(16 KiB on a 4 KiB volume, 64 KiB on a 16 KiB volume) can skip fetching
+the inode page again. The driver matches the open inode snapshot, checks
+the NAT mapping and live node bit, and validates each data block against
+the allocation map and available ownership summaries before reading it.
+File data still comes through the normal read path. A request crossing
+the boundary uses the normal inode lookup for the entire read. Paging
+and noncached requests, compressed or verified files, and volumes with
+replay or orphan records also use the normal lookup.
 
 During an unfiltered listing with attributes, the driver can read up
 to 32 adjacent 4 KiB inodes or eight 16 KiB inodes in the existing

@@ -115,6 +115,7 @@ VOID F2IndexName(F2_VCB *v, const F2_NODE *dir, uint64_t cursor, uint64_t next,
 VOID F2DropInodes(F2_VCB *v);
 int F2ChildInode(F2_VCB *v, ULONG ino, F2_NODE *node);
 BOOLEAN F2EmptyEa(F2_VCB *v, const F2_NODE *node);
+const F2_DIRECT *F2ListedBlocks(F2_VCB *v, const F2_NODE *node, ULONG irpFlags, ULONG fileFlags);
 BOOLEAN F2TryInlineRead(F2_VCB *v, const F2_NODE *node, uint64_t offset, PUCHAR out,
                         uint32_t length, uint32_t *done, ULONG irpFlags, ULONG fileFlags);
 NTSTATUS F2QueryLinks(F2_VCB *v, const F2_NODE *node, BOOLEAN full, PVOID buffer, ULONG size, PULONG_PTR written);

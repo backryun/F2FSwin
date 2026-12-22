@@ -143,14 +143,20 @@ int f2_same_recovery(const F2_VOLUME *a, const F2_VOLUME *b);
 int f2_inode(F2_VOLUME *v, uint32_t ino, F2_NODE *out);
 /* Optional directory read-ahead. All returned inode numbers lie in the
  * same aligned group of 32 as ino. Non-NULL inline_bytes points to exactly
- * node->size bytes of a supported regular file. Both pointers expire on
+ * node->size bytes of a supported regular file. For ordinary block-backed
+ * files, direct contains up to min(node->addresses, F2_DIRECT_COUNT)
+ * raw addresses. They still require live and owner checks. Pointers expire on
  * callback return. The callback must not issue I/O. This can be the I/O bounce
  * buffer. F2_END means use f2_inode instead. Only F2_BATCH_IO indicates
  * a transfer failure that may be confined to an unrelated neighbor. */
 #define F2_INODE_GROUP 32u
 #define F2_BATCH_IO 10
+#define F2_DIRECT_COUNT 4u
+typedef struct {
+    uint32_t block[F2_DIRECT_COUNT];
+} F2_DIRECT;
 typedef void (*F2_STORE_INODE)(void *context, const F2_NODE *node, int empty_ea,
-                               const uint8_t *inline_bytes);
+                               const uint8_t *inline_bytes, const F2_DIRECT *direct);
 /* Same callback lifetime for a single validated directory child. */
 int f2_list_inode(F2_VOLUME *v, uint32_t ino, F2_NODE *out, F2_STORE_INODE store, void *context);
 int f2_inode_batch(F2_VOLUME *v, uint32_t ino, uint8_t *buffer, uint32_t units,
@@ -165,6 +171,11 @@ int f2_read(F2_VOLUME *v, const F2_NODE *node, uint64_t offset, uint8_t *out, ui
  * Discard the entire output on failure, including cancellation. */
 int f2_read_cancellable(F2_VOLUME *v, const F2_NODE *node, uint64_t offset, uint8_t *out,
                         uint32_t length, uint32_t *done, const volatile uint8_t *cancel);
+/* Optional addresses copied by F2_STORE_INODE for this exact inode on this
+ * mount. Discard them on verification, just like the listed inode itself. */
+int f2_read_listed(F2_VOLUME *v, const F2_NODE *node, uint64_t offset, uint8_t *out,
+                   uint32_t length, uint32_t *done, const volatile uint8_t *cancel,
+                   const F2_DIRECT *direct);
 /* Opaque resumable cursor, 0 initially. Returns F2_END after the final entry. */
 int f2_next(F2_VOLUME *v, const F2_NODE *dir, uint64_t *cursor, F2_ENTRY *out);
 /* Probe only the buckets selected by the on-disk hash. F2_END is a hint
