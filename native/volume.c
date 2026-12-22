@@ -203,6 +203,7 @@ static F2_READER *ClaimReader(F2_VCB *v)
         fs->read_blocks = PrivateBlocks;
         fs->scratch = reader->Pages;
         fs->scratch_valid = 0;
+        fs->mapped_nodes = 0;
         fs->decoded = NULL;
         fs->reserve = NULL;
         fs->decode_zstd = NULL;
@@ -551,6 +552,7 @@ NTSTATUS F2Verify(F2_VCB *v, PVPB vpb)
         /* Verify owns Gate. Invalidate the old cache before reusing its
          * backing pages, including when verification returns a retryable error. */
         v->Fs.scratch_valid = 0;
+        v->Fs.mapped_nodes = 0;
         int rc = f2_mount(check, ReadBlock, v, min(capacity, v->Capacity),
                           ReserveWorkspace, v->Scratch, GrowRecovery);
         v->Verifying = FALSE;

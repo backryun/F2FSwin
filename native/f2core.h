@@ -113,6 +113,8 @@ typedef struct {
     struct { uint32_t nid, owner, addr; uint8_t version; } journal[157];
     struct { uint32_t segment; uint8_t record[74]; } sit_journal[26];
     uint32_t checkpoint_block, scratch_valid, scratch_address[F2_CACHE_PAGES];
+    uint32_t mapped_nodes; /* Slots with a validated checkpoint mapping. */
+    uint8_t node_version[F2_CACHE_PAGES];
     uint8_t (*scratch)[F2_MAX_BLOCK];
     uint32_t cluster_blocks[F2_MAX_CLUSTER_PAGES - 1u];
     /* One immutable decoded cluster. A fresh mount/verify clears this key. */

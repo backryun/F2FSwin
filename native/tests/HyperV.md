@@ -2,6 +2,36 @@
 
 시험 결과의 SHA-256과 수치는 각 절에 명시된 당시 빌드를 기준으로 한다.
 
+## 연속된 읽기 요청 사이의 노드 매핑 재사용 · 2026년 12월 22일
+
+Windows 11 x64 게스트에서 `850ca75`와 수정본을 차례로 시험했다. SDK·WDK 10.0.28000.3231로 빌드하고 `f2fswin.sys`에만 Driver Verifier 표준 검사를 적용했다. 빌드마다 같은 고정 VHD를 다시 연결했다. [Sequential](Test-GuestBulk.ps1)은 `bulk.bin`에서 4 GiB 직전의 128 MiB를 아래 순서로 읽는다. 각 1 MiB를 다 읽으면 타이머를 멈추고 SHA-256을 대조한다. 세 번 실행했으며 단위는 MiB/s다.
+
+| 요청 크기 | 기존 3회 | 수정 후 3회 | 중앙값 변화 | 배율 |
+| ---: | ---: | ---: | ---: | ---: |
+| 64 KiB | 70.22 / 51.59 / 60.21 | 375.67 / 240.97 / 302.62 | 60.21 → 302.62 | 5.03배 |
+| 128 KiB | 133.48 / 116.88 / 115.81 | 382.44 / 439.48 / 343.92 | 116.88 → 382.44 | 3.27배 |
+| 256 KiB | 222.50 / 189.49 / 208.90 | 709.25 / 703.85 / 552.81 | 208.90 → 703.85 | 3.37배 |
+| 512 KiB | 352.48 / 365.81 / 353.36 | 778.27 / 714.91 / 938.06 | 353.36 → 778.27 | 2.20배 |
+| 1 MiB | 714.02 / 624.48 / 540.58 | 989.35 / 1,162.05 / 1,206.11 | 624.48 → 1,162.05 | 1.86배 |
+
+탑재 직후 누계를 뺀 세 차례 시험의 VHD 읽기는 71,925회에서 14,381회로 줄었다. 읽기량은 2,259,529,728바이트에서 2,023,829,504바이트로 줄었다. 차이는 정확히 4 KiB 읽기 57,544회에 해당한다. 두 빌드 모두 쓰기는 0회였고, 연결 직후 3이던 VHD 오류 카운터는 증가하지 않았다. 같은 구간을 반복해서 읽었으므로 호스트 캐시와 다른 작업의 영향을 받는다. 실제 디스크의 지속 전송률로 해석하기 어렵다.
+
+[파서 시험](test_bulk.py)의 `--profile`은 요청 크기마다 볼륨을 새로 열고 같은 구간에서 콜백 횟수를 센다. 전체 데이터 128 MiB가 다중 블록 콜백으로 전달됐는지 확인한 뒤, 단일 블록 요청을 디스크 주소별로 구분했다.
+
+| 요청 크기 | 데이터 읽기 (공통) | 기존 NAT | 기존 SIT | 기존 메타데이터 합계 | 수정 후 메타데이터 합계 |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 64 KiB | 2,048 | 4,095 | 5,869 | 10,065 | 160 |
+| 128 KiB | 1,024 | 2,047 | 2,962 | 5,110 | 160 |
+| 256 KiB | 512 | 1,023 | 1,508 | 2,632 | 160 |
+| 512 KiB | 256 | 511 | 781 | 1,393 | 160 |
+| 1 MiB | 128 | 255 | 418 | 774 | 160 |
+
+수정 후에는 요청 크기와 관계없이 노드 주소표(NAT) 1회, 세그먼트 정보표(SIT) 58회, 노드 37회, 소유권 요약(SSA) 64회였다. 노드와 SSA 읽기 횟수는 기존과 같다. `--batch-kib 1024`로 파일 전체를 읽으면 `bulk.bin`의 하위 읽기가 23,794회에서 9,202회로 줄었다. 두 빌드에서 4,097개 구간과 전체 파일의 해시가 일치했다.
+
+게스트에서 두 빌드 모두 쓰기 거부, 마지막 12,345바이트와 EOF를 확인했다. 수정본은 `-Phase Concurrent -Workers 8 -ReadsPerWorker 4`로 두 파일의 32개 구간을 단일 스레드와 8개 스레드에서 확인했다. 이 중 8개가 4 GiB 경계를 넘었다. 빌드별로 분리한 VHD의 GPT, 파티션, 푸터와 전체 SHA-256이 원본과 일치했다.
+
+서명 전 `f2fswin.sys`의 SHA-256은 기존 빌드 `31271dec593f33fba82170e5fc10e9155fa6016189fc86b91cdfc8fbcac7dc6d`, 수정본 `c535a734b9d9a038ee8543f0085fe1f30dc1d2c03185513f834bb59bab7d1394`다. [대용량 시험 재현](#대용량-시험-재현)에서 호스트와 게스트의 실행 명령을 확인할 수 있다.
+
 ## 목록에서 얻은 블록 주소로 8 KiB 파일 복사 · 2026년 12월 22일
 
 Windows 11 x64 게스트에서 같은 `F2FS-SMALL` 고정 VHD를 빌드별로 다시 연결했다. SDK·WDK 10.0.28000.3231과 `f2fswin.sys` 전용 Driver Verifier 표준 검사를 사용했다. 첫 목록 조회가 끝난 뒤 8,192바이트 파일 1,024개를 NTFS로 세 번 복사했다. 시간은 각 복사 구간만, VHD 카운터는 목록 재조회와 결과 검사를 포함한 세 차례 실행의 합계다.
@@ -789,6 +819,7 @@ uv run --no-project -- python -I native/tests/New-BulkDisk.py --output-dir $dir
 pwsh -NoProfile -File native/tests/Run-CoreTests.ps1
 uv run --no-project -- python -I native/tests/test_bulk.py .lab/native_tests/f2core-tests.dll $dir
 uv run --no-project -- python -I native/tests/test_bulk.py .lab/native_tests/f2core-tests.dll $dir --single-block
+uv run --no-project -- python -I native/tests/test_bulk.py .lab/native_tests/f2core-tests.dll $dir --profile
 ```
 
 [생성기](New-BulkDisk.py)는 파일 이름과 구간 번호를 입력으로 SHAKE256 데이터를 생성한다. 이미지에 넣기 전에 파일 전체와 각 1 MiB 구간의 SHA-256을 `bulk.json`에 기록한다. [파서 시험](test_bulk.py)은 원본 VHD의 파티션을 읽기 전용으로 메모리에 매핑해 모든 구간과 파일 끝을 확인한다.
@@ -798,6 +829,7 @@ uv run --no-project -- python -I native/tests/test_bulk.py .lab/native_tests/f2c
 ```powershell
 .\Test-GuestBulk.ps1 -VMId $vmId -Letter T -Manifest .\bulk.json -Phase Copy
 .\Test-GuestBulk.ps1 -VMId $vmId -Letter T -Manifest .\bulk.json -Phase Concurrent
+1..3 | ForEach-Object { .\Test-GuestBulk.ps1 -VMId $vmId -Letter T -Manifest .\bulk.json -Phase Sequential }
 ```
 
 `Copy`는 게스트의 새 폴더에 복사하고 해시 대조를 마치면 시험 복사본을 지운다. `Concurrent`는 기본값으로 스레드 8개에 각각 16개 구간을 배정한다. 같은 구간을 한 스레드로 먼저 읽고, 다시 스레드마다 별도 파일 핸들을 열어 동시에 읽는다. 각 스레드는 4 GiB 직전의 1 MiB와 경계를 넘는 마지막 12,345바이트를 한 번에 요청하고 EOF도 확인한다.

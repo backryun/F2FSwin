@@ -2,6 +2,7 @@
 """Read the optional bulk VHD through the native parser without mounting it."""
 
 import argparse
+from collections import Counter
 import ctypes
 import hashlib
 import json
@@ -10,7 +11,7 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_core import FILE, Image, OK, bind, opened
+from test_core import BLOCK_SIZE, FILE, Image, OK, bind, opened, u32
 
 MIB = 1 << 20
 BOUNDARY = 1 << 32
@@ -18,6 +19,8 @@ SIZES = {"bulk.bin": BOUNDARY + 12345, "sidecar.bin": 16 * MIB}
 
 
 class CountingImage(Image):
+    regions = None
+
     def reset_counts(self):
         self.single_reads = 0
         self.batch_reads = 0
@@ -26,6 +29,11 @@ class CountingImage(Image):
 
     def read_block(self, context, index, dest):
         self.single_reads += 1
+        if self.regions is not None:
+            sit, nat, ssa, main = self.boundaries
+            region = ("checkpoint" if index < sit else "SIT" if index < nat else
+                      "NAT" if index < ssa else "SSA" if index < main else "nodes")
+            self.regions[region] += 1
         return super().read_block(context, index, dest)
 
     def read_blocks(self, context, index, count, dest):
@@ -71,11 +79,47 @@ def check_file(volume, name, node, reference):
     print(f"PASS {name} {node.size} bytes, {len(chunks)} chunks, SHA-256 {digest.hexdigest()}", flush=True)
 
 
+def profile_window(dll, partition, manifest):
+    # Use the last 128 whole MiB below 4 GiB. On this dense fixture all
+    # payload blocks must arrive through the multi-block callback, leaving
+    # single reads in the main area attributable to node pages.
+    start = 4096 - 128
+    sit, nat, ssa, main = (u32(partition, 1024 + i) for i in (80, 84, 88, 92))
+    assert u32(partition, 1024 + 16) == 12 and sit < nat < ssa < main
+    hashes = manifest["files"]["bulk.bin"]["chunks"]
+    for kib in (64, 128, 256, 512, 1024):
+        source = CountingImage(partition, batch=True)
+        source.reset_counts()
+        with opened(dll, source) as volume:
+            dll.set_read_limit(volume.handle, kib // 4)
+            files = dict(volume.directory(volume.inode(3)))
+            node = files["bulk.bin"]
+            assert node.size == SIZES["bulk.bin"]
+            source.reset_counts()
+            source.regions = Counter()
+            source.boundaries = (sit, nat, ssa, main)
+            buf = (ctypes.c_uint8 * MIB)()
+            done = ctypes.c_uint32()
+            step = kib * 1024
+            for chunk in range(start, 4096):
+                for pos in range(0, MIB, step):
+                    out = ctypes.cast(ctypes.byref(buf, pos), ctypes.POINTER(ctypes.c_uint8))
+                    rc = dll.f2_read(volume.handle, ctypes.byref(node), chunk * MIB + pos,
+                                     out, step, ctypes.byref(done))
+                    assert rc == OK and done.value == step, (chunk, pos, rc, done.value)
+                assert hashlib.sha256(buf).hexdigest() == hashes[chunk], chunk
+            assert source.batched_blocks * BLOCK_SIZE == 128 * MIB
+            assert sum(source.regions.values()) == source.single_reads
+            print(f"PASS {kib} KiB, 128 MiB SHA-256, payload {source.batch_reads}, "
+                  f"metadata {source.single_reads} {dict(source.regions)}", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dll", type=Path)
     parser.add_argument("directory", type=Path, help="Output directory from New-BulkDisk.py")
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--profile", action="store_true", help="Compare 64 KiB to 1 MiB sequential requests.")
     mode.add_argument("--single-block", action="store_true", help="Disable the optional batch callback.")
     mode.add_argument("--batch-kib", type=int, choices=(128, 256, 512, 1024),
                       help="Set and check the maximum contiguous payload read in KiB.")
@@ -88,6 +132,9 @@ def main():
     with (args.directory / "bulk.vhd").open("rb") as disk, mmap.mmap(
         disk.fileno(), manifest["partition_length"], access=mmap.ACCESS_READ, offset=MIB
     ) as partition:
+        if args.profile:
+            profile_window(dll, partition, manifest)
+            return
         source = CountingImage(partition, batch=not args.single_block)
         source.reset_counts()
         with opened(dll, source) as volume:

@@ -589,18 +589,54 @@ def test_node_path(dll, data, large):
     start = large.addresses * BLOCK_SIZE
     # A hit on the same leaf must still validate the next payload's owner.
     for field in (0, 4, 5):
-        image = Image(data)
+        image = Image(data, batch=True)
         image.flip(summary + field)
         with opened(dll, image) as volume:
             assert volume.read(large, start, BLOCK_SIZE) == (OK, page(data, first))
+            assert volume.read(large, start + BLOCK_SIZE, BLOCK_SIZE) == (BAD, b"")
             assert volume.read(large, start, 2 * BLOCK_SIZE) == (BAD, b"")
 
+    # Move the direct node to a different NAT page from the inode. A
+    # second request must use its nonzero version without rereading either.
+    nat = u32(data, 1024 + 84)
+    moved = BLOCK_SIZE // 9
+    assert large.ino < moved and second == first + 1 and slot > 0
+    assert struct.unpack_from("<BII", data, (nat + 1) * BLOCK_SIZE) == (0, 0, 0)
+    image = Image(data, batch=True)
+    image.mutate(first_nid, struct.pack("<I", moved))
+    image.mutate(nat * BLOCK_SIZE + nid * 9, bytes(9))
+    image.mutate((nat + 1) * BLOCK_SIZE, struct.pack("<BII", 37, large.ino, leaf))
+    image.mutate(leaf * BLOCK_SIZE + footer, struct.pack("<I", moved))
+    for entry in (summary - 7, summary):
+        image.mutate(entry, struct.pack("<IB", moved, 37))
+    with opened(dll, image) as volume:
+        assert volume.read(large, start, BLOCK_SIZE) == (OK, page(data, first))
+        image.failed.update((nat, nat + 1))
+        assert volume.read(large, start + BLOCK_SIZE, BLOCK_SIZE) == (OK, page(data, second))
+        image.failed.clear()
+
     # An identical nid at the next logical node offset must not hit the cache.
-    alias = Image(data)
+    alias = Image(data, batch=True)
     alias.mutate(first_nid + 4, struct.pack("<I", nid))
     boundary = start + (footer // 4) * BLOCK_SIZE
     with opened(dll, alias) as volume:
+        assert volume.read(large, boundary - 1, 1)[0] == OK
+        assert volume.read(large, boundary, 1) == (BAD, b"")
         assert volume.read(large, boundary - 1, 2) == (BAD, b"")
+
+    # Even a failed replacement retires the old slot before the I/O.
+    next_nid = u32(data, first_nid + 4)
+    next_leaf = u32(data, nat * BLOCK_SIZE + next_nid * 9 + 5)
+    assert u32(data, next_leaf * BLOCK_SIZE + footer) == next_nid
+    image = Image(data, batch=True)
+    with opened(dll, image) as volume:
+        assert volume.read(large, start, BLOCK_SIZE) == (OK, page(data, first))
+        image.failed.update((leaf, next_leaf))
+        assert volume.read(large, boundary, 1) == (IO, b"")
+        assert volume.read(large, start, 1) == (IO, b"")
+        image.failed.clear()
+        assert volume.read(large, start, BLOCK_SIZE) == (OK, page(data, first))
+        assert volume.read(large, boundary, 1) == (OK, page(data, u32(data, next_leaf * BLOCK_SIZE))[:1])
 
     image = Image(data)
     image.failed.add(second)

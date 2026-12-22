@@ -4,7 +4,7 @@
 param(
     [Parameter(Mandatory)][guid]$VMId,
     [Parameter(Mandatory)][string]$Manifest,
-    [Parameter(Mandatory)][ValidateSet('Copy','Concurrent','Browse')][string]$Phase,
+    [Parameter(Mandatory)][ValidateSet('Copy','Concurrent','Browse','Sequential')][string]$Phase,
     [string]$Letter = 'T',
     [ValidateRange(2,16)][int]$Workers = 8,
     [ValidateRange(4,128)][int]$ReadsPerWorker = 16,
@@ -14,7 +14,7 @@ param(
 Set-StrictMode -Version 2
 $ErrorActionPreference = 'Stop'
 if ($CompareNtfs -and $Phase -ne 'Copy') { throw 'Use -CompareNtfs with -Phase Copy.' }
-if ($PassThru -and $Phase -eq 'Concurrent') { throw 'Use -PassThru with Copy or Browse.' }
+if ($PassThru -and $Phase -notin 'Copy','Browse') { throw 'Use -PassThru with Copy or Browse.' }
 $expectedSizes = @{ 'bulk.bin' = 4GB + 12345L; 'sidecar.bin' = 16MB }
 $expected = Get-Content -LiteralPath $Manifest -Raw -Encoding UTF8 | ConvertFrom-Json
 $chunkBytes = 1MB
@@ -218,6 +218,43 @@ namespace F2FSwinTests
             }
         }
 
+        // Match test_bulk.py --profile. Time just the reads, then check
+        // each completed MiB against the independent fixture manifest.
+        public static void Sequential(string path, long size, string[] hashes)
+        {
+            const int mib = 1 << 20;
+            const int first = 4096 - 128;
+            byte[] buffer = new byte[mib];
+            using (SHA256 sha = SHA256.Create())
+            using (FileStream stream = new FileStream(path, FileMode.Open, FileAccess.Read,
+                FileShare.Read, 4096, FileOptions.SequentialScan))
+            {
+                if (stream.Length != size) throw new IOException("Unexpected file size.");
+                foreach (int kib in new int[] {64, 128, 256, 512, 1024})
+                {
+                    int step = kib * 1024;
+                    long start = (long)first * mib;
+                    if (stream.Seek(start, SeekOrigin.Begin) != start) throw new IOException("Bad seek.");
+                    Stopwatch clock = new Stopwatch();
+                    for (int i = first; i < 4096; ++i)
+                    {
+                        clock.Start();
+                        for (int pos = 0; pos < mib; pos += step)
+                            if (stream.Read(buffer, pos, step) != step)
+                                throw new EndOfStreamException("Short sequential read.");
+                        clock.Stop();
+                        VerifyChunk(sha, buffer, 0, mib, hashes[i], path, (long)i * mib);
+                    }
+                    Console.WriteLine("{0,4} KiB  {1,8:F2} ms  {2,8:F2} MiB/s  SHA256 OK",
+                        kib, clock.Elapsed.TotalMilliseconds, 128 / clock.Elapsed.TotalSeconds);
+                }
+                int tail = checked((int)(size - (4096L * mib)));
+                if (stream.Read(buffer, 0, mib) != tail || stream.ReadByte() != -1)
+                    throw new IOException("Incorrect end of file.");
+                VerifyChunk(sha, buffer, 0, tail, hashes[4096], path, 4096L * mib);
+            }
+        }
+
         public static ReadReport Run(string bulkPath, string sidecarPath, long bulkSize, long sidecarSize,
             string[] bulkHashes, string[] sidecarHashes, int chunkBytes, int workers, int rangesPerWorker,
             bool concurrent)
@@ -376,6 +413,11 @@ if ($Phase -in 'Copy','Browse') {
 }
 
 $bulkHashes = [string[]]$expected.files.'bulk.bin'.chunks
+if ($Phase -eq 'Sequential') {
+    [F2FSwinTests.Bulk]::Sequential($bulkPath, $expectedSizes['bulk.bin'], $bulkHashes)
+    'PASS 5 x 128 MiB, 4 GiB boundary, tail, EOF and write denial.'
+    return
+}
 $sidecarHashes = [string[]]$expected.files.'sidecar.bin'.chunks
 Write-Host 'Reading a fixed set of ranges in one thread.'
 $serial = [F2FSwinTests.Bulk]::Run($bulkPath, $sidecarPath, $expectedSizes['bulk.bin'],

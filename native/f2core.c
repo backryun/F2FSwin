@@ -182,6 +182,7 @@ static int load_page(F2_VOLUME *v, uint32_t address, unsigned slot)
         return F2_OK;
 
     v->scratch_valid &= ~valid;
+    v->mapped_nodes &= ~valid;
     int status = read_fs_block(v, address, v->scratch[slot]);
     if (status != F2_OK)
         return status;
@@ -835,6 +836,17 @@ static int map_node(F2_VOLUME *v, uint32_t nid, uint32_t owner, uint32_t node_of
     unsigned slot, uint32_t *block, uint8_t *version)
 {
     if (is_orphan(v, owner)) return F2_BAD;
+    /* The read path installs read_blocks only after mount. Keep the NAT
+     * version with the verified page, never across replacement or replay.
+     * A different logical path may still refer to the same nid. */
+    uint32_t bit = 1u << slot;
+    int reuse = version && v->read_blocks && !v->recovery.count && !v->recovery.orphan_count;
+    if (reuse && (v->mapped_nodes & v->scratch_valid & bit) &&
+        valid_footer(v, v->scratch[slot], nid, owner, node_offset)) {
+        *block = v->scratch_address[slot];
+        *version = v->node_version[slot];
+        return F2_OK;
+    }
     uint32_t address, found_owner;
     uint8_t nat_version;
     int status;
@@ -857,6 +869,10 @@ static int map_node(F2_VOLUME *v, uint32_t nid, uint32_t owner, uint32_t node_of
         return F2_BAD;
     if (!valid_footer(v, v->scratch[slot], nid, owner, node_offset))
         return F2_BAD;
+    if (reuse) {
+        v->node_version[slot] = nat_version;
+        v->mapped_nodes |= bit;
+    }
     *block = address;
     if (version)
         *version = nat_version;

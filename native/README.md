@@ -490,6 +490,15 @@ exercises compressed tree blocks.
 
 ## Parallel reads
 
+Across read requests the parser can reuse a node mapping while its
+verified page remains in the same cache slot. It matches the node ID,
+owner and position in the file tree against the footer and keeps the NAT
+version for data ownership checks. Every data block still goes through
+the allocation and ownership checks. Replacing a page invalidates the
+mapping before I/O, even if the read fails. Volume verification clears
+the mappings. This optimization requires the multi-block callback and
+is disabled on volumes with replay or orphan records.
+
 An ordinary file read of at least 128 KiB can run while another thread
 lists a directory or reads another file on the same volume. At
 `PASSIVE_LEVEL` the driver claims one of eight private readers under
@@ -591,7 +600,10 @@ reader with eight independent readers making the same requests on two
 files. The optional [parser test](tests/test_bulk.py) verifies each 1 MiB
 chunk and counts both requests and blocks. Use `--batch-kib` with 128,
 256, 512 or 1024 to check a specific cap, or `--single-block` to disable
-batching. See the [Hyper-V guide](tests/HyperV.md) for
+batching. Use `--profile` to count payload and metadata reads for requests
+from 64 KiB to 1 MiB. The guest's `-Phase Sequential` times the same
+128 MiB just below 4 GiB, excluding the per-MiB hash checks.
+See the [Hyper-V guide](tests/HyperV.md) for
 fixture generation, timings and test conditions.
 
 [LZO tests](tests/test_lzo.py) exercise individual instructions and read
