@@ -499,6 +499,13 @@ mapping before I/O, even if the read fails. Volume verification clears
 the mappings. This optimization requires the multi-block callback and
 is disabled on volumes with replay or orphan records.
 
+On 4 KiB volumes these readers divide each 16 KiB scratch buffer for
+data summaries and the three node tree levels into four independent
+slots. The low two bits of the summary block address or node ID select
+the slot. A collision replaces only that slot. The parser retains the
+full block address or node identity for matching. No extra page buffers
+are allocated. A 16 KiB volume still uses each buffer as a single page.
+
 An ordinary file read of at least 128 KiB can run while another thread
 lists a directory or reads another file on the same volume. At
 `PASSIVE_LEVEL` the driver claims one of eight private readers under
@@ -603,6 +610,10 @@ chunk and counts both requests and blocks. Use `--batch-kib` with 128,
 batching. Use `--profile` to count payload and metadata reads for requests
 from 64 KiB to 1 MiB. The guest's `-Phase Sequential` times the same
 128 MiB just below 4 GiB, excluding the per-MiB hash checks.
+The [random read test](tests/Test-GuestRandom.ps1) compares the same
+4–64 KiB seeks in a contiguous extent and a copy interleaved across
+four segments. The [parser test](tests/test_random.py) checks the data
+and counts metadata reads for both layouts.
 See the [Hyper-V guide](tests/HyperV.md) for
 fixture generation, timings and test conditions.
 

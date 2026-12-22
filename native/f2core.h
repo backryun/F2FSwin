@@ -8,6 +8,9 @@
 #define F2_BLOCK 4096u
 #define F2_MAX_BLOCK 16384u
 #define F2_CACHE_PAGES 12u
+#define F2_CACHE_WAYS (F2_MAX_BLOCK / F2_BLOCK)
+/* Four scratch pages can each hold multiple 4 KiB blocks. */
+#define F2_CACHE_KEYS (F2_CACHE_PAGES + 4u * (F2_CACHE_WAYS - 1u))
 #define F2_OK 0
 #define F2_END 1
 #define F2_BAD 2
@@ -112,9 +115,9 @@ typedef struct {
     /* Largest journals occupy 2,043 bytes in an ordinary 16 KiB summary. */
     struct { uint32_t nid, owner, addr; uint8_t version; } journal[157];
     struct { uint32_t segment; uint8_t record[74]; } sit_journal[26];
-    uint32_t checkpoint_block, scratch_valid, scratch_address[F2_CACHE_PAGES];
+    uint32_t checkpoint_block, scratch_valid, scratch_address[F2_CACHE_KEYS];
     uint32_t mapped_nodes; /* Slots with a validated checkpoint mapping. */
-    uint8_t node_version[F2_CACHE_PAGES];
+    uint8_t node_version[F2_CACHE_KEYS];
     uint8_t (*scratch)[F2_MAX_BLOCK];
     uint32_t cluster_blocks[F2_MAX_CLUSTER_PAGES - 1u];
     /* One immutable decoded cluster. A fresh mount/verify clears this key. */

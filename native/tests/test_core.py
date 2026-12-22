@@ -624,11 +624,22 @@ def test_node_path(dll, data, large):
         assert volume.read(large, boundary, 1) == (BAD, b"")
         assert volume.read(large, boundary - 1, 2) == (BAD, b"")
 
+    # Make the two direct nodes compete for the same cache slot.
     # Even a failed replacement retires the old slot before the I/O.
     next_nid = u32(data, first_nid + 4)
     next_leaf = u32(data, nat * BLOCK_SIZE + next_nid * 9 + 5)
     assert u32(data, next_leaf * BLOCK_SIZE + footer) == next_nid
     image = Image(data, batch=True)
+    collision = nid + 4
+    entry = nat * BLOCK_SIZE + collision * 9
+    assert collision < moved and data[entry:entry + 9] == bytes(9)
+    image.mutate(first_nid + 4, struct.pack("<I", collision))
+    image.mutate(nat * BLOCK_SIZE + next_nid * 9, bytes(9))
+    image.mutate(entry, struct.pack("<BII", 0, large.ino, next_leaf))
+    image.mutate(next_leaf * BLOCK_SIZE + footer, struct.pack("<I", collision))
+    next_data = u32(data, next_leaf * BLOCK_SIZE)
+    seg, pos = divmod(next_data - u32(data, 1024 + 92), BLOCKS_PER_SEGMENT)
+    image.mutate((u32(data, 1024 + 88) + seg) * BLOCK_SIZE + pos * 7, struct.pack("<I", collision))
     with opened(dll, image) as volume:
         assert volume.read(large, start, BLOCK_SIZE) == (OK, page(data, first))
         image.failed.update((leaf, next_leaf))
@@ -636,7 +647,7 @@ def test_node_path(dll, data, large):
         assert volume.read(large, start, 1) == (IO, b"")
         image.failed.clear()
         assert volume.read(large, start, BLOCK_SIZE) == (OK, page(data, first))
-        assert volume.read(large, boundary, 1) == (OK, page(data, u32(data, next_leaf * BLOCK_SIZE))[:1])
+        assert volume.read(large, boundary, 1) == (OK, page(data, next_data)[:1])
 
     image = Image(data)
     image.failed.add(second)

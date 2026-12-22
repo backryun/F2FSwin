@@ -25,6 +25,7 @@ Invoke-F2KitBuild -VisualStudioPath $VisualStudioPath -Action {
 }
 $tests = @(
     'test_core.py'
+    'test_random.py'
     'test_linux738.py'
     'test_nat.py'
     'test_sectors.py'

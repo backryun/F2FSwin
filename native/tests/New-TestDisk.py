@@ -9,6 +9,7 @@ import lzma
 import os
 from pathlib import Path
 import struct
+import sys
 import tempfile
 from typing import NamedTuple
 from uuid import UUID
@@ -190,6 +191,15 @@ SAMPLE_READ_ONLY = DiskLayout(
     UUID("3efb2aea-86ba-4dfa-8d96-79820e817e64"),
     UUID("f71410c5-68c4-4ef2-b301-d3334604176c"),
     UUID("97be445b-25db-487b-87ca-9ef0ff71b25c"),
+    GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
+)
+FRAGMENTED = DiskLayout(
+    "fragmented",
+    Fixture(SAMPLE.path, "f1cf30f97acabfb815a07432add72a35ac787f8995039f563209d98aa96e85e6",
+            "F2FS Fragmented"),
+    UUID("6a0f6cea-7917-41bc-b2b6-6db3f67afb96"),
+    UUID("e68bec5e-e86e-42c1-b17a-fbfd031aee0e"),
+    UUID("0889ed53-76d5-4a45-9905-ef04f68889a2"),
     GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
 )
 CASEFOLD_READ_ONLY = DiskLayout(
@@ -631,6 +641,12 @@ def write_disk(path, layout=READ_ONLY):
                 disk.write(block)
                 remaining -= len(block)
             validate(not source.read(1), "fixture length")
+        if layout == FRAGMENTED:
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            from random_layout import fragment
+            image = fragment(read_at(disk, PARTITION_OFFSET, PARTITION_LENGTH))
+            disk.seek(PARTITION_OFFSET)
+            disk.write(image)
         if layout == NOIC_CONFLICT:
             # The logged grow.bin inode now has a different generation.
             validate(original.hexdigest() == NOIC4.fixture.sha256, "inode source SHA-256")
@@ -845,6 +861,8 @@ def main():
                          help="Create a separate Linux 7.3.8 test image without the GPT read-only attribute.")
     options.add_argument("--sample", dest="layout", action="store_const", const=SAMPLE_READ_ONLY,
                          help="Create a read-only VHD with the 247-file F2FS sample.")
+    options.add_argument("--fragmented", dest="layout", action="store_const", const=FRAGMENTED,
+                         help="Interleave 8 MiB of the sample's large.bin across four segments.")
     options.add_argument("--casefold", dest="layout", action="store_const", const=CASEFOLD_READ_ONLY,
                          help="Create a read-only Linux 7.3.8 disk with casefold directories.")
     options.add_argument("--xattr", dest="layout", action="store_const", const=XATTR_READ_ONLY,

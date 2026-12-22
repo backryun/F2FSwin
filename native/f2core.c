@@ -175,6 +175,32 @@ static int read_fs_block(F2_VOLUME *v, uint32_t address, uint8_t *out)
     return F2_OK;
 }
 
+/* One summary page and one page per tree depth. Preserve the original
+ * slot for the first block so mount and single-page callers can keep
+ * using it. Additional slots use only the spare bytes on 4 KiB volumes. */
+static const unsigned split_pages[] = { DATA_SUMMARY_PAGE, NODE_PAGE, CP_FIRST_PAGE, CP_SECOND_PAGE };
+_Static_assert(F2_CACHE_KEYS == F2_CACHE_PAGES +
+    sizeof(split_pages) / sizeof(split_pages[0]) * (F2_CACHE_WAYS - 1u), "wrong cache key count");
+_Static_assert(F2_CACHE_KEYS <= 32, "cache masks too small");
+
+static unsigned cache_slot(const F2_VOLUME *v, unsigned group, uint32_t key)
+{
+    unsigned way = key % F2_CACHE_WAYS;
+    if (!way || v->block_size != F2_BLOCK || !v->read_blocks ||
+        v->recovery.count || v->recovery.orphan_count)
+        return split_pages[group];
+    return F2_CACHE_PAGES + group * (F2_CACHE_WAYS - 1u) + way - 1u;
+}
+
+static uint8_t *cache_page(F2_VOLUME *v, unsigned slot)
+{
+    if (slot < F2_CACHE_PAGES)
+        return v->scratch[slot];
+    unsigned extra = slot - F2_CACHE_PAGES;
+    unsigned base = split_pages[extra / (F2_CACHE_WAYS - 1u)];
+    return v->scratch[base] + (1u + extra % (F2_CACHE_WAYS - 1u)) * F2_BLOCK;
+}
+
 static int load_page(F2_VOLUME *v, uint32_t address, unsigned slot)
 {
     uint32_t valid = 1u << slot;
@@ -183,7 +209,7 @@ static int load_page(F2_VOLUME *v, uint32_t address, unsigned slot)
 
     v->scratch_valid &= ~valid;
     v->mapped_nodes &= ~valid;
-    int status = read_fs_block(v, address, v->scratch[slot]);
+    int status = read_fs_block(v, address, cache_page(v, slot));
     if (status != F2_OK)
         return status;
     v->scratch_address[slot] = address;
@@ -316,10 +342,11 @@ static int check_data_owner(F2_VOLUME *v, uint32_t address, uint32_t nid, uint32
         break;
     }
 
-    int status = load_page(v, summary, DATA_SUMMARY_PAGE);
+    unsigned slot = cache_slot(v, 0, summary);
+    int status = load_page(v, summary, slot);
     if (status != F2_OK)
         return status;
-    const uint8_t *page = v->scratch[DATA_SUMMARY_PAGE] + start;
+    const uint8_t *page = cache_page(v, slot) + start;
     if (!compact && page[SUMMARY_FOOTER(v)] != SUMMARY_TYPE_DATA)
         return F2_BAD;
     const uint8_t *entry = page + entry_pos;
@@ -842,7 +869,7 @@ static int map_node(F2_VOLUME *v, uint32_t nid, uint32_t owner, uint32_t node_of
     uint32_t bit = 1u << slot;
     int reuse = version && v->read_blocks && !v->recovery.count && !v->recovery.orphan_count;
     if (reuse && (v->mapped_nodes & v->scratch_valid & bit) &&
-        valid_footer(v, v->scratch[slot], nid, owner, node_offset)) {
+        valid_footer(v, cache_page(v, slot), nid, owner, node_offset)) {
         *block = v->scratch_address[slot];
         *version = v->node_version[slot];
         return F2_OK;
@@ -865,9 +892,9 @@ static int map_node(F2_VOLUME *v, uint32_t nid, uint32_t owner, uint32_t node_of
     status = load_page(v, address, slot);
     if (status != F2_OK)
         return status;
-    if (record && crc32(SUPER_MAGIC, v->scratch[slot], v->block_size) != record->crc)
+    if (record && crc32(SUPER_MAGIC, cache_page(v, slot), v->block_size) != record->crc)
         return F2_BAD;
-    if (!valid_footer(v, v->scratch[slot], nid, owner, node_offset))
+    if (!valid_footer(v, cache_page(v, slot), nid, owner, node_offset))
         return F2_BAD;
     if (reuse) {
         v->node_version[slot] = nat_version;
@@ -1395,7 +1422,7 @@ int f2_xattrs(F2_VOLUME *v, const F2_NODE *node, uint8_t *storage, uint32_t capa
  * call. A zero nid cannot match a mapped node. */
 typedef struct {
     uint32_t nid, offset;
-    uint8_t version;
+    uint8_t version, slot;
 } F2_PATH_NODE;
 
 /* Fsync writes leaves, not the new intermediate index pages. A leaf
@@ -1471,7 +1498,6 @@ static int address_for_page(F2_VOLUME *v, const F2_NODE *node, uint8_t inode_ver
 {
     /* The checkpoint comparison buffers are free after mount. Cache each level
      * separately so sequential reads don't keep reloading parent nodes. */
-    static const unsigned node_pages[] = { NODE_PAGE, CP_FIRST_PAGE, CP_SECOND_PAGE };
     const uint8_t *inode = v->scratch[inode_slot(node)];
     uint32_t block, parent_nid = node->ino, parent_offset;
     uint8_t parent_version = inode_version;
@@ -1531,17 +1557,19 @@ static int address_for_page(F2_VOLUME *v, const F2_NODE *node, uint8_t inode_ver
              * Every data block still goes through the live and owner checks. */
             if (cached[i].nid != parent_nid || cached[i].offset != offsets[i]) {
                 uint32_t address_node;
-                int status = map_node(v, parent_nid, node->ino, offsets[i], node_pages[i],
+                unsigned node_slot = cache_slot(v, i + 1, parent_nid);
+                int status = map_node(v, parent_nid, node->ino, offsets[i], node_slot,
                     &address_node, &parent_version);
                 if (status != F2_OK)
                     return status;
                 cached[i].nid = parent_nid;
                 cached[i].offset = offsets[i];
                 cached[i].version = parent_version;
+                cached[i].slot = (uint8_t)node_slot;
             } else {
                 parent_version = cached[i].version;
             }
-            block = le32(v->scratch[node_pages[i]] + 4 * path[i]);
+            block = le32(cache_page(v, cached[i].slot) + 4 * path[i]);
         }
     }
     return validate_data_block(v, node, parent_nid, parent_offset, parent_version,
