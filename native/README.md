@@ -546,6 +546,16 @@ the file is mapped.
 view stays readable after a failed lock, then releases it and retries the
 lock. It exercises both drive letters and volume GUID paths.
 
+[Test-GuestMapped.ps1](tests/Test-GuestMapped.ps1) exercises compressed
+files with and without fs-verity. Its [x64 probe](tests/mapped.c) closes
+the file and mapping handles before touching the views, then reads the
+pages in reverse order and checks the file hash and zero padding at EOF.
+It also checks that shared writable mappings fail. A separate test disk
+contains a changed LZ4 literal with a valid cluster CRC. The first access
+to the damaged page raises an in-page error with `STATUS_CRC_ERROR`.
+See the [Hyper-V test procedure](tests/HyperV.md) for build and staging
+instructions.
+
 ## Compressed files
 
 An F2FS file can mix compressed clusters, ordinary data blocks and holes.

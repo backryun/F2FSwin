@@ -352,6 +352,16 @@ COMBINED = DiskLayout(
     UUID("acc4b845-874a-4d08-b59c-375170964231"),
     GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
 )
+COMBINED_CORRUPT = DiskLayout(
+    "combined-corrupt",
+    Fixture(COMBINED.fixture.path,
+            "d074d1fd950008fa092f8034e02b754027c67a7d6c1db6060cebf6a8f7c05afa",
+            "F2FS Verity LZ4 Mismatch"),
+    UUID("b8bc32e5-e59a-4159-8db0-bdbe66f1b8d1"),
+    UUID("0158c295-2b52-4864-b41f-b2262d91c800"),
+    UUID("e18b9708-b771-4b67-8d2d-58f8046b7b26"),
+    GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
+)
 RECOVERY = DiskLayout(
     "recovery-7.3.8",
     Fixture(FIXTURES / "recovery-7.3.8.img.gz",
@@ -756,6 +766,21 @@ def write_disk(path, layout=READ_ONLY):
                 validate(read_at(disk, position, len(expected)) == expected, "original LZ4 token bytes")
                 disk.seek(position)
                 disk.write(replacement)
+        if layout == COMBINED_CORRUPT:
+            # Same first literal as test_combined.check_integrity. Keep the
+            # LZ4 stream and its CRC valid, leaving only fs-verity to reject it.
+            validate(original.hexdigest() == COMBINED.fixture.sha256, "combined source SHA-256")
+            start = PARTITION_OFFSET + 109051904
+            length, checksum = struct.unpack("<II", read_at(disk, start, 8))
+            validate((length, checksum) == (36145, 0x0aaaeb81), "lz4.cmp cluster header")
+            payload = bytearray(read_at(disk, start + 24, length))
+            validate(payload[142] == 0xc2, "lz4.cmp first literal")
+            payload[142] ^= 1
+            checksum = zlib.crc32(payload, 0xf2f52010 ^ 0xffffffff) ^ 0xffffffff
+            disk.seek(start + 4)
+            disk.write(struct.pack("<I", checksum))
+            disk.seek(start + 24 + 142)
+            disk.write(payload[142:143])
         if layout == VERITY_CORRUPT:
             # Offsets come from the mapped Linux 7.3.8 fixture. Change only
             # the two indicated payload bytes on the unpublished copy.
@@ -929,6 +954,8 @@ def main():
                          help="Create a 16 KiB F2FS volume with compressed and fs-verity files.")
     options.add_argument("--combined", dest="layout", action="store_const", const=COMBINED,
                          help="Create a 16 KiB F2FS volume with fs-verity on compressed files.")
+    options.add_argument("--combined-corrupt", dest="layout", action="store_const", const=COMBINED_CORRUPT,
+                         help="Change an LZ4 literal and refresh its CRC while retaining the original Merkle tree.")
     options.add_argument("--recovery", dest="layout", action="store_const", const=RECOVERY,
                          help="Wrap the unmodified Linux crash image with orphan and fsync records.")
     options.add_argument("--replay", dest="layout", action="store_const", const=REPLAY,
@@ -988,7 +1015,7 @@ def main():
         configure_geometry(256 * MIB, 63)
     elif layout in (CLAIMS16, DIRS16, FOLD16, EA16, NOIC16):
         configure_geometry(512 * MIB, 63)
-    elif layout in (PACKED_SSA, PLAIN_SSA, WIDE, COMBINED, READONLY16, READONLY16_PACKED,
+    elif layout in (PACKED_SSA, PLAIN_SSA, WIDE, COMBINED, COMBINED_CORRUPT, READONLY16, READONLY16_PACKED,
                     READONLY16_CONFLICT, ORPHANS4, ORPHANS16, ORPHANS_CONFLICT, FSYNC4, FSYNC16, FSYNC_BAD,
                     CLAIMS4, CLAIMS_CONFLICT, DIRS4, DIRS_CONFLICT, FOLD4, FOLD_CONFLICT, EA4, EA_CONFLICT,
                     NOIC4, NOIC_CONFLICT):

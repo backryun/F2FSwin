@@ -15,6 +15,7 @@ param(
     [Parameter(ParameterSetName='PlainSsa')][switch]$PlainSsa,
     [Parameter(ParameterSetName='Wide')][switch]$Wide,
     [Parameter(ParameterSetName='Combined')][switch]$Combined,
+    [Parameter(ParameterSetName='CombinedCorrupt')][switch]$CombinedCorrupt,
     [Parameter(ParameterSetName='Recovery')][switch]$Recovery,
     [Parameter(ParameterSetName='Orphans')][ValidateSet('Small','Wide','Conflict')][string]$Orphans,
     [Parameter(ParameterSetName='Replay')][switch]$Replay,
@@ -258,8 +259,11 @@ if ($Bulk) {
     $diskBytes = 270950400L
     $partitionBytes = 256MB
     $writeProbe = 'short.txt'
-} elseif ($Wide -or $Combined) {
-    if ($Combined) {
+} elseif ($Wide -or $Combined -or $CombinedCorrupt) {
+    if ($CombinedCorrupt) {
+        $diskId = [guid]'b8bc32e5-e59a-4159-8db0-bdbe66f1b8d1'
+        $partId = [guid]'0158c295-2b52-4864-b41f-b2262d91c800'
+    } elseif ($Combined) {
         $diskId = [guid]'6f223b27-f9f4-400c-894c-88dfe5786163'
         $partId = [guid]'8019b342-b03d-43dc-bae6-0b946d2d73be'
     } else {

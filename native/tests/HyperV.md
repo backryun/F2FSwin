@@ -2,6 +2,44 @@
 
 시험 결과의 SHA-256과 수치는 각 절에 명시된 당시 빌드를 기준으로 한다.
 
+## 압축 파일 메모리 매핑과 fs-verity 오류 전달 · 2026년 12월 22일
+
+`d17eefe`를 SDK·WDK 10.0.28000.3231로 빌드했다. Windows 11 x64 게스트에서 `f2fswin.sys`에만 Driver Verifier 표준 검사를 적용했다. [게스트 시험](Test-GuestMapped.ps1)은 디스크와 파티션 GUID를 확인한 뒤 파일별로 [x64 시험 프로그램](mapped.c)을 실행한다. 프로그램은 읽기 전용 뷰를 만들고 파일과 매핑 핸들을 모두 닫은 뒤 처음으로 뷰를 읽는다. 마지막 페이지부터 첫 페이지까지 역순으로 복사하고 파일 순서대로 SHA-256을 계산해 Linux 원본과 대조했다.
+
+| 시험 이미지 | 블록 크기 | 대상 | 결과 |
+| --- | ---: | --- | --- |
+| `--clusters` | 4 KiB | LZ4, LZ4HC, Zstd, 혼합 구간과 13 MiB 파일 포함 | 15개 일치 |
+| `--lzo` | 4 KiB | LZO, LZO-RLE, 연속된 0 압축 포함 | 5개 일치 |
+| `--combined` | 16 KiB | 다섯 압축 방식 모두에 fs-verity 적용 | 5개 일치 |
+| `--combined-corrupt` | 16 KiB | 변조한 `lz4.cmp`와 정상 `lzo.cmp` | 손상 파일 읽기 거부, 대조 파일 해시 일치 |
+
+정상 파일 25개에서 쓰기 열기는 Win32 오류 19로 거부됐다. 읽기 핸들로 `PAGE_READWRITE` 매핑 생성과 읽기 전용 매핑에서 `FILE_MAP_WRITE` 뷰 생성을 시도한 결과는 모두 오류 5였다. 원본을 변경하는 쓰기 요청은 보내지 않았다. 64 KiB보다 큰 17개 파일은 두 번째 뷰로 끝부분을 대조했다. 마지막 4 KiB 페이지가 일부만 채워진 파일 10개는 EOF 뒤부터 해당 페이지 끝까지 0이었다. 매핑을 해제하고 다시 연 25개 파일 모두 EOF에서 0바이트를 반환했다.
+
+[손상 사본 생성기](New-TestDisk.py)는 `lz4.cmp`의 첫 리터럴 한 바이트를 바꾸고 압축 데이터 CRC를 다시 계산한다. Merkle 트리와 루트 해시는 유지한다. 뷰의 첫 바이트에서 `EXCEPTION_IN_PAGE_ERROR`(`0xc0000006`)가 발생했다. [예외 레코드](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-exception_record)의 접근 종류와 주소가 해당 읽기와 일치했고, 원인 상태는 `STATUS_CRC_ERROR`(`0xc000003f`)였다. 다시 연 파일의 `ReadFile`도 `ERROR_CRC`로 실패했고 전송량은 0바이트였다. [파서 시험](test_combined.py)에서는 같은 변조로 1바이트부터 64 KiB까지 첫 블록에서 검증에 실패한 요청의 출력 버퍼가 그대로 유지됐다.
+
+`Test-GuestWide.ps1 -Combined`의 일반 읽기에서도 파일 11개의 크기와 해시, 79개 범위 및 EOF 검사가 통과했다. 네 VHD 모두 쓰기 0건이었으며 연결 직후 3이던 각 오류 카운터는 증가하지 않았다. 분리한 사본의 GPT, 파티션, 푸터와 VHD 전체 해시가 각각 시험 전과 일치했다.
+
+호스트에서 다음 명령으로 준비한다.
+
+```powershell
+pwsh -NoProfile -File native/tests/Build-Mapped.ps1
+foreach ($layout in 'clusters','lzo','combined','combined-corrupt') {
+    uv run --no-project -- python -I native/tests/New-TestDisk.py "--$layout" --output-dir .lab/mapped/disks
+}
+```
+
+[INF 시험 절차](#inf-시험-재현)로 게스트에서 드라이버를 시작한다. `.lab/native_tests/mapped.exe`, `native/tests`의 `Test-GuestMount.ps1` 및 `Test-GuestMapped.ps1`, `tests/fixtures`의 `cluster-7.3.8-expected.json`, `lzo-7.3.8.txt`, `wide-7.3.8.txt`를 게스트의 같은 폴더에 둔다. 처음 세 VHD의 사본을 연결하고 관리자 PowerShell에서 실제 드라이브 문자를 지정한다.
+
+```powershell
+.\Test-GuestMapped.ps1 -VMId $vmId -Layout Clusters -Letter N
+.\Test-GuestMapped.ps1 -VMId $vmId -Layout Lzo -Letter U
+.\Test-GuestMapped.ps1 -VMId $vmId -Layout Combined -Letter T
+```
+
+`combined-7.3.8.vhd`와 `combined-corrupt.vhd`는 F2FS UUID가 같다. 정상 사본을 분리한 뒤 손상 사본을 연결해서 `.\Test-GuestMapped.ps1 -VMId $vmId -Layout CombinedCorrupt -Letter S`를 실행한다. 분리 후 각 생성 명령에 `--verify-copy`와 사본의 경로를 추가해 대조한다.
+
+서명 전 `f2fswin.sys`의 SHA-256은 `59ecc1edd212e0442d62bbc22baf6676e35581b3552b836efdc6d9b98ceb860e`다.
+
 ## 압축 파일의 순차 읽기와 두 구간 교차 읽기 · 2026년 12월 22일
 
 Windows 11 x64 게스트에서 `c52fb0a`와 수정본을 차례로 시험했다. 두 빌드 모두 SDK·WDK 10.0.28000.3231을 사용했고 `f2fswin.sys`에만 Driver Verifier 표준 검사를 적용했다. [게스트 시험](Test-GuestCodec.ps1)은 Linux 7.3.8에서 만든 파일의 SHA-256을 먼저 확인한다. 매회 같은 볼륨의 다른 압축 파일을 읽어 직전 압축 해제 결과를 교체하고, 대상 파일을 처음부터 64 KiB씩 읽은 뒤 고정된 난수열로 선택한 4 KiB 정렬 위치 32개를 읽는다. 위치 이동과 읽기만 재고 반환된 모든 바이트와 파일 끝을 확인한다.

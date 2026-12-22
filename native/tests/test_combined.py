@@ -116,8 +116,11 @@ def check_integrity(dll, raw, node, expected):
         image.flip(pages[0] + HEADER + literal)
         checked_read(vol, node, 0, 19, BAD, context=proof)
         image.mutate(pages[0] + 4, struct.pack("<I", crc32(payload)))
-        result = checked_read(vol, node, 0, 19, INTEGRITY, context=proof)
-        assert result[1] == bytes([FILL]) * 19
+        # Match the guest's --combined-corrupt disk. A fault in the first
+        # verification block must leave even a multi-page request untouched.
+        for size in (1, 19, BLOCK_SIZE, node.cluster_pages * BLOCK):
+            _, region = checked_read(vol, node, 0, size, INTEGRITY, context=proof)
+            assert region == bytes([FILL]) * size
         image.modified.clear()
         for target, offset in ((metadata_start(node), 0), (node.size - 1, node.size - 19)):
             image.flip(disk_offset(raw, node, target))
