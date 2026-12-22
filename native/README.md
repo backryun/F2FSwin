@@ -553,11 +553,25 @@ The parser handles clusters of 4, 8, 16, 32, 64, 128 or 256 filesystem
 blocks. The largest cluster is 1 MiB on a 4 KiB volume and 4 MiB on
 a 16 KiB volume. The driver allocates nonpaged memory on demand for the
 occupied input blocks, the decoded cluster and any Zstd context. The
-per-volume workspace is capped at 8.25 MiB. For compressed fs-verity
-files, a separate buffer within that budget holds the verifier's pages
-while the decoder grows or reuses its buffer. Only the most recent
-decoded cluster stays cached. Each verified read starts with an empty
-cluster cache.
+per-volume workspace is capped at 8.25 MiB.
+
+The driver validates the ownership of every packed block before reading
+the payload. It groups adjacent blocks up to the transfer limit and
+checks for cancellation between requests. Runs of ordinary blocks in
+a compressed file stop at the next cluster boundary.
+
+The driver caches the last complete decode. On 4 KiB volumes without
+replayed nodes or orphans, a backward seek in the same file can retain
+one more cluster in the idle verification buffer. This costs up to 1 MiB
+within the existing budget. Forward scans skip the copy. If memory is
+tight, the decoder can release the extra buffer and retry with one slot.
+Each fs-verity read starts with an empty cluster cache. Compressed
+fs-verity files reserve the second buffer for the verifier's pages.
+
+[Parser tests](tests/test_codec_reads.py) check the reads across physical
+gaps, mixed clusters, failed requests and remounts. The [guest test](tests/Test-GuestCodec.ps1)
+compares sequential and alternating reads on four codecs. See the
+[Hyper-V results](tests/HyperV.md) for the workload and measurements.
 
 [f2lzo.c](f2lzo.c) uses the safe LZO1X decoder from
 [miniLZO 2.10](vendor/minilzo/README.md) with a local extension for

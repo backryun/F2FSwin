@@ -54,6 +54,7 @@ $tests = @(
     'test_compression.py'
     'test_zstd.py'
     'test_clusters.py'
+    'test_codec_reads.py'
 )
 foreach ($test in $tests) {
     & uv run --quiet --directory $PSScriptRoot --no-sync -- python -I $test $dll

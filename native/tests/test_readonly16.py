@@ -66,6 +66,12 @@ def check_files(dll, data, features):
             assert vol.read(bulk, 0, 8 * BLOCK) == (OK, expected)
             if batch:
                 assert (FIRST * 4, 32) in image.batches
+                # A transport limit smaller than one filesystem block
+                # must also apply to the single-page fallback.
+                dll.set_read_limit(vol.handle, 3)
+                image.batches.clear()
+                assert vol.read(bulk, 0, len(expected)) == (OK, expected)
+                assert not image.batches
                 for units in (64, 128, 256):
                     dll.set_read_limit(vol.handle, units)
                     image.batches.clear()

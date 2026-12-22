@@ -28,6 +28,13 @@ typedef struct {
 static uint8_t *reserve_test(void *context, unsigned slot, uint32_t size)
 {
     TEST_VOLUME *v = context;
+    if (!size && slot == F2_WORK_PROOF) {
+        v->fs.previous = NULL;
+        free(v->buffer[slot]);
+        v->buffer[slot] = NULL;
+        v->bytes[slot] = 0;
+        return NULL;
+    }
     if (!size || slot >= F2_WORK_COUNT) return NULL;
     uint32_t other = v->bytes[slot == F2_WORK_MAIN ? F2_WORK_PROOF : F2_WORK_MAIN];
     if (other > v->limit || size > v->limit - other || size > F2_WORKSPACE_LIMIT - other) return NULL;

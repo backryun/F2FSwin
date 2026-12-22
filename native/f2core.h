@@ -43,7 +43,9 @@ typedef int (*F2_READ_BLOCK)(void *context, uint64_t block, uint8_t *out);
 typedef int (*F2_READ_BLOCKS)(void *context, uint64_t block, uint32_t count, uint8_t *out);
 /* Two independent buffers share one per-volume budget. A reservation
  * stays valid until the next reservation of the same slot or detach.
- * Only a compressed verity file needs both slots at the same time. */
+ * Outside verity the second slot can retain a previous 4 KiB-volume
+ * decode. A verifier takes it back before beginning a verified read.
+ * A zero-byte proof request releases this optional storage. */
 enum { F2_WORK_MAIN, F2_WORK_PROOF, F2_WORK_COUNT };
 typedef uint8_t *(*F2_RESERVE)(void *context, unsigned slot, uint32_t size);
 /* Grow an independent mount allocation, preserving used bytes. On
@@ -120,9 +122,10 @@ typedef struct {
     uint8_t node_version[F2_CACHE_KEYS];
     uint8_t (*scratch)[F2_MAX_BLOCK];
     uint32_t cluster_blocks[F2_MAX_CLUSTER_PAGES - 1u];
-    /* One immutable decoded cluster. A fresh mount/verify clears this key. */
-    const uint8_t *decoded;
-    uint64_t decoded_first;
+    /* Both entries share one file key. A null decoded pointer invalidates
+     * both, including when verification takes over either workspace. */
+    const uint8_t *decoded, *previous;
+    uint64_t decoded_first, previous_first;
     uint32_t decoded_ino, decoded_block, decoded_pages, decoded_mode;
     F2_READ_BLOCKS read_blocks; /* Install after a successful mount. */
     uint32_t read_limit; /* Maximum run in 4 KiB units, independent of block_size. */

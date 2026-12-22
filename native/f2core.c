@@ -166,7 +166,7 @@ static int read_fs_block(F2_VOLUME *v, uint32_t address, uint8_t *out)
         return F2_BAD;
     uint32_t units = v->block_size / F2_BLOCK;
     uint64_t first = (uint64_t)address * units;
-    if (units > 1 && v->read_blocks)
+    if (units > 1 && v->read_blocks && units <= v->read_limit)
         return v->read_blocks(v->context, first, units, out) == F2_OK ? F2_OK : F2_IO;
     for (uint32_t i = 0; i < units; ++i) {
         if (v->read_block(v->context, first + i, out + i * F2_BLOCK) != F2_OK)
@@ -1576,6 +1576,37 @@ static int address_for_page(F2_VOLUME *v, const F2_NODE *node, uint8_t inode_ver
                                page_index, block, address);
 }
 
+static uint32_t run_limit(const F2_VOLUME *v)
+{
+    uint32_t limit = v->read_limit < F2_MAX_READ_BLOCKS ? v->read_limit : F2_MAX_READ_BLOCKS;
+    return v->read_blocks ? limit / (v->block_size / F2_BLOCK) : 1;
+}
+
+/* The full address list has passed allocation and ownership checks.
+ * Keep physical gaps, transfer limits and cancellation as boundaries. */
+static int read_packed(F2_VOLUME *v, uint8_t *out, uint32_t count, const volatile uint8_t *cancel)
+{
+    uint32_t units = v->block_size / F2_BLOCK;
+    uint32_t limit = run_limit(v);
+    for (uint32_t i = 0; i < count;) {
+        if (cancel && *cancel) return F2_CANCELLED;
+        uint32_t first = v->cluster_blocks[i];
+        uint32_t run = 1;
+        while (run < limit && run < count - i &&
+               (uint64_t)first + run == v->cluster_blocks[i + run])
+            ++run;
+        if (run == 1) {
+            int status = read_fs_block(v, first, out);
+            if (status != F2_OK) return status;
+        } else if (v->read_blocks(v->context, (uint64_t)first * units, run * units, out) != F2_OK) {
+            return F2_IO;
+        }
+        out += run * v->block_size;
+        i += run;
+    }
+    return F2_OK;
+}
+
 /* Cache a complete decode only. A verity reader must still authenticate
  * the logical bytes before returning them, including on a cache hit. */
 static int read_cluster(F2_VOLUME *v, const F2_NODE *node, uint8_t version, F2_PATH_NODE cached[3],
@@ -1584,9 +1615,16 @@ static int read_cluster(F2_VOLUME *v, const F2_NODE *node, uint8_t version, F2_P
     uint32_t pages = node->cluster_pages;
     if (pages < 4 || pages > F2_MAX_CLUSTER_PAGES)
         return F2_BAD;
-    if (v->decoded && v->decoded_ino == node->ino && v->decoded_block == node->block &&
-        v->decoded_first == first && v->decoded_pages == pages && v->decoded_mode == node->compression) {
+    int same_file = v->decoded && v->decoded_ino == node->ino && v->decoded_block == node->block &&
+        v->decoded_pages == pages && v->decoded_mode == node->compression;
+    if (same_file && v->decoded_first == first) {
         *decoded = v->decoded;
+        return F2_OK;
+    }
+    int keep = same_file && !node->verity && v->read_blocks && v->block_size == F2_BLOCK &&
+        !v->recovery.count && !v->recovery.orphan_count;
+    if (keep && v->previous && v->previous_first == first) {
+        *decoded = v->previous;
         return F2_OK;
     }
     uint32_t count = 0;
@@ -1616,18 +1654,29 @@ static int read_cluster(F2_VOLUME *v, const F2_NODE *node, uint8_t version, F2_P
         return F2_UNSUPPORTED;
     if (buffers > F2_WORKSPACE_LIMIT || context_size > F2_WORKSPACE_LIMIT - buffers)
         return F2_NO_MEMORY;
-    v->decoded = NULL; /* reserve may release or overwrite the prior result */
+    /* A backward seek can preserve the prior result in the idle proof
+     * buffer. Forward scans, including mixed storage, need no copy.
+     * Reserve it before the main slot, which owns the old plaintext. */
+    const uint8_t *prior = v->decoded;
+    v->decoded = NULL; /* either reservation may invalidate the cache */
+    uint8_t *saved = NULL;
+    if (keep && first < v->decoded_first) {
+        saved = v->reserve(v->context, F2_WORK_PROOF, output_size);
+        if (saved) memcpy(saved, prior, output_size);
+    }
     uint8_t *packed = v->reserve(v->context, F2_WORK_MAIN, buffers + context_size);
+    if (!packed && !node->verity && v->block_size == F2_BLOCK && v->read_blocks) {
+        /* Optional storage must never prevent the required decode. */
+        v->reserve(v->context, F2_WORK_PROOF, 0);
+        v->previous = NULL;
+        saved = NULL;
+        packed = v->reserve(v->context, F2_WORK_MAIN, buffers + context_size);
+    }
     if (!packed)
         return F2_NO_MEMORY;
     uint8_t *plain = packed + input_size;
-    for (uint32_t i = 0; i < count; ++i) {
-        if (cancel && *cancel)
-            return F2_CANCELLED;
-        int status = read_fs_block(v, v->cluster_blocks[i], packed + i * v->block_size);
-        if (status != F2_OK)
-            return status;
-    }
+    int status = read_packed(v, packed, count, cancel);
+    if (status != F2_OK) return status;
     if (cancel && *cancel)
         return F2_CANCELLED;
 
@@ -1657,6 +1706,8 @@ static int read_cluster(F2_VOLUME *v, const F2_NODE *node, uint8_t version, F2_P
         return valid < 0 ? F2_NO_MEMORY : F2_BAD;
     if (cancel && *cancel)
         return F2_CANCELLED;
+    v->previous = saved;
+    v->previous_first = v->decoded_first;
     v->decoded_ino = node->ino;
     v->decoded_block = node->block;
     v->decoded_first = first;
@@ -1879,14 +1930,18 @@ int f2_read_listed(F2_VOLUME *v, const F2_NODE *node, uint64_t offset, uint8_t *
             offset += take;
             continue;
         }
-        /* Only merge complete pages of ordinary files. Physical adjacency
-         * alone never establishes ownership, even within one direct node. */
+        /* A plain run in a mixed file ends before the next cluster marker.
+         * Physical adjacency alone never establishes ownership. */
         uint32_t count = 1;
         uint32_t units = v->block_size / F2_BLOCK;
-        if (v->read_blocks && !node->cluster_pages && block && take == v->block_size) {
+        if (v->read_blocks && block && take == v->block_size) {
             uint32_t full = (length - copied) / v->block_size;
-            uint32_t limit = v->read_limit < F2_MAX_READ_BLOCKS ? v->read_limit : F2_MAX_READ_BLOCKS;
-            while (count < full && count < limit / units) {
+            uint32_t limit = run_limit(v);
+            if (node->cluster_pages) {
+                uint32_t left = node->cluster_pages - (uint32_t)(page % node->cluster_pages);
+                if (limit > left) limit = left;
+            }
+            while (count < full && count < limit) {
                 if (cancel && *cancel)
                     return F2_CANCELLED;
                 uint32_t next;

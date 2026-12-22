@@ -205,6 +205,7 @@ static F2_READER *ClaimReader(F2_VCB *v)
         fs->scratch_valid = 0;
         fs->mapped_nodes = 0;
         fs->decoded = NULL;
+        fs->previous = NULL;
         fs->reserve = NULL;
         fs->decode_zstd = NULL;
         fs->hash = NULL;
@@ -338,6 +339,7 @@ static VOID FreeSlot(F2_VCB *v, unsigned slot)
 static VOID FreeWorkspace(F2_VCB *v)
 {
     v->Fs.decoded = NULL;
+    v->Fs.previous = NULL;
     for (unsigned i = 0; i < F2_WORK_COUNT; ++i)
         FreeSlot(v, i);
 }
@@ -345,6 +347,11 @@ static VOID FreeWorkspace(F2_VCB *v)
 static uint8_t *ReserveWorkspace(void *context, unsigned slot, uint32_t bytes)
 {
     F2_VCB *v = context;
+    if (!bytes && slot == F2_WORK_PROOF) {
+        v->Fs.previous = NULL;
+        FreeSlot(v, slot);
+        return NULL;
+    }
     if (!bytes || slot >= F2_WORK_COUNT) return NULL;
     unsigned other = slot == F2_WORK_MAIN ? F2_WORK_PROOF : F2_WORK_MAIN;
     if (bytes > F2_WORKSPACE_LIMIT - v->Workspace[other].Bytes) return NULL;
