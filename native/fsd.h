@@ -50,6 +50,7 @@ typedef struct {
     PVOID Bounce;
     ULONG BounceBlocks;
     NTSTATUS Status;
+    ULONG Requests; /* Lower reads submitted by this I/O context, modulo 2^32. */
 } F2_BLOCK_IO;
 
 #define F2_MAX_READERS 8u

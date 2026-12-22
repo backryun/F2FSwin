@@ -955,6 +955,23 @@ static void InlineListing(void)
     Check(!volume.InlinePage && !volume.InlineUsed);
     F2DropNames(&volume);
 
+    /* A single-entry first query can precede a bulk continuation. Preserve
+     * the first payload without reading any of its neighbors. */
+    Handle();
+    ULONG reads = inodeCalls;
+    ULONG batches = batchCalls;
+    Check(RunQ(FileFullDirectoryInformation, SL_RETURN_SINGLE_ENTRY, 512, NULL) == STATUS_SUCCESS);
+    Check(ccb.Cursor == 1 && inodeCalls == reads + 1 && batchCalls == batches);
+    Check(F2ChildInode(&volume, 1000, &first) == F2_OK && first.inline_data);
+    Check(F2EmptyEa(&volume, &first) && F2TryInlineRead(&volume, &first, 0, bytes, 4, &done, 0, 0));
+    Check(done == 4 && !memcmp(bytes, &first.ino, 4));
+    Check(RunQ(FileFullDirectoryInformation, 0, sizeof(output), NULL) == STATUS_SUCCESS);
+    Check(ccb.Cursor == 2 && batchCalls == batches + 1 && inodeCalls == reads + 1);
+    Check(F2TryInlineRead(&volume, &first, 0, bytes, 4, &done, 0, 0));
+    Check(done == 4 && !memcmp(bytes, &first.ino, 4));
+    F2DropInodes(&volume);
+    F2DropNames(&volume);
+
     /* Overwrite the first page while its metadata still exists. Also
      * exercise the single-page fallback after read-ahead throttles. */
     adjacent = FALSE;

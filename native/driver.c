@@ -32,6 +32,22 @@ VOID F2Trace(F2_VCB *v, PCWSTR action, F2_CCB *c, ULONG detail)
         (void)EtwWriteString(LifetimeProvider, 4, 1, NULL, line);
 }
 
+/* Keyword 2 traces inline files only. The volume gate stays held for
+ * these operations, so private reader traffic cannot inflate the delta.
+ * Log a mount-local open ID, never a name, an address or file data. */
+static VOID TraceInline(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp,
+                        PCWSTR action, ULONG before, NTSTATUS status)
+{
+    if (!LifetimeProvider || !EtwProviderEnabled(LifetimeProvider, 4, 2)) return;
+    WCHAR line[144];
+    if (NT_SUCCESS(RtlStringCchPrintfW(line, RTL_NUMBER_OF(line),
+        L"F2I %lu %lu %lu %ws %lx %lx %lu %lu %lx",
+        v->MountId, c->OpenId, IoGetRequestorProcessId(irp), action,
+        irp->Flags, sp->FileObject->Flags, (ULONG)KeGetCurrentIrql(),
+        v->Io.Requests - before, (ULONG)status)))
+        (void)EtwWriteString(LifetimeProvider, 4, 2, NULL, line);
+}
+
 /* Directory requests can arrive as neither I/O. Lock and map their buffers
  * before taking the volume resource: a fault can itself cause file I/O. */
 typedef struct {
@@ -149,17 +165,23 @@ static NTSTATUS ReadFileData(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION 
         if (FlagOn(v->Vpb->RealDevice->Flags, DO_VERIFY_VOLUME)) return STATUS_VERIFY_REQUIRED;
     } else {
         int rc;
+        ULONG before = v->Io.Requests;
+        BOOLEAN hit = FALSE;
         if (c->Fcb->Node.verity)
             rc = f2_read_verified(&v->Fs, &c->Fcb->Node, c->Fcb->Verity, (uint64_t)offset,
                                   out->Data, out->Length, &received, &irp->Cancel);
         else if (!irp->Cancel && KeGetCurrentIrql() == PASSIVE_LEVEL &&
                  F2TryInlineRead(v, &c->Fcb->Node, (uint64_t)offset, out->Data, out->Length,
-                                 &received, irp->Flags, sp->FileObject->Flags))
+                                 &received, irp->Flags, sp->FileObject->Flags)) {
+            hit = TRUE;
             rc = F2_OK;
-        else
+        } else
             rc = f2_read_cancellable(&v->Fs, &c->Fcb->Node, (uint64_t)offset,
                                      out->Data, out->Length, &received, &irp->Cancel);
-        if (rc != F2_OK) return F2Status(v, rc);
+        status = rc == F2_OK ? STATUS_SUCCESS : F2Status(v, rc);
+        if (c->Fcb->Node.inline_data)
+            TraceInline(v, c, irp, sp, hit ? L"hit" : L"parser", before, status);
+        if (rc != F2_OK) return status;
     }
     if (irp->Cancel) return STATUS_CANCELLED;
     if (paging && received < out->Length)
@@ -344,10 +366,14 @@ static NTSTATUS VolumeRequest(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp,
     if (irp->Cancel) return STATUS_CANCELLED;
     if (op == IRP_MJ_CREATE) {
         if (!file || !sp->Parameters.Create.SecurityContext) return STATUS_INVALID_PARAMETER;
+        ULONG before = v->Io.Requests;
         NTSTATUS status = F2Open(v, sp);
         if (NT_SUCCESS(status)) {
             *written = FILE_OPENED;
             F2Trace(v, L"open", file->FsContext2, IoGetRequestorProcessId(irp));
+            F2_CCB *opened = file->FsContext2;
+            if (opened->Fcb->Node.kind == F2_FILE && opened->Fcb->Node.inline_data)
+                TraceInline(v, opened, irp, sp, L"open", before, status);
         }
         return status;
     }
@@ -356,6 +382,7 @@ static NTSTATUS VolumeRequest(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp,
                              out->Data, out->Length, written);
     F2_CCB *c = file ? file->FsContext2 : NULL;
     if (!c || (c->Cleaned && !FlagOn(irp->Flags, IRP_PAGING_IO))) return STATUS_FILE_CLOSED;
+    ULONG before = v->Io.Requests;
     switch (op) {
     case IRP_MJ_READ: {
         NTSTATUS status = ReadFileData(v, c, irp, sp, out, written);
@@ -367,9 +394,13 @@ static NTSTATUS VolumeRequest(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp,
     }
     case IRP_MJ_DIRECTORY_CONTROL:
         return F2QueryDirectory(v, c, sp, out->Data, out->Length, written);
-    case IRP_MJ_QUERY_INFORMATION:
-        return F2QueryFile(v, c, file, sp->Parameters.QueryFile.FileInformationClass,
-                           out->Data, out->Length, written);
+    case IRP_MJ_QUERY_INFORMATION: {
+        NTSTATUS status = F2QueryFile(v, c, file, sp->Parameters.QueryFile.FileInformationClass,
+                                      out->Data, out->Length, written);
+        if (c->Fcb->Node.kind == F2_FILE && c->Fcb->Node.inline_data)
+            TraceInline(v, c, irp, sp, L"info", before, status);
+        return status;
+    }
     case IRP_MJ_SET_INFORMATION:
         return SetPosition(irp, sp);
     case IRP_MJ_DEVICE_CONTROL:
@@ -382,9 +413,13 @@ static NTSTATUS VolumeRequest(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp,
     case IRP_MJ_SET_EA:
     case IRP_MJ_SET_QUOTA:
         return STATUS_MEDIA_WRITE_PROTECTED;
-    case IRP_MJ_QUERY_EA:
-        return F2QueryEa(v, c, sp->Flags, sp->Parameters.QueryEa.EaIndex, out->EaList,
-                         sp->Parameters.QueryEa.EaListLength, out->Data, out->Length, written);
+    case IRP_MJ_QUERY_EA: {
+        NTSTATUS status = F2QueryEa(v, c, sp->Flags, sp->Parameters.QueryEa.EaIndex, out->EaList,
+                                    sp->Parameters.QueryEa.EaListLength, out->Data, out->Length, written);
+        if (c->Fcb->Node.kind == F2_FILE && c->Fcb->Node.inline_data)
+            TraceInline(v, c, irp, sp, L"ea", before, status);
+        return status;
+    }
     default:
         return STATUS_INVALID_DEVICE_REQUEST;
     }

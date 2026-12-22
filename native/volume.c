@@ -104,6 +104,7 @@ static int TransferBlocks(const F2_VCB *v, F2_BLOCK_IO *io, BOOLEAN verifying,
     KEVENT event;
     KeInitializeEvent(&event, NotificationEvent, FALSE);
     IoSetCompletionRoutine(request, BlockComplete, &event, TRUE, TRUE, TRUE);
+    ++io->Requests;
     (void)IoCallDriver(target, request);
     KeWaitForSingleObject(&event, Executive, KernelMode, FALSE, NULL);
     NTSTATUS status = request->IoStatus.Status;

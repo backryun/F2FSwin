@@ -310,15 +310,24 @@ when present. Only an absent or all-zero inline EA area with no external
 attributes can bypass later xattr reads. A zero Windows EA size by
 itself does not establish that the attributes are empty.
 
-For supported regular files with inline data, the driver copies the
-payload from each validated inode during a full listing. This includes
-individual reads when adjacent transfers are unavailable or throttled.
+When a large directory query needs a regular file's inode, the driver can
+save its validated inline payload even if Windows asks for one entry at a
+time. Filtered and single-entry queries reuse only the inode they need.
+They never trigger reads of neighboring inodes.
 It packs whole files into up to 48 paged pool allocations of 64 KiB each
 (3 MiB per volume). Reusing the oldest page invalidates its previous
 contents. A read must match the open file's inode snapshot and a live
 page number. The volume lock protects both checks and the copy.
 Paging I/O, noncached reads and reads above `PASSIVE_LEVEL` bypass this
 cache. A miss or an allocation failure uses the normal inode read.
+
+ETW keyword 2 on the driver provider traces inline opens, information
+queries, EA queries and reads. Each event includes the request flags,
+file object flags, IRQL and number of reads submitted to the storage
+stack. The [guest trace test](tests/Test-GuestInlineTrace.ps1) groups
+these events by open ID and checks the results against Linux SHA-256
+hashes. See the [Hyper-V results](tests/HyperV.md) for the difference
+between ordinary and paging reads on the same handle.
 
 The directory cursor still controls output order. The driver skips
 read-ahead for single-entry, indexed and names-only queries, small

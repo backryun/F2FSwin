@@ -801,9 +801,10 @@ static NTSTATUS DirectoryInode(F2_VCB *v, F2_CCB *ccb, ULONG ino, BOOLEAN needEa
         row->Prefetched = FALSE;
         *node = row->Node;
     } else {
-        /* Even with read-ahead throttled the demanded page is already
-         * available. Copy it before any EA query can reuse the scratch. */
-        int code = batch && large && row && ino ?
+        /* The first query may request only one entry. Keep its validated
+         * payload before an EA query reuses the scratch. Only speculative
+         * reads of neighboring inodes depend on batch eligibility. */
+        int code = large && row && ino ?
             f2_list_inode(&v->Fs, ino, node, StoreInode, &context) : f2_inode(&v->Fs, ino, node);
         if (code != F2_OK) return F2Status(v, code);
         RememberInode(row, node);
