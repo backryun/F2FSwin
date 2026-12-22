@@ -294,11 +294,11 @@ do not populate the prefix. Dropping the index discards the prefix too.
 
 For directories larger than two blocks, enumeration also saves validated
 inode metadata in up to 64 paged pool allocations of 512 entries each
-(3.25 MiB per volume on x64). A subsequent lookup must resolve the name
+(3.5 MiB per volume on x64). A subsequent lookup must resolve the name
 and match the full inode number before it can reuse an entry. The cache
-stores successful EA sizes separately and holds no file contents. A miss
+stores successful EA sizes separately. A miss
 or allocation failure falls back to the parser. Verification and dismount
-discard the metadata and name caches. See the [Windows measurements](tests/HyperV.md)
+discard the metadata, inline data and name caches. See the [Windows measurements](tests/HyperV.md)
 for first and repeat scans of 24,580 entries.
 
 During an unfiltered listing with attributes, the driver can read up
@@ -307,7 +307,18 @@ to 32 adjacent 4 KiB inodes or eight 16 KiB inodes in the existing
 segment. The parser checks the live allocation bit and owner of every
 mapping, then validates each footer and inode, including its checksum
 when present. Only an absent or all-zero inline EA area with no external
-attributes can bypass the normal EA size query.
+attributes can bypass later xattr reads. A zero Windows EA size by
+itself does not establish that the attributes are empty.
+
+For supported regular files with inline data, the driver copies the
+payload from each validated inode during a full listing. This includes
+individual reads when adjacent transfers are unavailable or throttled.
+It packs whole files into up to 48 paged pool allocations of 64 KiB each
+(3 MiB per volume). Reusing the oldest page invalidates its previous
+contents. A read must match the open file's inode snapshot and a live
+page number. The volume lock protects both checks and the copy.
+Paging I/O, noncached reads and reads above `PASSIVE_LEVEL` bypass this
+cache. A miss or an allocation failure uses the normal inode read.
 
 The directory cursor still controls output order. The driver skips
 read-ahead for single-entry, indexed and names-only queries, small

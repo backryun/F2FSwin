@@ -642,14 +642,23 @@ MatchName(UNICODE_STRING *pattern, UNICODE_STRING *name, BOOLEAN ignoreCase,
 #define MAX_UNUSED_BATCHES 16u
 typedef struct _F2_INODE_ROW {
     F2_NODE Node;
-    ULONG EaSize;
-    BOOLEAN EaValid, Prefetched;
+    ULONG EaSize, InlinePage;
+    USHORT InlineOffset;
+    BOOLEAN EaValid, Prefetched, EmptyEa;
 } INODE_ROW;
 C_ASSERT(sizeof(INODE_ROW) * INODES_PER_PAGE <= 65536u);
 C_ASSERT(INODES_PER_PAGE % F2_INODE_GROUP == 0);
+C_ASSERT(F2_INLINE_PAGE_BYTES <= MAXUSHORT + 1u);
 
 VOID F2DropInodes(F2_VCB *v)
 {
+    for (ULONG i = 0; i < RTL_NUMBER_OF(v->InlinePages); ++i) {
+        if (v->InlinePages[i]) {
+            ExFreePoolWithTag(v->InlinePages[i], F2_TAG);
+            v->InlinePages[i] = NULL;
+        }
+    }
+    v->InlinePage = v->InlineUsed = 0;
     for (ULONG i = 0; i < RTL_NUMBER_OF(v->Inodes); ++i) {
         if (v->Inodes[i]) {
             ExFreePoolWithTag(v->Inodes[i], F2_TAG);
@@ -674,6 +683,8 @@ static VOID RememberInode(INODE_ROW *row, const F2_NODE *node)
     if (row && row->Node.ino != node->ino) {
         row->Node = *node;
         row->EaValid = FALSE;
+        row->EmptyEa = FALSE;
+        row->InlinePage = 0;
         row->Prefetched = FALSE;
     }
 }
@@ -683,7 +694,60 @@ typedef struct {
     ULONG Requested;
 } INODE_BATCH;
 
-static void StoreInode(void *context, const F2_NODE *node, int emptyEa)
+/* Pack complete payloads into a per-volume ring. Page numbers start at
+ * one and never wrap. Recycling a slot invalidates every reference to
+ * the old page without visiting the inode table. Gate serializes copies. */
+static void StoreInline(F2_VCB *v, INODE_ROW *row, const uint8_t *bytes)
+{
+    if (!row->Node.size || row->Node.size > F2_MAX_BLOCK) return;
+    ULONG length = (ULONG)row->Node.size;
+    ULONG page = v->InlinePage;
+    if (!page || length > F2_INLINE_PAGE_BYTES - v->InlineUsed) {
+        if (page == MAXULONG) return;
+        PUCHAR *slot = &v->InlinePages[page % F2_INLINE_PAGES];
+        if (!*slot) {
+            *slot = ExAllocatePool2(POOL_FLAG_PAGED, F2_INLINE_PAGE_BYTES, F2_TAG);
+            if (!*slot) return;
+        }
+        v->InlinePage = ++page;
+        v->InlineUsed = 0;
+    }
+    PUCHAR data = v->InlinePages[(page - 1) % F2_INLINE_PAGES];
+    RtlCopyMemory(data + v->InlineUsed, bytes, length);
+    row->InlineOffset = (USHORT)v->InlineUsed;
+    row->InlinePage = page;
+    v->InlineUsed += length;
+}
+
+/* Only a listing that actually checked the entire empty area can skip
+ * xattr I/O. A zero Windows EA size alone is not sufficient. */
+BOOLEAN F2EmptyEa(F2_VCB *v, const F2_NODE *node)
+{
+    INODE_ROW *row = InodeRow(v, node->ino, FALSE);
+    return row && row->EmptyEa && !node->xattr_nid &&
+           RtlEqualMemory(&row->Node, node, sizeof(*node));
+}
+
+BOOLEAN F2TryInlineRead(F2_VCB *v, const F2_NODE *node, uint64_t offset, PUCHAR out,
+                        uint32_t length, uint32_t *done, ULONG irpFlags, ULONG fileFlags)
+{
+    if (!node->inline_data || node->kind != F2_FILE || node->unsupported || node->verity ||
+        node->compression || node->cluster_pages || !length || offset >= node->size ||
+        FlagOn(irpFlags, IRP_NOCACHE | IRP_PAGING_IO) || FlagOn(fileFlags, FO_NO_INTERMEDIATE_BUFFERING))
+        return FALSE;
+    INODE_ROW *row = InodeRow(v, node->ino, FALSE);
+    if (!row || !row->InlinePage || v->InlinePage - row->InlinePage >= F2_INLINE_PAGES ||
+        !RtlEqualMemory(&row->Node, node, sizeof(*node)) ||
+        node->size > F2_INLINE_PAGE_BYTES - row->InlineOffset)
+        return FALSE;
+    PUCHAR data = v->InlinePages[(row->InlinePage - 1) % F2_INLINE_PAGES];
+    uint32_t count = (uint32_t)min(node->size - offset, length);
+    RtlCopyMemory(out, data + row->InlineOffset + (ULONG)offset, count);
+    *done = count;
+    return TRUE;
+}
+
+static void StoreInode(void *context, const F2_NODE *node, int emptyEa, const uint8_t *bytes)
 {
     INODE_BATCH *batch = context;
     INODE_ROW *row = InodeRow(batch->Volume, node->ino, FALSE);
@@ -692,7 +756,9 @@ static void StoreInode(void *context, const F2_NODE *node, int emptyEa)
     if (!row || (row->Node.ino && node->ino != batch->Requested)) return;
     RememberInode(row, node);
     row->Prefetched = node->ino != batch->Requested;
+    if (bytes) StoreInline(batch->Volume, row, bytes);
     if (emptyEa) {
+        row->EmptyEa = TRUE;
         row->EaSize = 0;
         row->EaValid = TRUE;
     }
@@ -714,9 +780,9 @@ static NTSTATUS DirectoryInode(F2_VCB *v, F2_CCB *ccb, ULONG ino, BOOLEAN needEa
     const F2_NODE *parent = &ccb->Fcb->Node;
     BOOLEAN large = !parent->inline_data && parent->size > 2u * v->Fs.block_size;
     INODE_ROW *row = InodeRow(v, ino, large);
+    INODE_BATCH context = {v, ino};
     if (batch && large && row && ino && row->Node.ino != ino &&
         ccb->UnusedBatches < MAX_UNUSED_BATCHES && v->Fs.read_blocks) {
-        INODE_BATCH context = {v, ino};
         int code = f2_inode_batch(&v->Fs, ino, v->Io.Bounce, v->Io.BounceBlocks, StoreInode, &context);
         if (code == F2_OK) {
             ++ccb->UnusedBatches;
@@ -735,7 +801,10 @@ static NTSTATUS DirectoryInode(F2_VCB *v, F2_CCB *ccb, ULONG ino, BOOLEAN needEa
         row->Prefetched = FALSE;
         *node = row->Node;
     } else {
-        int code = f2_inode(&v->Fs, ino, node);
+        /* Even with read-ahead throttled the demanded page is already
+         * available. Copy it before any EA query can reuse the scratch. */
+        int code = batch && large && row && ino ?
+            f2_list_inode(&v->Fs, ino, node, StoreInode, &context) : f2_inode(&v->Fs, ino, node);
         if (code != F2_OK) return F2Status(v, code);
         RememberInode(row, node);
     }

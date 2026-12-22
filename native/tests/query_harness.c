@@ -211,6 +211,37 @@ int f2_inode(F2_VOLUME *v, uint32_t ino, F2_NODE *out)
 static ULONG batchCalls;
 static int batchError;
 static BOOLEAN adjacent;
+static BOOLEAN inlineBatch, failPayload;
+
+static void EmitInode(F2_STORE_INODE store, void *context, F2_NODE *node)
+{
+    static UCHAR payload[2048];
+    if (!inlineBatch) {
+        store(context, node, 1, NULL);
+        return;
+    }
+    node->size = sizeof(payload);
+    node->block = node->ino + 4000;
+    node->inline_data = 1;
+    node->data_start = 400;
+    node->addresses = 800;
+    node->xattr_words = 50;
+    memset(payload, (int)(node->ino & 255), sizeof(payload));
+    memcpy(payload, &node->ino, sizeof(node->ino));
+    if (failPayload) {
+        failAllocation = 1;
+        failPayload = FALSE;
+    }
+    store(context, node, 1, payload);
+    memset(payload, 0xDD, sizeof(payload)); /* The transfer buffer is transient. */
+}
+
+int f2_list_inode(F2_VOLUME *v, uint32_t ino, F2_NODE *out, F2_STORE_INODE store, void *context)
+{
+    int status = f2_inode(v, ino, out);
+    if (status == F2_OK && inlineBatch) EmitInode(store, context, out);
+    return status;
+}
 
 static int UnusedRead(void *context, uint64_t block, uint32_t count, uint8_t *out)
 {
@@ -229,10 +260,10 @@ int f2_inode_batch(F2_VOLUME *v, uint32_t ino, uint8_t *buffer, uint32_t units,
     node.kind = F2_FILE;
     node.links = 1;
     node.ino = ino;
-    store(context, &node, 1);
+    EmitInode(store, context, &node);
     if (adjacent && ino % F2_INODE_GROUP != F2_INODE_GROUP - 1) {
         ++node.ino;
-        store(context, &node, 1);
+        EmitInode(store, context, &node);
     }
     return F2_OK;
 }
@@ -888,6 +919,68 @@ static void Indexes(void)
     puts("PASS hash probes, Windows spelling index, 70,000 names, resumed ID scans, I/O retry and cache release.");
 }
 
+static void InlineListing(void)
+{
+    F2_NODE first, last;
+    ULONG size;
+    uint32_t done = 0;
+    UCHAR bytes[2050];
+    inlineBatch = failPayload = TRUE;
+    syntheticCount = 2;
+    Handle();
+    Check(RunQ(FileFullDirectoryInformation, 0, sizeof(output), NULL) == STATUS_SUCCESS);
+    Check(F2ChildInode(&volume, 1000, &first) == F2_OK && first.inline_data);
+    Check(F2ChildInode(&volume, 1001, &last) == F2_OK && last.inline_data);
+    Check(F2EaSize(&volume, &first, &size) == STATUS_SUCCESS && !size);
+    Check(!F2TryInlineRead(&volume, &first, 0, bytes, 1, &done, 0, 0) && !done);
+    memset(bytes, 0xAA, sizeof(bytes));
+    Check(F2TryInlineRead(&volume, &last, 0, bytes, sizeof(bytes), &done, 0, 0));
+    Check(done == 2048 && !memcmp(bytes, &last.ino, 4) && bytes[2047] == (UCHAR)last.ino &&
+          bytes[2048] == 0xAA);
+    Check(F2TryInlineRead(&volume, &last, 2047, bytes, MAXULONG, &done, 0, 0));
+    Check(done == 1 && bytes[0] == (UCHAR)last.ino && bytes[1] == 3);
+    Check(!F2TryInlineRead(&volume, &last, 2048, bytes, 1, &done, 0, 0));
+    Check(!F2TryInlineRead(&volume, &last, 0, bytes, 0, &done, 0, 0));
+    Check(!F2TryInlineRead(&volume, &last, 0, bytes, 1, &done, IRP_NOCACHE, 0));
+    Check(!F2TryInlineRead(&volume, &last, 0, bytes, 1, &done, IRP_PAGING_IO, 0));
+    Check(!F2TryInlineRead(&volume, &last, 0, bytes, 1, &done, 0, FO_NO_INTERMEDIATE_BUFFERING));
+    F2_NODE changed = last;
+    ++changed.block;
+    Check(!F2EmptyEa(&volume, &changed) && !F2TryInlineRead(&volume, &changed, 0, bytes, 1, &done, 0, 0));
+    changed = last;
+    ++changed.size;
+    Check(!F2TryInlineRead(&volume, &changed, 0, bytes, 1, &done, 0, 0));
+    F2DropInodes(&volume);
+    Check(!F2EmptyEa(&volume, &last) && !F2TryInlineRead(&volume, &last, 0, bytes, 1, &done, 0, 0));
+    Check(!volume.InlinePage && !volume.InlineUsed);
+    F2DropNames(&volume);
+
+    /* Overwrite the first page while its metadata still exists. Also
+     * exercise the single-page fallback after read-ahead throttles. */
+    adjacent = FALSE;
+    batchCalls = 0;
+    syntheticCount = F2_INLINE_PAGES * (F2_INLINE_PAGE_BYTES / 2048) + 2;
+    Handle();
+    while (RunQ(FileDirectoryInformation, 0, sizeof(output), NULL) == STATUS_SUCCESS)
+        Check(written);
+    Check(ccb.Cursor == syntheticCount && volume.InlinePage == F2_INLINE_PAGES + 1 && batchCalls == 16);
+    Check(F2EmptyEa(&volume, &first) && !F2TryInlineRead(&volume, &first, 0, bytes, 1, &done, 0, 0));
+    Check(F2ChildInode(&volume, syntheticCount + 999, &last) == F2_OK);
+    Check(F2TryInlineRead(&volume, &last, 0, bytes, 4, &done, 0, 0));
+    Check(done == 4 && !memcmp(bytes, &last.ino, 4));
+    /* Replace a cached row by a single read with a colliding inode. */
+    syntheticCount += 32768;
+    irp.Parameters.QueryDirectory.FileIndex = syntheticCount - 1;
+    Check(RunQ(FileDirectoryInformation, SL_INDEX_SPECIFIED | SL_RETURN_SINGLE_ENTRY,
+               sizeof(output), NULL) == STATUS_SUCCESS);
+    Check(!F2EmptyEa(&volume, &last) && !F2TryInlineRead(&volume, &last, 0, bytes, 1, &done, 0, 0));
+    F2DropInodes(&volume);
+    F2DropNames(&volume);
+    inlineBatch = FALSE;
+    Check(!allocations);
+    puts("PASS inline reads, short EOF, bypass, failed allocation, ring reuse, inode collision and release.");
+}
+
 static void BatchedListing(void)
 {
     UNICODE_STRING filtered = RTL_CONSTANT_STRING(L"n0000100?");
@@ -930,6 +1023,7 @@ static void BatchedListing(void)
     Check(ccb.Cursor == syntheticCount && batchCalls == 50 && inodeCalls == reads);
     F2DropInodes(&volume);
     F2DropNames(&volume);
+    InlineListing();
     Handle();
     volume.Fs.read_blocks = NULL;
     volume.Io.Status = STATUS_SUCCESS;

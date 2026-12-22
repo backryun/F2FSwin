@@ -152,6 +152,10 @@ static NTSTATUS ReadFileData(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION 
         if (c->Fcb->Node.verity)
             rc = f2_read_verified(&v->Fs, &c->Fcb->Node, c->Fcb->Verity, (uint64_t)offset,
                                   out->Data, out->Length, &received, &irp->Cancel);
+        else if (!irp->Cancel && KeGetCurrentIrql() == PASSIVE_LEVEL &&
+                 F2TryInlineRead(v, &c->Fcb->Node, (uint64_t)offset, out->Data, out->Length,
+                                 &received, irp->Flags, sp->FileObject->Flags))
+            rc = F2_OK;
         else
             rc = f2_read_cancellable(&v->Fs, &c->Fcb->Node, (uint64_t)offset,
                                      out->Data, out->Length, &received, &irp->Cancel);

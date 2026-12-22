@@ -54,6 +54,8 @@ typedef struct {
 
 #define F2_MAX_READERS 8u
 #define F2_INODE_BUCKETS 64u
+#define F2_INLINE_PAGES 48u
+#define F2_INLINE_PAGE_BYTES 65536u
 typedef struct _F2_VCB {
     PDEVICE_OBJECT Target;
     FILE_FS_SECTOR_SIZE_INFORMATION Sectors;
@@ -85,6 +87,8 @@ typedef struct _F2_VCB {
     struct _F2_WALK *LinkIndex;
     struct _F2_NAMES *Names;
     struct _F2_INODE_ROW *Inodes[F2_INODE_BUCKETS];
+    PUCHAR InlinePages[F2_INLINE_PAGES];
+    ULONG InlinePage, InlineUsed;
     F2_VOLUME Fs;
 } F2_VCB;
 
@@ -109,6 +113,9 @@ VOID F2IndexName(F2_VCB *v, const F2_NODE *dir, uint64_t cursor, uint64_t next,
                  const F2_ENTRY *entry, PCUNICODE_STRING name);
 VOID F2DropInodes(F2_VCB *v);
 int F2ChildInode(F2_VCB *v, ULONG ino, F2_NODE *node);
+BOOLEAN F2EmptyEa(F2_VCB *v, const F2_NODE *node);
+BOOLEAN F2TryInlineRead(F2_VCB *v, const F2_NODE *node, uint64_t offset, PUCHAR out,
+                        uint32_t length, uint32_t *done, ULONG irpFlags, ULONG fileFlags);
 NTSTATUS F2QueryLinks(F2_VCB *v, const F2_NODE *node, BOOLEAN full, PVOID buffer, ULONG size, PULONG_PTR written);
 NTSTATUS F2LinkDirectory(F2_VCB *v, const F2_CCB *parent, const F2_NODE *link, BOOLEAN *directory);
 NTSTATUS F2NameKey(const F2_VCB *v, PCUNICODE_STRING name, F2_NAME_KEY *key);

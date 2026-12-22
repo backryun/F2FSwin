@@ -14,7 +14,7 @@ Invoke-F2KitBuild -VisualStudioPath $VisualStudioPath -Action {
         "$native\f2core.c","$native\f2verity.c","$native\f2lz4.c","$native\f2lzo.c","$native\f2zstd.c","$native\f2unicode.c",$bridge,"/Fe:$dll",
         'bcrypt.lib',
         '/link','/EXPORT:f2_lookup_exact','/EXPORT:f2_fold_name','/EXPORT:f2_fold_utf8','/EXPORT:f2_inode','/EXPORT:f2_inode_batch','/EXPORT:f2_xattrs','/EXPORT:f2_read','/EXPORT:f2_read_cancellable','/EXPORT:f2_readlink',
-        '/EXPORT:f2_open_verity','/EXPORT:f2_read_verified','/EXPORT:f2_next','/EXPORT:f2_lz4_decode','/EXPORT:f2_lzo_decode','/EXPORT:f2_zstd_workspace_size','/EXPORT:f2_zstd_decode'
+        '/EXPORT:f2_list_inode','/EXPORT:f2_open_verity','/EXPORT:f2_read_verified','/EXPORT:f2_next','/EXPORT:f2_lz4_decode','/EXPORT:f2_lzo_decode','/EXPORT:f2_zstd_workspace_size','/EXPORT:f2_zstd_decode'
     )
     Push-Location -LiteralPath $output
     try {

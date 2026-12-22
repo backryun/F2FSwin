@@ -9,12 +9,12 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_core import (
-    BAD, BLOCK_SIZE, END, FIXTURES, IO, OK, SIT_RECORD_SIZE, Image, Node, bind, fixture,
+    BAD, BLOCK_SIZE, END, FILE, FIXTURES, IO, OK, SIT_RECORD_SIZE, Image, Node, bind, fixture,
     opened, rewrite_inode, sit_location, sit_without_block, u32,
 )
 
 BATCH_IO = 10
-STORE = c.CFUNCTYPE(None, c.c_void_p, c.POINTER(Node), c.c_int)
+STORE = c.CFUNCTYPE(None, c.c_void_p, c.POINTER(Node), c.c_int, c.c_void_p)
 
 
 class Trace(Image):
@@ -32,15 +32,22 @@ class Trace(Image):
         return super().read_blocks(context, index, count, dest)
 
 
-def batch(vol, ino, units=32, expected=OK):
+def batch(vol, ino, units=32, expected=OK, payloads=None):
     rows = []
+    pointers = {}
     guard = b"X" * 16
     size = units * BLOCK_SIZE
     buffer = c.create_string_buffer(guard + bytes(size) + guard)
 
     @STORE
-    def keep(_context, node, empty):
+    def keep(_context, node, empty, inline):
         rows.append((node.contents.ino, bytes(node.contents), empty))
+        pointers[node.contents.ino] = inline
+        if inline and payloads is not None:
+            # Copy before the callback returns, just like the driver.
+            start = c.addressof(buffer) + len(guard)
+            if start <= inline <= start + size - node.contents.size:
+                payloads[node.contents.ino] = c.string_at(inline, node.contents.size)
 
     status = vol.dll.f2_inode_batch(vol.handle, ino, c.byref(buffer, len(guard)), units, keep, None)
     assert status in (expected if isinstance(expected, tuple) else (expected,)), (ino, status, expected)
@@ -51,6 +58,17 @@ def batch(vol, ino, units=32, expected=OK):
     assert rows and rows[0][0] == ino
     assert len(set(n for n, _, _ in rows)) == len(rows)
     assert all(n // 32 == ino // 32 for n, _, _ in rows)
+    start = c.addressof(buffer) + len(guard)
+    block_size = 1 << u32(vol.image.data, 1024 + 16)
+    first, count = vol.image.runs[-1]
+    for n, raw, _ in rows:
+        node = Node.from_buffer_copy(raw)
+        eligible = node.kind == FILE and node.inline_data and node.size and not node.unsupported
+        assert bool(pointers[n]) == bool(eligible), n
+        if eligible:
+            assert node.size <= node.addresses * 4
+            assert pointers[n] == start + node.block * block_size - first * BLOCK_SIZE + node.data_start
+            assert start <= pointers[n] <= start + count * BLOCK_SIZE - node.size
     return {n: (node, empty) for n, node, empty in rows}
 
 
@@ -72,6 +90,52 @@ def check_runs(dll, data):
     with opened(dll, Image(data)) as vol:
         batch(vol, 50, expected=END)
     print("PASS inode batches match individual reads across NAT and segment boundaries, limits and fallback.")
+
+
+def check_inline(dll, data):
+    singles = []
+
+    @STORE
+    def capture(_context, node, empty, inline):
+        singles.append((bytes(node.contents), empty,
+                        c.string_at(inline, node.contents.size) if inline else None))
+
+    with opened(dll, Trace(data)) as vol:
+        payloads = {}
+        rows = batch(vol, 50, payloads=payloads)
+        assert payloads.keys() == rows.keys()
+        for ino, value in payloads.items():
+            node = vol.inode(ino)
+            assert vol.read(node, 0, BLOCK_SIZE) == (OK, value)
+            reads = vol.image.singles
+            assert dll.f2_list_inode(vol.handle, ino, c.byref(Node()), capture, None) == OK
+            assert singles.pop() == (*rows[ino], value) and vol.image.singles == reads
+        target = vol.inode(50)
+    broken = Trace(data)
+    broken.flip(target.block * BLOCK_SIZE + 368)
+    with opened(dll, broken) as vol:
+        assert dll.f2_list_inode(vol.handle, 50, c.byref(Node()), capture, None) == BAD
+        assert not singles
+    for advice in (0x04, 0x40):  # encrypted, verity
+        image = Trace(data)
+        rewrite_inode(image, target, lambda p: struct.pack_into("<B", p, 2, p[2] | advice))
+        with opened(dll, image) as vol:
+            hidden = {}
+            rows = batch(vol, 50, payloads=hidden)
+            assert 50 in rows and 50 not in hidden and hidden[51] == payloads[51]
+    for size in (0, target.addresses * 4, target.addresses * 4 + 1):
+        image = Trace(data)
+        rewrite_inode(image, target, lambda p: struct.pack_into("<Q", p, 16, size))
+        with opened(dll, image) as vol:
+            seen = {}
+            if size > target.addresses * 4:
+                batch(vol, 50, expected=BAD)
+                assert 50 not in batch(vol, 51)
+            else:
+                batch(vol, 50, payloads=seen)
+                assert (50 in seen) == bool(size)
+                assert vol.read(vol.inode(50), 0, BLOCK_SIZE) == (OK, seen.get(50, b""))
+    print("PASS inline batch data, encrypted and verity exclusions, empty file and xattr boundary.")
 
 
 def check_listing(dll, data, count):
@@ -167,10 +231,13 @@ def check_wide(dll):
         nid = u32(data, at)
         image.mutate(2560 * 16384 + nid * 9, data[at + 4:at + 13])
     with opened(dll, image) as vol:
-        rows = batch(vol, 11)
+        payloads = {}
+        rows = batch(vol, 11, payloads=payloads)
         assert image.runs[-1] == (4617 * 4, 28) and rows.keys() == set(range(8, 15))
         for ino, (raw, empty) in rows.items():
             assert raw == bytes(vol.inode(ino)) and bool(empty) == (ino in (8, 9))
+        for ino, value in payloads.items():
+            assert vol.read(vol.inode(ino), 0, 16384) == (OK, value)
         assert len(batch(vol, 11, units=16)) == 4
         batch(vol, 11, units=4, expected=END)
     print("PASS 16 KiB inode transfers, nonempty EA regions and 4 KiB I/O unit limits.")
@@ -179,10 +246,13 @@ def check_wide(dll):
 def main():
     dll = c.CDLL(str(Path(sys.argv[1]).resolve()))
     bind(dll)
+    dll.f2_list_inode.argtypes = [c.c_void_p, c.c_uint32, c.POINTER(Node), STORE, c.c_void_p]
+    dll.f2_list_inode.restype = c.c_int
     dll.f2_inode_batch.argtypes = [c.c_void_p, c.c_uint32, c.c_void_p, c.c_uint32, STORE, c.c_void_p]
     dll.f2_inode_batch.restype = c.c_int
     data = fixture("lookup-7.3.8")
     check_runs(dll, data)
+    check_inline(dll, data)
     check_listing(dll, data, 8196)
     check_errors(dll, data)
     del data

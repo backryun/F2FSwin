@@ -69,7 +69,7 @@ static NTSTATUS LoadEa(F2_VCB *v, const F2_NODE *node, PULONG used)
 {
     uint32_t bytes = 0;
     *used = 0;
-    if (node->unsupported || (!node->xattr_words && !node->xattr_nid))
+    if (node->unsupported || (!node->xattr_words && !node->xattr_nid) || F2EmptyEa(v, node))
         return STATUS_SUCCESS;
     int code = f2_xattrs(&v->Fs, node, v->Scratch->xattrs, sizeof(v->Scratch->xattrs), &bytes);
     if (code != F2_OK) return F2Status(v, code);

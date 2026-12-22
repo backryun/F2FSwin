@@ -1022,6 +1022,26 @@ static int empty_inode_ea(const F2_VOLUME *v, const uint8_t *page, const F2_NODE
     return 1;
 }
 
+static void emit_inode(const F2_VOLUME *v, const uint8_t *page, const F2_NODE *node,
+                       F2_STORE_INODE store, void *context)
+{
+    /* parse_inode has checked the payload against the address area,
+     * excluding the inline xattrs, node IDs and footer. */
+    const uint8_t *bytes = NULL;
+    if (node->kind == F2_FILE && node->inline_data && node->size && !node->unsupported &&
+        !node->verity && !node->cluster_pages && !node->compression)
+        bytes = page + node->data_start;
+    store(context, node, empty_inode_ea(v, page, node), bytes);
+}
+
+int f2_list_inode(F2_VOLUME *v, uint32_t ino, F2_NODE *out, F2_STORE_INODE store, void *context)
+{
+    int status = f2_inode(v, ino, out);
+    if (status == F2_OK && store && !v->recovery.count && !v->recovery.orphan_count)
+        emit_inode(v, v->scratch[INODE_PAGE], out, store, context);
+    return status;
+}
+
 int f2_inode_batch(F2_VOLUME *v, uint32_t ino, uint8_t *buffer, uint32_t units,
                    F2_STORE_INODE store, void *context)
 {
@@ -1068,7 +1088,7 @@ int f2_inode_batch(F2_VOLUME *v, uint32_t ino, uint8_t *buffer, uint32_t units,
             if (!i) return F2_BAD;
             continue;
         }
-        store(context, &node, empty_inode_ea(v, page, &node));
+        emit_inode(v, page, &node, store, context);
     }
     return F2_OK;
 }
