@@ -367,6 +367,7 @@ def test_mount_memory(dll, data):
 
 
 def test_sparse_trees(dll, data):
+    from test_sparse import allocated, ranges
     # Move the original direct node to the last leaf of each deeper tree.
     # The intervening logical pages are holes and consume no disk space.
     pointers = NODE_FOOTER // 4
@@ -406,6 +407,8 @@ def test_sparse_trees(dll, data):
         ))
         with opened(dll, image) as volume:
             bulk = volume.inode(NAT_BULK)
+            assert bulk.sparse and allocated(volume, bulk) == BULK_PAGES * BLOCK_SIZE
+            assert ranges(volume, bulk) == [(0, 873 * BLOCK_SIZE), (logical * BLOCK_SIZE, 151 * BLOCK_SIZE + 137)]
             assert volume.read(bulk, logical * BLOCK_SIZE - 4, 8) == (OK, bytes(4) + b"P" * 4)
             assert volume.read(bulk, size - 17, 35) == (OK, b"K" * 17)
         image.flip(direct + NODE_FOOTER + 9)

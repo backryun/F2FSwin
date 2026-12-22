@@ -1027,6 +1027,21 @@ static int parse_inode(F2_VOLUME *v, uint32_t ino, uint32_t address, const uint8
     if (node.kind == F2_SYMLINK && !node.unsupported && (!node.size || node.size > F2_SYMLINK_MAX))
         return F2_BAD;
 
+    /* No F2FS sparse flag. Look for evidence already in the inode without
+     * walking a large file during directory enumeration. i_blocks includes
+     * the inode and may also include nodes, xattrs or preallocation. Never
+     * infer the location of a hole from this count. */
+    if (node.kind == F2_FILE && !node.unsupported && !node.inline_data &&
+        !node.cluster_pages && !node.verity) {
+        uint64_t pages = (node.size + v->block_size - 1) / v->block_size;
+        if (pages > le64(p + 24) - 1)
+            node.sparse = 1;
+        for (uint32_t i = 0; !node.sparse && i < node.addresses && i < pages; ++i) {
+            uint32_t block = le32(p + node.data_start + i * 4u);
+            if (!block || block == UINT32_MAX) node.sparse = 1;
+        }
+    }
+
     node.ino = ino;
     node.atime = timestamp(p + 32);
     node.ctime = timestamp(p + 40);
@@ -1493,8 +1508,8 @@ static int validate_data_block(F2_VOLUME *v, const F2_NODE *node, uint32_t paren
     return F2_OK;
 }
 
-static int address_for_page(F2_VOLUME *v, const F2_NODE *node, uint8_t inode_version,
-    F2_PATH_NODE cached[3], uint64_t page_index, uint32_t *address)
+static int map_page(F2_VOLUME *v, const F2_NODE *node, uint8_t inode_version,
+    F2_PATH_NODE cached[3], uint64_t page_index, uint32_t *address, uint64_t *span)
 {
     /* The checkpoint comparison buffers are free after mount. Cache each level
      * separately so sequential reads don't keep reloading parent nodes. */
@@ -1541,6 +1556,14 @@ static int address_for_page(F2_VOLUME *v, const F2_NODE *node, uint8_t inode_ver
         }
         for (uint32_t i = 0; i < depth; ++i) {
             if (!block) {
+                /* A missing node covers the remainder of its subtree.
+                 * Recovery may supply individual leaves below that gap. */
+                if (span) {
+                    uint64_t width = direct;
+                    if (!v->recovery.count)
+                        for (uint32_t j = i + 1; j < depth; ++j) width *= POINTERS(v);
+                    *span = width - index % width;
+                }
                 if (depth == 1 || !v->recovery.count) break;
                 i = depth - 1;
                 if (!cached[i].nid && cached[i].offset == offsets[i]) break;
@@ -1550,6 +1573,7 @@ static int address_for_page(F2_VOLUME *v, const F2_NODE *node, uint8_t inode_ver
                     cached[i].offset = offsets[i];
                     break;
                 }
+                if (span) *span = 1;
             }
             parent_nid = block;
             /* Avoid alternating between NAT and SIT pages for every 4 KiB.
@@ -1574,6 +1598,12 @@ static int address_for_page(F2_VOLUME *v, const F2_NODE *node, uint8_t inode_ver
     }
     return validate_data_block(v, node, parent_nid, parent_offset, parent_version,
                                page_index, block, address);
+}
+
+static int address_for_page(F2_VOLUME *v, const F2_NODE *node, uint8_t inode_version,
+    F2_PATH_NODE cached[3], uint64_t page_index, uint32_t *address)
+{
+    return map_page(v, node, inode_version, cached, page_index, address, NULL);
 }
 
 static uint32_t run_limit(const F2_VOLUME *v)
@@ -1756,6 +1786,83 @@ static int load_inode_page(F2_VOLUME *v, const F2_NODE *node, uint8_t *version)
     if (status != F2_OK)
         return status;
     return address == node->block ? F2_OK : F2_BAD;
+}
+
+/* Report logical offsets only. Do not expose device addresses, bytes past
+ * EOF or the physical layout of a packed cluster. A range-aware copy must
+ * still read every authenticated byte, even when the file contains holes. */
+static int walk_ranges(F2_VOLUME *v, const F2_NODE *node, uint64_t offset, uint64_t length,
+    void *out, uint32_t capacity, uint32_t *used, uint64_t *storage, const volatile uint8_t *cancel)
+{
+    *used = 0;
+    if (cancel && *cancel) return F2_CANCELLED;
+    if (node->kind != F2_FILE || node->unsupported) return F2_UNSUPPORTED;
+    if (!length || offset >= node->size) return F2_OK;
+    if (length > node->size - offset) length = node->size - offset;
+    uint64_t end = offset + length;
+    if (node->inline_data || node->cluster_pages || node->verity) {
+        F2_RANGE range = {offset, length};
+        if (!capacity) return F2_END;
+        memcpy(out, &range, sizeof(range));
+        *used = 1;
+        return F2_OK;
+    }
+
+    uint8_t version;
+    int status = load_inode_page(v, node, &version);
+    if (status != F2_OK) return status;
+    F2_PATH_NODE path[3] = {0};
+    F2_RANGE run = {0};
+    uint64_t bytes = 0;
+    uint32_t count = 0;
+    while (offset < end) {
+        if (cancel && *cancel) return F2_CANCELLED;
+        uint64_t page = offset / v->block_size, span = 1;
+        uint32_t block;
+        status = map_page(v, node, version, path, page, &block, &span);
+        if (status != F2_OK) return status;
+        uint64_t next = (page + span) * v->block_size;
+        if (next > end) next = end;
+        if (storage) {
+            if (block) bytes += v->block_size;
+        } else if (block) {
+            if (!run.length) {
+                if (count == capacity) {
+                    *used = count;
+                    return F2_END;
+                }
+                run.offset = offset;
+            }
+            run.length = next - run.offset;
+        }
+        if (run.length && (!block || next == end)) {
+            /* METHOD_NEITHER permits unaligned output. Never consult
+             * previously published records in caller-owned memory. */
+            memcpy((uint8_t *)out + (size_t)count * sizeof(run), &run, sizeof(run));
+            ++count;
+            run.length = 0;
+        }
+        offset = next;
+    }
+    if (cancel && *cancel) return F2_CANCELLED;
+    if (storage) *storage = bytes;
+    *used = count;
+    return F2_OK;
+}
+
+int f2_ranges(F2_VOLUME *v, const F2_NODE *node, uint64_t offset, uint64_t length,
+              void *out, uint32_t capacity, uint32_t *used, const volatile uint8_t *cancel)
+{
+    return walk_ranges(v, node, offset, length, out, capacity, used, NULL, cancel);
+}
+
+int f2_sparse_size(F2_VOLUME *v, const F2_NODE *node, uint64_t *bytes, const volatile uint8_t *cancel)
+{
+    uint32_t ignored;
+    *bytes = 0;
+    if (!node->sparse || node->inline_data || node->cluster_pages || node->verity)
+        return F2_UNSUPPORTED;
+    return walk_ranges(v, node, 0, node->size, NULL, 0, &ignored, bytes, cancel);
 }
 
 /* A verity descriptor and its tree follow EOF. Apply the normal allocation

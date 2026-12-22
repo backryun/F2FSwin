@@ -25,6 +25,8 @@ mount time. The main area can be up to 72 GiB with 4 KiB blocks or
 288 GiB with 16 KiB blocks.
 
 The driver reads regular files, including inline data and sparse files.
+Windows applications can [query allocated ranges](native/README.md#sparse-files)
+to skip holes when copying a sparse file to another volume.
 It decompresses LZO, LZO-RLE, LZ4, LZ4HC and Zstandard clusters. Cluster
 sizes range from 16 KiB to 1 MiB on 4 KiB volumes and from 64 KiB to 4 MiB
 on [16 KiB volumes](tests/fixtures/wide-7.3.8.txt).

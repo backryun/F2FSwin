@@ -38,6 +38,7 @@ def super_fields(image, fields):
 
 
 def check_files(dll, data, features):
+    from test_sparse import ranges
     for base in (1024, BLOCK + 1024):
         assert u32(data, base + 2180) == features and u32(data, base + 64) == 0
         assert u32(data, base + 88) == u32(data, base + 92) == MAIN
@@ -51,6 +52,7 @@ def check_files(dll, data, features):
             files = dict(walk(vol, vol.inode(3)))
             assert {p: vol.digest(n) for p, n in files.items() if n.kind == FILE} == HASHES
             bulk = files["bulk.bin"]
+            assert not bulk.sparse and ranges(vol, bulk) == [(0, bulk.size)]
             assert (bulk.block, bulk.addresses, bulk.size) == (INODE, 3945, 4096 * BLOCK + 137)
             assert u32(data, INODE * BLOCK + bulk.data_start) == FIRST
             assert u32(data, INODE * BLOCK + BLOCK - 44) == 8

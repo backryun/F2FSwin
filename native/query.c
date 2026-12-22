@@ -87,6 +87,8 @@ BasicInfo(FILE_BASIC_INFORMATION *info, const F2_NODE *node)
     info->LastWriteTime = FileTime(node->mtime);
     info->ChangeTime = FileTime(node->ctime);
     info->FileAttributes = FILE_ATTRIBUTE_READONLY;
+    if (node->kind == F2_FILE && node->sparse)
+        info->FileAttributes |= FILE_ATTRIBUTE_SPARSE_FILE;
     if (node->kind == F2_DIR)
         info->FileAttributes |= FILE_ATTRIBUTE_DIRECTORY;
     if (node->kind == F2_SYMLINK)
@@ -453,7 +455,7 @@ F2QueryVolume(F2_VCB *v, FS_INFORMATION_CLASS type, PVOID buffer, ULONG size, PU
         out->FileSystemAttributes = FILE_CASE_SENSITIVE_SEARCH | FILE_CASE_PRESERVED_NAMES |
                                     FILE_UNICODE_ON_DISK | FILE_READ_ONLY_VOLUME | FILE_SUPPORTS_HARD_LINKS |
                                     FILE_SUPPORTS_REPARSE_POINTS | FILE_SUPPORTS_EXTENDED_ATTRIBUTES |
-                                    FILE_SUPPORTS_OPEN_BY_FILE_ID;
+                                    FILE_SUPPORTS_OPEN_BY_FILE_ID | FILE_SUPPORTS_SPARSE_FILES;
         out->MaximumComponentNameLength = F2_NAME_MAX;
         out->FileSystemNameLength = fileSystemName.Length;
         return CopyName(out, header, size, fileSystemName.Buffer, fileSystemName.Length, written);

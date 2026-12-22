@@ -2,6 +2,38 @@
 
 시험 결과의 SHA-256과 수치는 각 절에 명시된 당시 빌드를 기준으로 한다.
 
+## 희소 파일의 할당 구간 조회와 NTFS 복사 · 2026년 12월 23일
+
+Windows 11 x64 게스트에서 `f2fswin.sys`에만 Driver Verifier 표준 검사를 적용했다. [게스트 시험](Test-GuestSparse.ps1)으로 일반 볼륨과 복구 볼륨에서 희소 속성, `GetCompressedFileSizeW` 사용량과 `FSCTL_QUERY_ALLOCATED_RANGES` 결과를 대조했다. 표의 구간은 바이트 단위로 시작 위치와 길이를 나타낸다.
+
+| 파일 | 파일 길이 | 첫 구간 | 마지막 구간 | 데이터 블록 사용량 |
+| --- | ---: | --- | --- | ---: |
+| `sparse.bin` | 5,368,709,274 | 0 + 4,096 | 5,368,709,120 + 154 | 8 KiB |
+| 복구된 `large.bin` | 9,421,209,609 | 16,793,600 + 4,096 | 9,421,209,600 + 9 | 8 KiB |
+| 복구된 `fresh.bin` | 9,626,009,609 | 12,697,600 + 4,096 | 9,626,009,600 + 9 | 8 KiB |
+
+세 파일 모두 16바이트 출력 버퍼에서 첫 구간과 `ERROR_MORE_DATA`를 받았다. 첫 구간이 끝난 위치부터 다시 조회해 마지막 구간을 받았다. 홀 내부, EOF, 길이 0, 블록 경계에 맞지 않는 요청과 잘못된 입력도 확인했다.
+
+`CopyFile2`에 `COPY_FILE_ENABLE_SPARSE_COPY`를 지정해 `sparse.bin`을 게스트 NTFS에 복사했다. 복사본은 두 번 모두 길이가 같고 희소 속성을 유지했다. 첫 구간은 65,536바이트였고 마지막 구간은 원본과 같았다. 두 구간의 파일 내용을 모두 대조했다. 복사 직후에는 사용량이 일시적으로 0으로 나온 적이 있어 내용 대조 후 최대 3초간 재조회한다. 최종 사용량은 두 번 모두 128 KiB였다.
+
+호스트에서 다음 명령으로 시험 디스크를 만든다.
+
+```powershell
+uv run --no-project -- python -I native/tests/New-TestDisk.py --output-dir .lab/sparse/disks
+uv run --no-project -- python -I native/tests/New-TestDisk.py --replay --output-dir .lab/sparse/disks
+```
+
+[INF 시험 절차](#inf-시험-재현)로 드라이버를 시작하고 두 VHD의 사본을 연결한다. `Test-GuestMount.ps1`과 `Test-GuestSparse.ps1`을 같은 폴더에 둔다. 게스트의 `%ProgramFiles%\F2FSwinLab`이 위치한 NTFS 볼륨에 6 GiB 이상 여유 공간을 확보한다. 게스트 관리자 PowerShell에서 실제 VM ID와 드라이브 문자를 사용한다.
+
+```powershell
+.\Test-GuestSparse.ps1 -VMId $vmId -Letter R
+.\Test-GuestSparse.ps1 -VMId $vmId -Letter W -Replay
+```
+
+두 사본의 쓰기는 0건이었고 각 오류 카운터는 연결 직후의 3에서 늘지 않았다. 분리 후 위 생성 명령에 `--verify-copy`와 각 사본의 경로를 추가해 GPT, 파티션, 푸터와 VHD 전체 해시가 시험 전과 일치함을 확인했다.
+
+SDK·WDK 10.0.28000.3231로 빌드한 서명 전 `f2fswin.sys`의 SHA-256은 `22e8926b7872373dbb532ca6d489b194543f9de2c205be85c252fd97c608826e`다.
+
 ## 압축 파일 메모리 매핑과 fs-verity 오류 전달 · 2026년 12월 22일
 
 `d17eefe`를 SDK·WDK 10.0.28000.3231로 빌드했다. Windows 11 x64 게스트에서 `f2fswin.sys`에만 Driver Verifier 표준 검사를 적용했다. [게스트 시험](Test-GuestMapped.ps1)은 디스크와 파티션 GUID를 확인한 뒤 파일별로 [x64 시험 프로그램](mapped.c)을 실행한다. 프로그램은 읽기 전용 뷰를 만들고 파일과 매핑 핸들을 모두 닫은 뒤 처음으로 뷰를 읽는다. 마지막 페이지부터 첫 페이지까지 역순으로 복사하고 파일 순서대로 SHA-256을 계산해 Linux 원본과 대조했다.

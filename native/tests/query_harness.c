@@ -634,11 +634,18 @@ static void Attributes(void)
     ULONG ino;
     memcpy(&ino, &basic->FileId128, sizeof(ino));
     Check(ino == 57 && basic->FileId.QuadPart == 57 && basic->VolumeSerialNumber.QuadPart == 323432);
+    fcb.Node.sparse = 1;
+    Check(F2QueryFile(&volume, &ccb, &file, FileAttributeTagInformation, output, sizeof(output), &written) ==
+          STATUS_SUCCESS);
+    Check(((PFILE_ATTRIBUTE_TAG_INFORMATION)output)->FileAttributes ==
+          (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_SPARSE_FILE));
+    fcb.Node.sparse = 0;
 
     Check(F2QueryVolume(&volume, FileFsAttributeInformation, output, sizeof(output), &written) == STATUS_SUCCESS);
     CheckName(L"F2FS", fs->FileSystemName, fs->FileSystemNameLength);
     ULONG required = FILE_READ_ONLY_VOLUME | FILE_CASE_SENSITIVE_SEARCH | FILE_SUPPORTS_OPEN_BY_FILE_ID |
-                     FILE_SUPPORTS_HARD_LINKS | FILE_SUPPORTS_REPARSE_POINTS | FILE_SUPPORTS_EXTENDED_ATTRIBUTES;
+                     FILE_SUPPORTS_HARD_LINKS | FILE_SUPPORTS_REPARSE_POINTS | FILE_SUPPORTS_EXTENDED_ATTRIBUTES |
+                     FILE_SUPPORTS_SPARSE_FILES;
     Check((fs->FileSystemAttributes & required) == required);
     Check((fs->FileSystemAttributes & FILE_PERSISTENT_ACLS) == 0);
 

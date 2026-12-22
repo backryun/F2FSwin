@@ -48,7 +48,8 @@ class Node(c.Structure):
         ("casefold", c.c_uint32),
         ("xattr_words", c.c_uint32),
         ("xattr_nid", c.c_uint32),
-        ("verity", c.c_uint32),
+        ("verity", c.c_uint16),
+        ("sparse", c.c_uint16),
     ]
 
 
@@ -84,6 +85,11 @@ def bind(dll):
     dll.mount_image.restype = c.c_int
     dll.f2_inode.argtypes = [c.c_void_p, c.c_uint32, c.POINTER(Node)]
     dll.f2_inode.restype = c.c_int
+    dll.f2_ranges.argtypes = [c.c_void_p, c.POINTER(Node), c.c_uint64, c.c_uint64, c.c_void_p,
+                              c.c_uint32, c.POINTER(c.c_uint32), c.POINTER(c.c_uint8)]
+    dll.f2_ranges.restype = c.c_int
+    dll.f2_sparse_size.argtypes = [c.c_void_p, c.POINTER(Node), c.POINTER(c.c_uint64), c.POINTER(c.c_uint8)]
+    dll.f2_sparse_size.restype = c.c_int
     dll.f2_read.argtypes = [
         c.c_void_p, c.POINTER(Node), c.c_uint64, c.POINTER(c.c_uint8), c.c_uint32,
         c.POINTER(c.c_uint32),

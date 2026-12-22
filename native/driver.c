@@ -55,7 +55,34 @@ typedef struct {
     PVOID Data;
     ULONG Length;
     PFILE_GET_EA_INFORMATION EaList;
+    FILE_ALLOCATED_RANGE_BUFFER Range;
 } OUTPUT;
+
+C_ASSERT(sizeof(FILE_ALLOCATED_RANGE_BUFFER) == sizeof(F2_RANGE));
+C_ASSERT(FIELD_OFFSET(FILE_ALLOCATED_RANGE_BUFFER, Length) == FIELD_OFFSET(F2_RANGE, length));
+
+/* This FSCTL uses METHOD_NEITHER. Snapshot the input once before mapping
+ * output (the two can overlap), and before taking the volume resource. */
+static NTSTATUS CaptureRange(PIRP irp, PIO_STACK_LOCATION sp, OUTPUT *out)
+{
+    PVOID source = sp->Parameters.FileSystemControl.Type3InputBuffer;
+    if (sp->Parameters.FileSystemControl.InputBufferLength < sizeof(out->Range))
+        return STATUS_INVALID_PARAMETER;
+    if (!source || (irp->RequestorMode == UserMode && IoGetRequestorProcess(irp) != PsGetCurrentProcess()))
+        return STATUS_INVALID_USER_BUFFER;
+    __try {
+        if (irp->RequestorMode == UserMode)
+            ProbeForRead(source, sizeof(out->Range), 1);
+        RtlCopyMemory(&out->Range, source, sizeof(out->Range));
+    } __except (FsRtlIsNtstatusExpected(GetExceptionCode()) ?
+                EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+        return STATUS_INVALID_USER_BUFFER;
+    }
+    LONGLONG start = out->Range.FileOffset.QuadPart, length = out->Range.Length.QuadPart;
+    if (start < 0 || length < 0 || length > MAXLONGLONG - start) return STATUS_INVALID_PARAMETER;
+    out->Length = sp->Parameters.FileSystemControl.OutputBufferLength;
+    return out->Length < sizeof(F2_RANGE) ? STATUS_BUFFER_TOO_SMALL : STATUS_SUCCESS;
+}
 
 /* Snapshot the optional list before taking Gate. The I/O manager normally
  * supplies a captured buffer. A neither-I/O caller can also pass user memory. */
@@ -83,6 +110,14 @@ static NTSTATUS CaptureEaList(PIRP irp, PIO_STACK_LOCATION sp, OUTPUT *out)
 static NTSTATUS MapOutput(PIRP irp, PIO_STACK_LOCATION sp, OUTPUT *out)
 {
     switch (sp->MajorFunction) {
+    case IRP_MJ_FILE_SYSTEM_CONTROL: {
+        if ((sp->MinorFunction != IRP_MN_USER_FS_REQUEST && sp->MinorFunction != IRP_MN_KERNEL_CALL) ||
+            sp->Parameters.FileSystemControl.FsControlCode != FSCTL_QUERY_ALLOCATED_RANGES)
+            return STATUS_SUCCESS;
+        NTSTATUS status = CaptureRange(irp, sp, out);
+        if (!NT_SUCCESS(status)) return status;
+        break;
+    }
     case IRP_MJ_READ:
         if (sp->MinorFunction != IRP_MN_NORMAL) return STATUS_NOT_SUPPORTED;
         out->Length = sp->Parameters.Read.Length;
@@ -241,12 +276,22 @@ static ULONG VolumeEvent(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp)
 }
 
 static NTSTATUS FileSystemControl(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp,
-                                  PULONG_PTR written)
+                                  OUTPUT *out, PULONG_PTR written)
 {
     if (sp->MinorFunction != IRP_MN_USER_FS_REQUEST && sp->MinorFunction != IRP_MN_KERNEL_CALL)
         return STATUS_INVALID_DEVICE_REQUEST;
     ULONG code = sp->Parameters.FileSystemControl.FsControlCode;
     ULONG size = sp->Parameters.FileSystemControl.OutputBufferLength;
+    if (code == FSCTL_QUERY_ALLOCATED_RANGES) {
+        if (!c || c->Volume || c->Fcb->Node.kind != F2_FILE) return STATUS_INVALID_PARAMETER;
+        uint32_t count;
+        int rc = f2_ranges(&v->Fs, &c->Fcb->Node, (uint64_t)out->Range.FileOffset.QuadPart,
+                           (uint64_t)out->Range.Length.QuadPart, out->Data,
+                           out->Length / sizeof(F2_RANGE), &count, &irp->Cancel);
+        if (rc != F2_OK && rc != F2_END) return F2Status(v, rc);
+        *written = count * sizeof(F2_RANGE);
+        return rc == F2_END ? STATUS_BUFFER_OVERFLOW : STATUS_SUCCESS;
+    }
     if (code == FSCTL_GET_REPARSE_POINT)
         return F2GetReparse(c, irp->AssociatedIrp.SystemBuffer, size, written);
     if (code == FSCTL_GET_COMPRESSION) {
@@ -398,6 +443,20 @@ static NTSTATUS VolumeRequest(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp,
     case IRP_MJ_DIRECTORY_CONTROL:
         return F2QueryDirectory(v, c, sp, out->Data, out->Length, written);
     case IRP_MJ_QUERY_INFORMATION: {
+        /* GetCompressedFileSize asks for occupied blocks. Keep the stream
+         * header's allocation bound large enough for mapped reads at EOF. */
+        if (sp->Parameters.QueryFile.FileInformationClass == FileCompressionInformation &&
+            !c->Volume && c->Fcb->Node.sparse) {
+            if (out->Length < sizeof(FILE_COMPRESSION_INFORMATION)) return STATUS_INFO_LENGTH_MISMATCH;
+            uint64_t bytes;
+            int rc = f2_sparse_size(&v->Fs, &c->Fcb->Node, &bytes, &irp->Cancel);
+            if (rc != F2_OK) return F2Status(v, rc);
+            PFILE_COMPRESSION_INFORMATION info = out->Data;
+            RtlZeroMemory(info, sizeof(*info));
+            info->CompressedFileSize.QuadPart = (LONGLONG)bytes;
+            *written = sizeof(*info);
+            return STATUS_SUCCESS;
+        }
         NTSTATUS status = F2QueryFile(v, c, file, sp->Parameters.QueryFile.FileInformationClass,
                                       out->Data, out->Length, written);
         if (c->Fcb->Node.kind == F2_FILE && c->Fcb->Node.inline_data)
@@ -409,7 +468,7 @@ static NTSTATUS VolumeRequest(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp,
     case IRP_MJ_DEVICE_CONTROL:
         return DeviceControl(v, c, irp, sp, written);
     case IRP_MJ_FILE_SYSTEM_CONTROL:
-        return FileSystemControl(v, c, irp, sp, written);
+        return FileSystemControl(v, c, irp, sp, out, written);
     case IRP_MJ_WRITE:
     case IRP_MJ_SET_VOLUME_INFORMATION:
     case IRP_MJ_SET_SECURITY:

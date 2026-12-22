@@ -68,7 +68,7 @@ typedef struct {
     uint32_t cluster_pages; /* Zero or a power of two from 4 through 256. */
     uint32_t casefold; /* Only a directory can apply folding to its children. */
     uint32_t xattr_words, xattr_nid;
-    uint32_t verity;
+    uint16_t verity, sparse;
 } F2_NODE;
 
 /* Caller-owned, off the kernel stack and outside the device extension. */
@@ -175,6 +175,15 @@ int f2_xattrs(F2_VOLUME *v, const F2_NODE *node, uint8_t *storage, uint32_t capa
 /* Return the raw path bytes without a terminator. On error *done is zero. */
 int f2_readlink(F2_VOLUME *v, const F2_NODE *node, uint8_t *out, uint32_t capacity, uint32_t *done);
 int f2_read(F2_VOLUME *v, const F2_NODE *node, uint64_t offset, uint8_t *out, uint32_t length, uint32_t *done);
+/* Logical byte ranges, clipped to the request and EOF. F2_END means more
+ * ranges remain. Only the reported complete records may be consumed. */
+typedef struct {
+    uint64_t offset, length;
+} F2_RANGE;
+int f2_ranges(F2_VOLUME *v, const F2_NODE *node, uint64_t offset, uint64_t length,
+              void *out, uint32_t capacity, uint32_t *used, const volatile uint8_t *cancel);
+/* Count block-rounded storage of ordinary sparse data, excluding metadata. */
+int f2_sparse_size(F2_VOLUME *v, const F2_NODE *node, uint64_t *bytes, const volatile uint8_t *cancel);
 /* The optional byte belongs to the caller for this synchronous call only.
  * Discard the entire output on failure, including cancellation. */
 int f2_read_cancellable(F2_VOLUME *v, const F2_NODE *node, uint64_t offset, uint8_t *out,

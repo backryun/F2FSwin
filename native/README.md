@@ -556,6 +556,28 @@ to the damaged page raises an in-page error with `STATUS_CRC_ERROR`.
 See the [Hyper-V test procedure](tests/HyperV.md) for build and staging
 instructions.
 
+## Sparse files
+
+A hole reads as zeros without a data block on disk. For ordinary files,
+`FSCTL_QUERY_ALLOCATED_RANGES` walks F2FS block addresses, skips holes and
+unwritten reservations, and keeps allocated blocks that contain only zeros.
+It merges adjacent logical ranges and clips them to the requested window
+and end of file. On `ERROR_MORE_DATA`, resume at the end of the last
+returned range. Each record takes 16 bytes.
+
+F2FS has no per-file sparse flag. To keep directory listings inexpensive,
+F2FSwin sets `FILE_ATTRIBUTE_SPARSE_FILE` when the inode's block count or
+its own address slots show a hole. Metadata and preallocated blocks can
+mask holes that occur only in external nodes. An explicit range query still
+examines those nodes. For files marked sparse, `GetCompressedFileSizeW`
+counts whole allocated data blocks, excluding metadata.
+
+For inline, compressed and fs-verity files, the driver reports the entire
+requested interval within the file. This keeps packed data intact and
+ensures a range-based copy still reads every authenticated byte. The
+driver cannot create holes or modify the source. See the
+[Windows copy test](tests/Test-GuestSparse.ps1).
+
 ## Compressed files
 
 An F2FS file can mix compressed clusters, ordinary data blocks and holes.
