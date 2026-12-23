@@ -2,6 +2,18 @@
 
 시험 결과의 SHA-256과 수치는 각 절에 명시된 당시 빌드를 기준으로 한다.
 
+## 게스트 시험 일괄 실행 · 2026년 12월 24일
+
+[Run-GuestTests.ps1](Run-GuestTests.ps1)은 연결된 표본 디스크를 GPT GUID로 찾아 해당하는 시험을 차례로 실행한다. 사용법은 [아래 절차](#여러-시험을-한-번에-실행)에 있다. `1d24466`의 드라이버를 Windows 11 게스트에서 Driver Verifier 표준 검사와 함께 사용했다. 서명 전 `f2fswin.sys`의 SHA-256은 아래 절과 같은 `1167846b74ed5c3f3462cb67a08b66b684b601c8bdc99204722ffc91a8228d20`이다.
+
+* 디스크 35개를 22개와 20개로 나눠 연결했다. 7개는 두 번 모두 연결했다. 첫 묶음 46개와 두 번째 묶음 41개가 모두 통과했고, 중복을 빼면 시험 69개다. `Test-GuestWalk.ps1`이 82~85초, 나머지는 각각 2~8초 걸렸다.
+* 해시를 모두 바꾼 `expected.sha256`으로 `Sample`을 실패시키고 제한 시간 20초로 `Walk`를 중단시켰다. 나머지 6개는 계속 실행돼 통과했고 종료 코드는 1이었다. 중단한 시험의 프로세스는 남지 않았다.
+* `eventcreate`로 이벤트 153을 남기고 `Minidump`에 가짜 덤프를 만들면 시험이 모두 통과해도 종료 코드가 1이었다. 다른 VM의 GUID와 드라이브 문자가 모자란 구성은 시험을 시작하기 전에 거부됐다.
+
+첫 묶음은 이벤트 조회를 고치기 전의 스크립트로 실행했다. 네트워크 어댑터(`Microsoft-Windows-Hyper-V-Netvsc`)가 정보 수준으로 남긴 이벤트 11 때문에 종료 코드가 1이었다. 지금은 경고 이상의 이벤트만 센다. `LastBootUpTime`이 커널의 부팅 이벤트보다 2초 늦었으므로 조회는 부팅 이벤트의 시각부터 시작한다. 두 번째 묶음과 실패 시험은 고친 버전으로 실행했다. 이후 시험하지 않은 디스크를 한 줄로 출력하게만 바꿨고, 이 최종 버전에서 `Sample`, `Links`, `Lookup`, `Casefold`, `Names`, `InodeErrors`가 통과해 종료 코드 0을 반환했다.
+
+디스크 35개는 모두 쓰기 0건이었고 분리 후 SHA-256이 원본과 일치했다. Hyper-V `ErrorCount`는 먼저 분리한 15개가 3, 마지막까지 연결한 20개가 4였다. 늘어난 원인은 확인하지 못했다.
+
 ## 하드 링크와 파일 ID 조회의 취소와 한도 · 2026년 12월 23일
 
 `35d76a9`까지는 볼륨을 순회하는 동안 다른 요청이 모두 기다렸고, 순회를 취소할 수 없었으며, 항목이 262,144개를 넘으면 조회가 실패했다. 이제 [순회](../README.md#hard-links-and-symbolic-links) 중에도 다른 요청을 처리하고 취소를 확인한다. 항목 수 제한은 없앴다. 서명 전 `f2fswin.sys`의 SHA-256은 `1167846b74ed5c3f3462cb67a08b66b684b601c8bdc99204722ffc91a8228d20`이다. Windows 11 게스트에서 Driver Verifier 표준 검사와 함께 시험했다.
@@ -1689,6 +1701,20 @@ $mount = .\Test-GuestMount.ps1 -VMId $vmId -Letter R
 .\Test-GuestProtection.ps1 -VMId $vmId -Letter S
 .\Test-GuestSample.ps1 -VMId $vmId -Letter T -Manifest .\expected.sha256
 ```
+
+### 여러 시험을 한 번에 실행
+
+[Run-GuestTests.ps1](Run-GuestTests.ps1)은 드라이버를 시작하고 표본 디스크를 연결한 다음 게스트 관리자 PowerShell에서 실행한다. 같은 폴더에 `Test-Guest*.ps1`, [Get-F2FSwinStat.ps1](../Get-F2FSwinStat.ps1)과 [표본 폴더](../../tests/fixtures)의 `expected.sha256`, `*-expected.json`을 둔다.
+
+```powershell
+.\Run-GuestTests.ps1 -VMId $vmId
+.\Run-GuestTests.ps1 -VMId $vmId -Test Sample,Links,'Lookup*' -TimeoutSeconds 60
+```
+
+- 드라이브 문자는 디스크마다 하나씩 빈 문자를 할당한다. 문자가 모자라면 시험을 시작하지 않는다. DVD가 `D:`인 게스트에서는 한 번에 22개까지 연결할 수 있다.
+- 시험마다 새 Windows PowerShell 5.1 프로세스를 사용한다. 실패하거나 제한 시간(기본 300초)을 넘겨도 다음 시험을 계속한다. 시간을 넘기면 그 시험의 프로세스와 하위 프로세스만 종료한다.
+- 마지막에 시험별 결과와 시간, 실패 원인, 시험하지 않은 디스크 번호, 부팅 후 시스템 이벤트와 크래시 덤프를 출력한다. 시험이 모두 통과하고 이벤트와 덤프가 없을 때만 종료 코드가 0이다. 전체 출력은 `C:\Program Files\F2FSwinLab\run-*\run.log`에 저장한다.
+- 디스크 여러 개를 함께 쓰는 시험, 성능 측정, 호스트에서 디스크를 분리하는 시험, `--writable-backing` 시험은 포함하지 않는다. 문자를 할당하기 전에 해야 하는 `Test-GuestDismount.ps1 -WithoutLetter`도 따로 실행한다.
 
 ## 4. 안정성 시험 재현
 

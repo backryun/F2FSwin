@@ -4,6 +4,7 @@
 param(
     [Parameter(Mandatory)][guid]$VMId,
     [string]$Letter = 'R',
+    [switch]$Identify, # Only return the GUIDs of the selected fixture.
     [Parameter(ParameterSetName='Bulk')][switch]$Bulk,
     [Parameter(ParameterSetName='Casefold')][switch]$Casefold,
     [Parameter(ParameterSetName='Xattr')][switch]$Xattr,
@@ -370,6 +371,7 @@ if ($Bulk) {
     $diskId = [guid]'09f9339e-0e98-49c0-af3d-ff80e7fce1bb'
     $partId = [guid]'96c310cc-2cfb-401c-85b4-e953d30ffe08'
 }
+if ($Identify) { return [pscustomobject]@{ Disk = $diskId; Partition = $partId } }
 $disk = @(Get-Disk | Where-Object { $_.PartitionStyle -eq 'GPT' -and $_.Guid -and
     [guid]$_.Guid -eq $diskId })
 if ($disk.Count -ne 1 -or $disk[0].IsBoot -or $disk[0].IsSystem -or $disk[0].Size -ne $diskBytes) {
