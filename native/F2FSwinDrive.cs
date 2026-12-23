@@ -43,6 +43,44 @@ namespace F2FSwin
         [DllImport("kernel32.dll", SetLastError = true)]
         static extern uint GetLogicalDrives();
 
+        [StructLayout(LayoutKind.Sequential)]
+        public struct LinuxStat
+        {
+            public long Inode, Created, Accessed, Written, Changed, AllocationSize, EndOfFile;
+            public uint Attributes, ReparseTag, Links, EffectiveAccess;
+            public uint Flags, Uid, Gid, Mode, Major, Minor;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct IoStatus { public IntPtr Status, Information; }
+
+        [DllImport("ntdll.dll")]
+        static extern int NtQueryInformationFile(SafeFileHandle handle, out IoStatus io,
+            out LinuxStat result, uint length, int infoClass);
+
+        [DllImport("ntdll.dll")]
+        static extern uint RtlNtStatusToDosError(int status);
+
+        public static LinuxStat Stat(string path, bool noFollow)
+        {
+            const uint readAttributes = 0x80, readEa = 0x8, backup = 0x02000000, openReparse = 0x00200000;
+            const int fileStatLxInformation = 70;
+            using (var handle = CreateFile(path, readAttributes | readEa, 7, IntPtr.Zero, 3,
+                                          backup | (noFollow ? openReparse : 0), IntPtr.Zero))
+            {
+                if (handle.IsInvalid) throw new Win32Exception();
+                ReadLabel(handle);
+                IoStatus io;
+                LinuxStat result;
+                uint size = (uint)Marshal.SizeOf(typeof(LinuxStat));
+                int status = NtQueryInformationFile(handle, out io, out result, size, fileStatLxInformation);
+                if (status < 0) throw new Win32Exception((int)RtlNtStatusToDosError(status));
+                if (io.Information.ToInt64() != size || (result.Flags & 7) != 7)
+                    throw new IOException("Incomplete F2FS inode metadata.");
+                return result;
+            }
+        }
+
         static SafeFileHandle Open(string path, uint access = 0)
         {
             // Share read/write/delete, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS.

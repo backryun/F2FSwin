@@ -73,13 +73,15 @@ typedef int (*F2_HASH)(void *context, uint32_t digest_bytes, const uint8_t *data
 typedef struct {
     uint64_t size;
     int64_t atime, mtime, ctime, birth; /* 100 ns ticks since 1970-01-01 UTC */
-    uint32_t ino, block, kind, unsupported;
-    uint32_t inline_data, data_start, addresses, links;
+    uint32_t ino, block, kind, links;
+    uint32_t data_start, addresses;
     uint32_t compression; /* Parser-private mode. Zero for ordinary files. */
     uint32_t cluster_pages; /* Zero or a power of two from 4 through 256. */
-    uint32_t casefold; /* Only a directory can apply folding to its children. */
     uint32_t xattr_words, xattr_nid;
-    uint16_t verity, sparse;
+    uint32_t uid, gid;
+    uint16_t mode; /* Linux inode type and permission bits. */
+    uint8_t unsupported, inline_data, verity, sparse;
+    uint8_t casefold; /* Only a directory can apply folding to its children. */
 } F2_NODE;
 
 /* Caller-owned, off the kernel stack and outside the device extension. */

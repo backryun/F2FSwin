@@ -1053,8 +1053,10 @@ static int parse_inode(F2_VOLUME *v, uint32_t ino, uint32_t address, const uint8
             return F2_BAD;
     }
 
-    uint32_t mode = le16(p) & 0xf000u;
-    switch (mode) {
+    node.mode = le16(p);
+    node.uid = le32(p + 4);
+    node.gid = le32(p + 8);
+    switch (node.mode & 0xf000u) {
     case 0x8000u: node.kind = F2_FILE; break;
     case 0x4000u: node.kind = F2_DIR; break;
     case 0xa000u: node.kind = F2_SYMLINK; break;

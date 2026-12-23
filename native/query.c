@@ -335,8 +335,16 @@ F2QueryFile(F2_VCB *v, F2_CCB *ccb, PFILE_OBJECT file, FILE_INFORMATION_CLASS ty
         out->FileAttributes = basic.FileAttributes;
         break;
     }
-    case FileStatInformation: {
-        F2_FIXED(FILE_STAT_INFORMATION, out);
+    case FileStatInformation:
+    case FileStatLxInformation: {
+        /* The WDK defines FileStatInformation as the prefix ending at
+         * EffectiveAccess. Leave the Linux fields absent on raw handles. */
+        C_ASSERT(sizeof(FILE_STAT_INFORMATION) == FIELD_OFFSET(FILE_STAT_LX_INFORMATION, LxFlags));
+        ULONG required = type == FileStatInformation ?
+                         sizeof(FILE_STAT_INFORMATION) : sizeof(FILE_STAT_LX_INFORMATION);
+        if (size < required) return STATUS_INFO_LENGTH_MISMATCH;
+        FILE_STAT_LX_INFORMATION info = {0};
+        PFILE_STAT_LX_INFORMATION out = &info;
         out->FileId.QuadPart = fileId;
         out->CreationTime = basic.CreationTime;
         out->LastAccessTime = basic.LastAccessTime;
@@ -348,6 +356,16 @@ F2QueryFile(F2_VCB *v, F2_CCB *ccb, PFILE_OBJECT file, FILE_INFORMATION_CLASS ty
         out->NumberOfLinks = standard.NumberOfLinks;
         if (node->kind == F2_SYMLINK) out->ReparseTag = IO_REPARSE_TAG_SYMLINK;
         out->EffectiveAccess = ccb->Access;
+        if (type == FileStatLxInformation && !ccb->Volume) {
+            out->LxFlags = LX_FILE_METADATA_HAS_UID | LX_FILE_METADATA_HAS_GID | LX_FILE_METADATA_HAS_MODE;
+            if (node->kind == F2_DIR && !node->casefold)
+                out->LxFlags |= LX_FILE_CASE_SENSITIVE_DIR;
+            out->LxUid = node->uid;
+            out->LxGid = node->gid;
+            out->LxMode = node->mode;
+        }
+        RtlCopyMemory(buffer, &info, required);
+        *written = required;
         break;
     }
 #if NTDDI_VERSION >= NTDDI_WIN11_ZN

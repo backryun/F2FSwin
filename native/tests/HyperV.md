@@ -2,6 +2,12 @@
 
 시험 결과의 SHA-256과 수치는 각 절에 명시된 당시 빌드를 기준으로 한다.
 
+## Linux 소유자·그룹·모드 조회 · 2026년 12월 23일
+
+Windows 11 게스트에서 Driver Verifier 표준 검사를 켜고 [Test-GuestStat.ps1](Test-GuestStat.ps1)을 `--links`, `--casefold`, `--packed-ssa` 볼륨에서 실행했다. 일반 권한 PowerShell(무결성 수준 `S-1-16-8192`)에서도 [Get-F2FSwinStat.ps1](../Get-F2FSwinStat.ps1)로 세 볼륨을 조회했다. `rel`을 따라가면 inode 4, 모드 `100644`, 링크 수 3이었다. `-NoFollow`를 주면 inode 6, 모드 `120777`, 링크 수 1이었다. 대상이 없는 링크 자체의 조회도 성공했다.
+
+`sub`와 `folded`는 모드가 `040755`로 같고 대소문자 구분 플래그는 달랐다. 16 KiB 블록 볼륨의 `bulk.bin`은 `100777`이었다. 게스트 표본의 UID·GID는 0이다. [파서 시험](test_linux738.py)에서는 체크섬을 다시 계산한 사본으로 상위 비트가 설정된 UID·GID와 특수 권한 비트를 검사하고, 이후 체크섬 오류가 발생하면 해당 inode를 거부하는지 확인했다.
+
 ## 16 KiB 블록의 단편화 구간 읽기 · 2026년 12월 23일
 
 [New-TestDisk.py](New-TestDisk.py)의 `--packed-scattered` 옵션은 [packed SSA 표본](../../tests/fixtures/packed-ssa.txt)에서 `bulk.bin`의 첫 32 MiB를 재배치한다. 각 세그먼트에서 연속된 논리 블록 64개를 물리적으로 8블록 간격으로 배치했다. inode의 주소와 SSA 항목을 갱신하고 기존 연속 구간 정보를 지웠다. WSL에서 `fsck.f2fs --dry-run -f`가 통과했고, 검사 전후 이미지 SHA-256이 일치했다.

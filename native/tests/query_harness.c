@@ -608,6 +608,46 @@ static void Sectors(void)
     puts("PASS 512n/512e/4Kn across 4/16 KiB units, sector metadata, unsupported queries and device errors.");
 }
 
+static void LinuxStat(void)
+{
+    FILE_STAT_LX_INFORMATION *lx = (PFILE_STAT_LX_INFORMATION)output;
+    FILE_STAT_INFORMATION stat;
+    fcb.Node.mode = 0106751;
+    fcb.Node.uid = 0x80000001;
+    fcb.Node.gid = 0xfeed1234;
+    Check(F2QueryFile(&volume, &ccb, &file, FileStatInformation, &stat, sizeof(stat), &written)
+          == STATUS_SUCCESS && written == sizeof(stat));
+    memset(output, 0xa5, sizeof(output));
+    Check(F2QueryFile(&volume, &ccb, &file, FileStatLxInformation, output, sizeof(*lx) - 1, &written)
+          == STATUS_INFO_LENGTH_MISMATCH && !written && output[0] == 0xa5);
+    Check(F2QueryFile(&volume, &ccb, &file, FileStatLxInformation, output, sizeof(*lx), &written)
+          == STATUS_SUCCESS && written == sizeof(*lx) && output[sizeof(*lx)] == 0xa5);
+    Check(!memcmp(lx, &stat, sizeof(stat)) && lx->LxFlags == 7 && lx->LxUid == 0x80000001 &&
+          lx->LxGid == 0xfeed1234 && lx->LxMode == 0106751 && !lx->LxDeviceIdMajor && !lx->LxDeviceIdMinor);
+    fcb.Node.kind = F2_DIR;
+    fcb.Node.mode = 0041755;
+    for (UCHAR fold = 0; fold < 2; ++fold) {
+        fcb.Node.casefold = fold;
+        Check(F2QueryFile(&volume, &ccb, &file, FileStatLxInformation, output, sizeof(*lx), &written)
+              == STATUS_SUCCESS && lx->LxFlags == (fold ? 7u : 23u) && lx->LxMode == 0041755);
+    }
+    fcb.Node.casefold = 0;
+    fcb.Node.kind = F2_SYMLINK;
+    fcb.Node.mode = 0120777;
+    ccb.LinkDirectory = TRUE;
+    Check(F2QueryFile(&volume, &ccb, &file, FileStatLxInformation, output, sizeof(*lx), &written)
+          == STATUS_SUCCESS && lx->LxFlags == 7 && lx->LxMode == 0120777 &&
+          lx->ReparseTag == IO_REPARSE_TAG_SYMLINK);
+    ccb.LinkDirectory = FALSE;
+    ccb.Volume = TRUE;
+    Check(F2QueryFile(&volume, &ccb, &file, FileStatLxInformation, output, sizeof(*lx), &written)
+          == STATUS_SUCCESS && !lx->LxFlags && !lx->LxMode && !lx->LxUid && !lx->LxGid);
+    ccb.Volume = FALSE;
+    fcb.Node.kind = F2_FILE;
+    fcb.Node.mode = 0100644;
+    puts("PASS Linux stat prefix, unsigned IDs, mode, casefold, symbolic link and volume handles.");
+}
+
 static void Attributes(void)
 {
     UNICODE_STRING path = RTL_CONSTANT_STRING(L"\\e\xD83D\xDE42.txt");
@@ -674,6 +714,7 @@ static void Attributes(void)
     memcpy(&ino, &basic->FileId128, sizeof(ino));
     Check(ino == 57 && basic->FileId.QuadPart == 57 && basic->VolumeSerialNumber.QuadPart == 323432);
     Check(basic->LastWriteTime.QuadPart == 133444736001234567LL);
+    LinuxStat();
     volume.Fs.root.birth = 1234567;
     Check(F2QueryVolume(&volume, FileFsVolumeInformation, output, sizeof(output), &written) == STATUS_SUCCESS);
     Check(((PFILE_FS_VOLUME_INFORMATION)output)->VolumeCreationTime.QuadPart == 116444736001234567LL);

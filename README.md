@@ -43,6 +43,15 @@ of that volume. Link targets use exact spelling outside `+F` directories.
 Windows applications can read Linux `user.*` [extended attributes](native/README.md#extended-attributes)
 on files and directories. For example, `user.note` appears as `USER.NOTE`.
 
+To inspect an inode, run [Get-F2FSwinStat.ps1](native/Get-F2FSwinStat.ps1)
+with [F2FSwinDrive.cs](native/F2FSwinDrive.cs) in the same folder.
+It reports the numeric UID, GID and Linux mode. Use `-NoFollow` for a
+symbolic link's own metadata.
+
+```powershell
+.\native\Get-F2FSwinStat.ps1 -LiteralPath 'T:\data.bin'
+```
+
 For files protected by [fs-verity](native/README.md#fs-verity), F2FSwin
 checks each requested block against the root hash recorded on the volume.
 For [compressed files](tests/fixtures/combined-7.3.8.txt), it verifies the

@@ -478,6 +478,26 @@ Opening the target normally still works.
 The [parser tests](tests/test_links.py) and [Windows guest tests](tests/Test-GuestLinks.ps1)
 use the same [Linux 7.3.8 image](../tests/fixtures/links-7.3.8.txt).
 
+## Linux inode metadata
+
+[Get-F2FSwinStat.ps1](Get-F2FSwinStat.ps1) reads [FileStatLxInformation](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_file_stat_lx_information)
+from a handle with `FILE_READ_ATTRIBUTES` and `FILE_READ_EA` access. This
+works in a normal PowerShell window. The result includes the inode
+number, link count, unsigned UID and GID, and a six-digit octal mode.
+For instance, `100644` identifies a regular file with permissions `0644`.
+The driver reads these fields directly from the selected inode. Windows
+access checks are unchanged. It does not synthesize `$LX` attributes or
+map Linux identities to Windows accounts.
+
+```powershell
+.\Get-F2FSwinStat.ps1 -LiteralPath 'T:\data.bin', 'T:\sub'
+.\Get-F2FSwinStat.ps1 -LiteralPath 'T:\rel' -NoFollow
+```
+
+Ordinary directories set `LX_FILE_CASE_SENSITIVE_DIR`. Casefold
+directories and symbolic links do not. A raw volume handle reports
+no Linux metadata.
+
 ## Extended attributes
 
 Open a file or directory with `FILE_READ_EA` to query its Linux `user.*`
