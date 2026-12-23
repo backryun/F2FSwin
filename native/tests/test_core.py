@@ -500,6 +500,34 @@ def test_compact_sit(dll, data, root):
 
 
 def test_inode_validation(dll, data, root, file):
+    # Linux stores signed whole seconds and unsigned fractional nanoseconds.
+    # Retain full ticks, including 100 ns before the Unix epoch.
+    for seconds, nanos, expected in (
+        (-11644473600, 0, -116444736000000000),
+        (-11644473601, 999999999, 0),
+        (-1, 999999999, -1),
+        (0, 99, 0),
+        (0, 100, 1),
+        (1, 1000000000, 10000000),
+        (1, 0xffffffff, 10000000),
+        (253402300799, 999999999, 2534023007999999999),
+        (253402300800, 101, 0),
+        (-(1 << 63), 100, 0),
+        ((1 << 63) - 1, 100, 0),
+    ):
+        image = Image(data)
+
+        def set_times(raw):
+            struct.pack_into("<qqqIII", raw, 32, seconds, 2, 3, nanos, 100, 299)
+            struct.pack_into("<qI", raw, 372, 4, 399)
+
+        rewrite_inode(image, root, set_times)
+        with opened(dll, image) as volume:
+            node = volume.inode(root.ino)
+            assert (node.atime, node.ctime, node.mtime, node.birth) == (
+                expected, 20000001, 30000002, 40000003)
+    print("PASS subsecond inode times, pre-1970 dates, invalid fractions and signed time limits.")
+
     missing_extra_feature = Image(data)
     rewrite_super(missing_extra_feature, 2180, u32(data, 1024 + 2180) & ~8)
     with opened(dll, missing_extra_feature, BAD):
@@ -932,6 +960,11 @@ def test_cancel(dll, data, node, first_pointer):
 
 def test_baseline(dll):
     data = fixture("sample")
+    legacy = Image(data)
+    legacy.mutate(4096 * BLOCK_SIZE + 60, struct.pack("<I", 987654321))
+    with opened(dll, legacy) as volume:
+        node = volume.inode(3)
+        assert node.block == 4096 and node.birth == node.ctime == 17971407239876543
     with opened(dll, Image(data)) as volume:
         info, label = volume.volume_info()
         assert label == "F2FS-RO" and info[0] == len(data) and info[3] & 1 and info[5] == 3

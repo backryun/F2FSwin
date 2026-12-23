@@ -2,6 +2,12 @@
 
 시험 결과의 SHA-256과 수치는 각 절에 명시된 당시 빌드를 기준으로 한다.
 
+## 파일 시각의 100 ns 정밀도 · 2026년 12월 23일
+
+기본 [Linux 7.3.8 디스크](New-TestDisk.py)의 사본에서 [Test-GuestTimes.ps1](Test-GuestTimes.ps1)을 실행했다. Windows 11 게스트에서 `f2fswin.sys`에 Driver Verifier 표준 검사를 적용했다. 폴더 목록의 생성·접근·수정 시각과 `GetFileInformationByHandleEx`로 받은 네 시각을 원본 inode와 대조했다. `tiny.txt`, `sparse.bin`, `linux738\linux-7.3.8.txt` 모두 일치했다.
+
+`tiny.txt`의 생성 시각은 `134416144549801852`, 수정 시각은 `134416144549811852`였다. 두 값의 차이는 1 ms다. 게스트 NTFS로 복사한 파일도 수정 시각과 SHA-256이 일치했다. 이어서 [희소 파일 시험](Test-GuestSparse.ps1)을 실행했고, `CopyFile2`로 복사한 5 GiB + 154바이트 파일은 NTFS에서 131,072바이트를 차지했다. 시험 VHD 쓰기는 0건이었다.
+
 ## 인접한 블록이 없는 대용량 파일 읽기 · 2026년 12월 23일
 
 [생성기](New-BulkDisk.py)의 `--scattered`는 아래 교차 배치 시험과 같은 128 MiB 구간을 쓴다. 각 세그먼트의 512개 블록을 8열로 나눠 정렬된 1 MiB 요청 하나가 각 세그먼트에서 여덟 블록마다 한 블록씩 읽도록 했다. 내용, 할당 비트와 파일 길이는 그대로다. Linux `fsck.f2fs --dry-run -f`와 파서의 구간별 SHA-256 검사를 통과했다. 다섯 요청 크기 모두 데이터 32,768회, 메타데이터 107회를 읽었다. 단일 요청 안에서 합쳐진 데이터 블록은 없었다.

@@ -70,12 +70,10 @@ F2DecodeName(const F2_ENTRY *entry, UNICODE_STRING *name)
 }
 
 static LARGE_INTEGER
-FileTime(int64_t unixSeconds)
+FileTime(int64_t unixTicks)
 {
     LARGE_INTEGER result;
-    if (unixSeconds < -11644473600LL || unixSeconds > 253402300799LL)
-        unixSeconds = 0;
-    result.QuadPart = (unixSeconds + 11644473600LL) * 10000000LL;
+    result.QuadPart = unixTicks + 116444736000000000LL;
     return result;
 }
 

@@ -204,6 +204,7 @@ int f2_inode(F2_VOLUME *v, uint32_t ino, F2_NODE *out)
     }
     out->kind = F2_FILE;
     out->size = (uint64_t)ino * 111;
+    out->mtime = -1;
     out->links = 1;
     return F2_OK;
 }
@@ -387,6 +388,8 @@ static void DirectoryFormats(void)
         ULONG bytes = formats[i].name + 5 * sizeof(WCHAR);
         Check(RunQ(formats[i].type, SL_RETURN_SINGLE_ENTRY, bytes, NULL) == STATUS_SUCCESS);
         Check(written == bytes && *(const ULONG *)output == 0);
+        if (formats[i].type != FileNamesInformation)
+            Check(((PFILE_DIRECTORY_INFORMATION)output)->LastWriteTime.QuadPart == 116444735999999999LL);
         CheckName(L"a.txt", (const WCHAR *)(output + formats[i].name),
                   *(const ULONG *)(output + formats[i].length));
     }
@@ -605,7 +608,10 @@ static void Attributes(void)
     fcb.Node.size = (uint64_t)5 * 1024 * 1024 * 1024 + 100;
     fcb.Node.ino = 57;
     fcb.Node.links = 2;
-    fcb.Node.mtime = 1700000000;
+    fcb.Node.mtime = 17000000001234567LL;
+    fcb.Node.birth = -116444736000000000LL;
+    fcb.Node.atime = -1;
+    fcb.Node.ctime = 2534023007999999999LL;
     disk.AlignmentRequirement = 511;
     file.CurrentByteOffset.QuadPart = 99000;
     file.Flags = FO_SYNCHRONOUS_IO;
@@ -617,7 +623,10 @@ static void Attributes(void)
     CheckName(path.Buffer, all->NameInformation.FileName, all->NameInformation.FileNameLength);
     Check(all->InternalInformation.IndexNumber.QuadPart == 57 &&
           all->BasicInformation.FileAttributes == FILE_ATTRIBUTE_READONLY &&
-          all->BasicInformation.LastWriteTime.QuadPart == (11644473600LL + 1700000000LL) * 10000000 &&
+          all->BasicInformation.CreationTime.QuadPart == 0 &&
+          all->BasicInformation.LastAccessTime.QuadPart == 116444735999999999LL &&
+          all->BasicInformation.LastWriteTime.QuadPart == 133444736001234567LL &&
+          all->BasicInformation.ChangeTime.QuadPart == 2650467743999999999LL &&
           all->StandardInformation.EndOfFile.QuadPart == (LONGLONG)fcb.Node.size &&
           all->StandardInformation.NumberOfLinks == 2 &&
           all->AlignmentInformation.AlignmentRequirement == 511 &&
@@ -634,6 +643,11 @@ static void Attributes(void)
     ULONG ino;
     memcpy(&ino, &basic->FileId128, sizeof(ino));
     Check(ino == 57 && basic->FileId.QuadPart == 57 && basic->VolumeSerialNumber.QuadPart == 323432);
+    Check(basic->LastWriteTime.QuadPart == 133444736001234567LL);
+    volume.Fs.root.birth = 1234567;
+    Check(F2QueryVolume(&volume, FileFsVolumeInformation, output, sizeof(output), &written) == STATUS_SUCCESS);
+    Check(((PFILE_FS_VOLUME_INFORMATION)output)->VolumeCreationTime.QuadPart == 116444736001234567LL);
+    puts("PASS 100 ns file, directory, stat and volume times from 1601 through 9999.");
     fcb.Node.sparse = 1;
     Check(F2QueryFile(&volume, &ccb, &file, FileAttributeTagInformation, output, sizeof(output), &written) ==
           STATUS_SUCCESS);

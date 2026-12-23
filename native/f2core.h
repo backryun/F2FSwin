@@ -71,7 +71,7 @@ typedef int (*F2_HASH)(void *context, uint32_t digest_bytes, const uint8_t *data
 
 typedef struct {
     uint64_t size;
-    int64_t atime, mtime, ctime, birth; /* Unix seconds */
+    int64_t atime, mtime, ctime, birth; /* 100 ns ticks since 1970-01-01 UTC */
     uint32_t ino, block, kind, unsupported;
     uint32_t inline_data, data_start, addresses, links;
     uint32_t compression; /* Parser-private mode. Zero for ordinary files. */

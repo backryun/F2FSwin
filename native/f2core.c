@@ -79,6 +79,7 @@
 #define INODE_ADVICE_VERITY 0x40u
 #define FEATURE_EXTRA_ATTR 0x0008u
 #define FEATURE_INODE_CHECKSUM 0x0020u
+#define FEATURE_INODE_CRTIME 0x0100u
 #define FEATURE_EXTRA_DEPENDENTS (0x0010u | 0x0020u | 0x0040u | 0x0100u | 0x2000u)
 #define FEATURE_FLEX_XATTR 0x0040u
 #define FEATURE_CASEFOLD 0x1000u
@@ -138,10 +139,16 @@ static uint64_t le64(const uint8_t *p)
     return le32(p) | ((uint64_t)le32(p + 4) << 32);
 }
 
-static int64_t timestamp(const uint8_t *p)
+/* Keep a single 64-bit value per timestamp in the directory cache.
+ * F2FS stores floor seconds plus a nonnegative nanosecond fraction,
+ * including before 1970. Preserve the existing 1601..9999 range. */
+static int64_t timestamp(const uint8_t *p, const uint8_t *fraction)
 {
     uint64_t raw = le64(p);
-    return raw <= INT64_MAX ? (int64_t)raw : -1 - (int64_t)(UINT64_MAX - raw);
+    int64_t seconds = raw <= INT64_MAX ? (int64_t)raw : -1 - (int64_t)(UINT64_MAX - raw);
+    if (seconds < -11644473600LL || seconds > 253402300799LL) return 0;
+    uint32_t ns = le32(fraction);
+    return seconds * 10000000LL + (ns < 1000000000u ? ns / 100u : 0);
 }
 
 static uint32_t crc32(uint32_t crc, const uint8_t *p, uint32_t size)
@@ -1143,10 +1150,11 @@ static int parse_inode(F2_VOLUME *v, uint32_t ino, uint32_t address, const uint8
     }
 
     node.ino = ino;
-    node.atime = timestamp(p + 32);
-    node.ctime = timestamp(p + 40);
-    node.mtime = timestamp(p + 48);
-    node.birth = (v->features & 0x100) != 0 && extra >= 24 ? timestamp(p + 372) : node.ctime;
+    node.atime = timestamp(p + 32, p + 56);
+    node.ctime = timestamp(p + 40, p + 60);
+    node.mtime = timestamp(p + 48, p + 64);
+    node.birth = (v->features & FEATURE_INODE_CRTIME) && extra >= 24 ?
+                 timestamp(p + 372, p + 380) : node.ctime;
     *out = node;
     return F2_OK;
 }

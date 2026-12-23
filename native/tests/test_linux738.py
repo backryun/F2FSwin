@@ -29,6 +29,10 @@ def main():
             assert node.size == reference["size"] and volume.digest(node) == reference["sha256"], name
         assert entries["linux738/linux-7.3.8.txt"].ino == 16
         assert entries["linux738/한글 파일.txt"].ino == 15
+        tiny = entries["tiny.txt"]
+        assert (tiny.birth, tiny.atime, tiny.mtime, tiny.ctime) == (
+            17971408549801852, 17971408550221852, 17971408549811852, 17971408549811852)
+        assert entries["linux738"].mtime == 17971499811140000
         node = entries["sparse.bin"]
         assert node.size == sparse["size"]
         for part in sparse["parts"]:

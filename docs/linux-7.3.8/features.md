@@ -18,7 +18,7 @@
 | S06 | 00020 | INODE_CHKSUM | UUID, inode 번호 및 세대를 포함한 inode CRC | 처리. 정상 및 CRC 변조 검증 |
 | S07 | 00040 | FLEXIBLE_INLINE_XATTR | inode별 인라인 xattr 공간 | 처리. 파일 데이터의 경계를 계산하고 인라인·외부 노드의 확장 속성 이름과 값을 읽는다. [Windows EA](../../native/README.md#extended-attributes)로는 `user.*`만 조회 가능 |
 | S08 | 00080 | QUOTA_INO | 할당량을 숨은 inode에 저장 | 허용. 할당량 파일 관리 제외 |
-| S09 | 00100 | INODE_CRTIME | 생성 시각 확장 | 처리. 생성 시각이 없으면 메타데이터 변경 시각으로 대체. 현재 초 단위 |
+| S09 | 00100 | INODE_CRTIME | 생성 시각 확장 | 처리. 생성 시각이 없으면 메타데이터 변경 시각으로 대체. [파일 시각](../../native/README.md#timestamps)은 100 ns 단위로 반환 |
 | S10 | 00200 | LOST_FOUND | 복구용 디렉터리 | 허용. 기존 항목 열거만 가능. 고아 파일 복구 제외 |
 | S11 | 00400 | VERITY | 파일 끝 너머의 Merkle 트리 및 검증 설명자 | 암호화하지 않은 일반 파일의 [서명 없는 v1 형식](../../native/README.md#fs-verity)을 검증한다. [압축 파일](../../tests/fixtures/combined-7.3.8.txt)은 압축을 푼 뒤 검증한다. SHA-256·SHA-512, 선택적 salt, 1 KiB부터 파일시스템 블록 크기까지 2의 거듭제곱 단위의 검증 블록 지원. 루트 해시의 발행자 인증은 미지원 |
 | S12 | 00800 | SB_CHKSUM | 슈퍼블록 CRC | 처리. 정상 복사본을 선택하며 두 사본 손상 시 거부 |

@@ -368,6 +368,19 @@ under Windows case comparison. It rejects an ambiguous request such as
 Windows requests use exact spelling. Wildcard expressions keep Windows
 matching semantics. Encrypted directories remain unsupported.
 
+## Timestamps
+
+Directory entries and file handles report creation, access, write and
+metadata change times in [100 ns units](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/ns-wdm-_file_basic_information).
+The parser truncates fractions smaller than one tick. If the volume or
+inode lacks a creation timestamp, it uses the full metadata change time.
+The root's creation time also supplies the volume creation time.
+
+A nanosecond field of one billion or more is ignored. Dates outside
+1601 through 9999 retain the previous fallback of 1970-01-01 UTC. The
+[guest test](tests/Test-GuestTimes.ps1) compares three files on the
+Linux 7.3.8 image and checks the write time of an NTFS copy.
+
 ## Hard links and symbolic links
 
 Hard links to the same inode share a file ID and share-access checks.
