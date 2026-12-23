@@ -2,6 +2,14 @@
 
 시험 결과의 SHA-256과 수치는 각 절에 명시된 당시 빌드를 기준으로 한다.
 
+## 압축 파일의 디스크 사용량 · 2026년 12월 23일
+
+Driver Verifier 표준 검사를 켜고 [Test-GuestStorage.ps1](Test-GuestStorage.ps1)에서 `GetCompressedFileSizeW`와 `GetFileInformationByHandleEx(FileCompressionInfo)`를 대조했다. 두 API가 반환한 크기는 Linux 이미지의 데이터 블록 수와 일치했다. 4 KiB 볼륨의 `--lz4` 3개와 `--clusters` 15개, 16 KiB 볼륨의 `--wide`와 `--combined` 각각 5개다. 총 28개 파일 모두 논리적 끝에서 마지막 바이트와 EOF를 확인했다.
+
+`--lz4`의 `deep.lz4`는 논리 크기 13 MiB에 데이터 블록 832개(3.25 MiB), `--clusters`의 같은 이름 파일은 26개(104 KiB)였다. `zstd.cmp`는 4,194,441바이트에서 16 KiB 블록 4개를 썼다. fs-verity를 적용한 표본에서도 트리와 설명자는 사용량에서 제외됐다.
+
+이어서 [4 KiB 시험](Test-GuestLz4.ps1)에서 NTFS 복사 20쌍의 SHA-256과 위치 지정 읽기 107회, [16 KiB 시험](Test-GuestWide.ps1)에서 22개 파일의 크기와 SHA-256, 구간 및 EOF 읽기 150회를 확인했다. 시험 VHD 4개 모두 쓰기 0건이었고 분리 후 SHA-256이 원본과 일치했다.
+
 ## 드라이브 문자 없이 Linux 파티션 조회 · 2026년 12월 23일
 
 [New-LinuxGptDisk.py](New-LinuxGptDisk.py)의 기본 디스크와 `--recovery` 디스크를 한 번에 하나씩 연결했다. 두 디스크는 식별자가 같고 ext4 파티션 뒤에 F2FS 파티션이 있다. 각각 [Test-GuestLinuxGpt.ps1](Test-GuestLinuxGpt.ps1)의 기본 모드와 `-Recovery`를 실행했다.

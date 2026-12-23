@@ -9,12 +9,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from make_replay_fixture import LARGE, NEW
 from random_layout import external_hole
 from test_core import (BAD, BLOCK_SIZE as B, CANCELLED, END, IO, OK, UNSUPPORTED,
-                       Image, bind, fixture, opened, u32, walk)
+                       Image, bind, fixture, opened, rewrite_inode, u32, walk)
 
 
-def allocated(vol, node):
-    size = c.c_uint64()
-    assert vol.dll.f2_sparse_size(vol.handle, c.byref(node), c.byref(size), None) == OK
+def allocated(vol, node, *, rc=OK, cancel=None):
+    size = c.c_uint64(0xffffffffffffffff)
+    flag = c.byref(cancel) if cancel is not None else None
+    assert vol.dll.f2_storage_size(vol.handle, c.byref(node), c.byref(size), flag) == rc
+    assert rc == OK or size.value == 0
     return size.value
 
 
@@ -160,6 +162,61 @@ def protected(dll):
     print("PASS verified and compressed streams retain complete logical coverage.")
 
 
+def compressed(dll):
+    # Walk raw inode slots independently. The wide images also store
+    # fs-verity trees beyond the end of the data being measured.
+    for stem, block in (("wide", 16384), ("combined", 16384), ("cluster", B), ("lz4", B)):
+        raw = fixture(stem + "-7.3.8")
+        with opened(dll, Image(raw, batch=True)) as vol:
+            entries = dict(walk(vol, vol.inode(3)))
+            dll.workspace_limit(vol.handle, 0)
+            for name, node in entries.items():
+                if not node.cluster_pages:
+                    continue
+                pages = (node.size + block - 1) // block
+                if pages > node.addresses:
+                    counts = {("lz4", "deep.lz4"): 832, ("cluster", "deep.lz4"): 26,
+                              ("cluster", "lz4-8.cmp"): 557, ("cluster", "zstd-8.cmp"): 553}
+                    assert allocated(vol, node) == counts[stem, name] * B
+                    continue
+                start = node.block * block + node.data_start
+                slots = struct.unpack_from(f"<{pages}I", raw, start)
+                payload = {p for p in slots if 0 < p < 0xfffffffe}
+                assert payload and len(payload) < pages
+                vol.image.failed.update(p * (block // B) for p in payload)
+                assert allocated(vol, node) == block * len(payload)
+                assert ranges(vol, node) == [(0, node.size)]
+                allocated(vol, node, cancel=c.c_uint8(1), rc=CANCELLED)
+            assert dll.workspace_bytes(vol.handle) == 0
+    with opened(dll, Image(fixture("combined4k-7.3.8"))) as vol:
+        node = dict(walk(vol, vol.inode(3)))["deep.cmp"]
+        assert node.verity and allocated(vol, node) == 257 * B
+    print("PASS compressed storage on 4 and 16 KiB blocks, mixed clusters, indirect nodes and verity metadata.")
+
+    # Corrupt only the LZ4 fixture, independently of the loop order.
+    raw = fixture("lz4-7.3.8")
+    with opened(dll, Image(raw)) as vol:
+        entries = dict(walk(vol, vol.inode(3)))
+    mixed = entries["mixed.lz4"]
+    for index, address, expected in (
+            (1, 0, BAD), (9, 0, BAD), (10, 0xfffffffe, BAD),
+            (13, u32(raw, mixed.block * B + mixed.data_start + 4), BAD),
+            (2, 0, OK), (4, 0, OK)):
+        image = Image(raw)
+        rewrite_inode(image, mixed, lambda p: struct.pack_into("<I", p, mixed.data_start + 4 * index, address))
+        with opened(dll, image) as vol:
+            size = allocated(vol, vol.inode(mixed.ino), rc=expected)
+            if expected == OK:
+                assert size == (10 if index == 4 else 11) * B
+    # EOF in the first logical page of a three-block packed payload.
+    image = Image(raw)
+    rewrite_inode(image, mixed, lambda p: struct.pack_into("<Q", p, 16, 12 * B + 1))
+    with opened(dll, image) as vol:
+        assert allocated(vol, vol.inode(mixed.ino)) == 10 * B
+        allocated(vol, entries["tiny.txt"], rc=UNSUPPORTED)
+    print("PASS packed holes, reservations, slot ownership, malformed clusters and partial logical EOF.")
+
+
 if __name__ == "__main__":
     lib = c.CDLL(str(Path(sys.argv[1]).resolve()))
     bind(lib)
@@ -169,3 +226,4 @@ if __name__ == "__main__":
     thresholds(lib)
     replay(lib)
     protected(lib)
+    compressed(lib)

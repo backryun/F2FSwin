@@ -1752,6 +1752,27 @@ static int read_packed(F2_VOLUME *v, uint8_t *out, uint32_t count, const volatil
     return F2_OK;
 }
 
+/* The first slot is a compression marker. The remaining slots contain
+ * a nonempty run of payload blocks followed by optional reservations.
+ * Size queries and reads must agree even when reservations are released. */
+static int map_packed(F2_VOLUME *v, const F2_NODE *node, uint8_t version, F2_PATH_NODE cached[3],
+    uint64_t first, const volatile uint8_t *cancel, uint32_t *count)
+{
+    uint32_t blocks = 0;
+    for (uint32_t i = 1; i < node->cluster_pages; ++i) {
+        if (cancel && *cancel) return F2_CANCELLED;
+        uint32_t address;
+        int status = address_for_page(v, node, version, cached, first + i, &address);
+        if (status != F2_OK) return status;
+        if (!address) continue;
+        if (blocks != i - 1u) return F2_BAD;
+        v->data_blocks[blocks++] = address;
+    }
+    if (!blocks) return F2_BAD;
+    *count = blocks;
+    return F2_OK;
+}
+
 /* Cache a complete decode only. A verity reader must still authenticate
  * the logical bytes before returning them, including on a cache hit. */
 static int read_cluster(F2_VOLUME *v, const F2_NODE *node, uint8_t version, F2_PATH_NODE cached[3],
@@ -1772,22 +1793,9 @@ static int read_cluster(F2_VOLUME *v, const F2_NODE *node, uint8_t version, F2_P
         *decoded = v->previous;
         return F2_OK;
     }
-    uint32_t count = 0;
-    for (uint32_t i = 1; i < pages; ++i) {
-        if (cancel && *cancel)
-            return F2_CANCELLED;
-        uint32_t address;
-        int status = address_for_page(v, node, version, cached, first + i, &address);
-        if (status != F2_OK)
-            return status;
-        if (!address)
-            continue; /* Trailing reserved slots or released reservations. */
-        if (count != i - 1u)
-            return F2_BAD;
-        v->data_blocks[count++] = address;
-    }
-    if (!count)
-        return F2_BAD;
+    uint32_t count;
+    int status = map_packed(v, node, version, cached, first, cancel, &count);
+    if (status != F2_OK) return status;
 
     /* No on-disk compressed length participates in the allocation. Charge
      * only the occupied input blocks, output cluster and optional decoder. */
@@ -1820,7 +1828,7 @@ static int read_cluster(F2_VOLUME *v, const F2_NODE *node, uint8_t version, F2_P
     if (!packed)
         return F2_NO_MEMORY;
     uint8_t *plain = packed + input_size;
-    int status = read_packed(v, packed, count, cancel);
+    status = read_packed(v, packed, count, cancel);
     if (status != F2_OK) return status;
     if (cancel && *cancel)
         return F2_CANCELLED;
@@ -1915,7 +1923,7 @@ static int walk_ranges(F2_VOLUME *v, const F2_NODE *node, uint64_t offset, uint6
     if (!length || offset >= node->size) return F2_OK;
     if (length > node->size - offset) length = node->size - offset;
     uint64_t end = offset + length;
-    if (node->inline_data || node->cluster_pages || node->verity) {
+    if (!storage && (node->inline_data || node->cluster_pages || node->verity)) {
         F2_RANGE range = {offset, length};
         if (!capacity) return F2_END;
         memcpy(out, &range, sizeof(range));
@@ -1936,6 +1944,14 @@ static int walk_ranges(F2_VOLUME *v, const F2_NODE *node, uint64_t offset, uint6
         uint32_t block;
         status = map_page(v, node, version, path, page, &block, &span);
         if (status != F2_OK) return status;
+        if (storage && block == COMPRESS_ADDR) {
+            uint32_t packed;
+            status = map_packed(v, node, version, path, page, cancel, &packed);
+            if (status != F2_OK) return status;
+            bytes += (uint64_t)packed * v->block_size;
+            offset = (page + node->cluster_pages) * v->block_size;
+            continue;
+        }
         uint64_t next = (page + span) * v->block_size;
         if (next > end) next = end;
         if (storage) {
@@ -1971,11 +1987,11 @@ int f2_ranges(F2_VOLUME *v, const F2_NODE *node, uint64_t offset, uint64_t lengt
     return walk_ranges(v, node, offset, length, out, capacity, used, NULL, cancel);
 }
 
-int f2_sparse_size(F2_VOLUME *v, const F2_NODE *node, uint64_t *bytes, const volatile uint8_t *cancel)
+int f2_storage_size(F2_VOLUME *v, const F2_NODE *node, uint64_t *bytes, const volatile uint8_t *cancel)
 {
     uint32_t ignored;
     *bytes = 0;
-    if (!node->sparse || node->inline_data || node->cluster_pages || node->verity)
+    if (node->inline_data || (!node->cluster_pages && (!node->sparse || node->verity)))
         return F2_UNSUPPORTED;
     return walk_ranges(v, node, 0, node->size, NULL, 0, &ignored, bytes, cancel);
 }

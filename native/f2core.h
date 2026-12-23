@@ -201,8 +201,9 @@ typedef struct {
 } F2_RANGE;
 int f2_ranges(F2_VOLUME *v, const F2_NODE *node, uint64_t offset, uint64_t length,
               void *out, uint32_t capacity, uint32_t *used, const volatile uint8_t *cancel);
-/* Count block-rounded storage of ordinary sparse data, excluding metadata. */
-int f2_sparse_size(F2_VOLUME *v, const F2_NODE *node, uint64_t *bytes, const volatile uint8_t *cancel);
+/* Count data blocks for sparse or compressed files. Stop at logical EOF,
+ * excluding address nodes and fs-verity metadata. No payload I/O. */
+int f2_storage_size(F2_VOLUME *v, const F2_NODE *node, uint64_t *bytes, const volatile uint8_t *cancel);
 /* The optional byte belongs to the caller for this synchronous call only.
  * Discard the entire output on failure, including cancellation. */
 int f2_read_cancellable(F2_VOLUME *v, const F2_NODE *node, uint64_t offset, uint8_t *out,

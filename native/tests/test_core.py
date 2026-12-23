@@ -94,8 +94,8 @@ def bind(dll):
     dll.f2_ranges.argtypes = [c.c_void_p, c.POINTER(Node), c.c_uint64, c.c_uint64, c.c_void_p,
                               c.c_uint32, c.POINTER(c.c_uint32), c.POINTER(c.c_uint8)]
     dll.f2_ranges.restype = c.c_int
-    dll.f2_sparse_size.argtypes = [c.c_void_p, c.POINTER(Node), c.POINTER(c.c_uint64), c.POINTER(c.c_uint8)]
-    dll.f2_sparse_size.restype = c.c_int
+    dll.f2_storage_size.argtypes = [c.c_void_p, c.POINTER(Node), c.POINTER(c.c_uint64), c.POINTER(c.c_uint8)]
+    dll.f2_storage_size.restype = c.c_int
     dll.f2_read.argtypes = [
         c.c_void_p, c.POINTER(Node), c.c_uint64, c.POINTER(c.c_uint8), c.c_uint32,
         c.POINTER(c.c_uint32),

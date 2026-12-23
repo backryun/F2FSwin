@@ -645,6 +645,19 @@ driver cannot create holes or modify the source. See the
 
 ## Compressed files
 
+To measure data storage, call [GetCompressedFileSizeW](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getcompressedfilesizew)
+or request `FileCompressionInfo` on a file handle. F2FSwin walks the
+addresses through logical EOF and counts each occupied filesystem block
+in a compressed cluster or plain run. It skips holes, reservations,
+compression markers, address nodes and fs-verity metadata. This query
+does not decompress or authenticate file contents. Opening a protected
+file still checks its descriptor, and reads still verify the data.
+
+These sizes apply to the F2FS data stream. The driver reports
+`COMPRESSION_FORMAT_NONE` because the Linux codecs have no Windows
+compression format code. The logical file length and the allocation
+bound used for memory mapping stay unchanged.
+
 An F2FS file can mix compressed clusters, ordinary data blocks and holes.
 The parser handles clusters of 4, 8, 16, 32, 64, 128 or 256 filesystem
 blocks. The largest cluster is 1 MiB on a 4 KiB volume and 4 MiB on

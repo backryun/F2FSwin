@@ -448,10 +448,10 @@ static NTSTATUS VolumeRequest(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp,
         /* GetCompressedFileSize asks for occupied blocks. Keep the stream
          * header's allocation bound large enough for mapped reads at EOF. */
         if (sp->Parameters.QueryFile.FileInformationClass == FileCompressionInformation &&
-            !c->Volume && c->Fcb->Node.sparse) {
+            !c->Volume && (c->Fcb->Node.sparse || c->Fcb->Node.cluster_pages)) {
             if (out->Length < sizeof(FILE_COMPRESSION_INFORMATION)) return STATUS_INFO_LENGTH_MISMATCH;
             uint64_t bytes;
-            int rc = f2_sparse_size(&v->Fs, &c->Fcb->Node, &bytes, &irp->Cancel);
+            int rc = f2_storage_size(&v->Fs, &c->Fcb->Node, &bytes, &irp->Cancel);
             if (rc != F2_OK) return F2Status(v, rc);
             PFILE_COMPRESSION_INFORMATION info = out->Data;
             RtlZeroMemory(info, sizeof(*info));
