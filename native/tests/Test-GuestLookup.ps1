@@ -53,6 +53,30 @@ namespace F2FSwinTests
             if (File.ReadAllText(path) != expected + "\n") throw new IOException(path);
         }
 
+        private static void SingleLink(string dir)
+        {
+            // A new volume has no ID index. Use the last enumerated single-link
+            // file to make a full tree walk visible in the initial timing.
+            string path = Directory.EnumerateFiles(dir, "document-*.txt").Last();
+            string name = Path.GetFileName(path);
+            using (FileStream stream = File.OpenRead(path))
+            {
+                var handle = stream.SafeFileHandle;
+                byte[] data = new byte[512];
+                IoStatus io;
+                Stopwatch timer = Stopwatch.StartNew();
+                int status = NtQueryInformationFile(handle, out io, data, (uint)data.Length, 46);
+                timer.Stop();
+                if (status != 0 || BitConverter.ToInt32(data, 4) != 1 ||
+                    io.Information.ToInt64() != BitConverter.ToInt32(data, 0) ||
+                    BitConverter.ToInt32(data, 8) != 0 || BitConverter.ToInt64(data, 16) != 4 ||
+                    BitConverter.ToInt32(data, 24) != name.Length ||
+                    Encoding.Unicode.GetString(data, 28, name.Length * 2) != name)
+                    throw new IOException("Single link " + status.ToString("X8"));
+                Console.WriteLine("PASS single link {0} {1:F3} ms", name, timer.Elapsed.TotalMilliseconds);
+            }
+        }
+
         private static void Links(SafeFileHandle file)
         {
             byte[] data = new byte[512];
@@ -93,6 +117,7 @@ namespace F2FSwinTests
         public static void Run(string root)
         {
             string dir = root + @"many\";
+            SingleLink(dir);
             ReadName(dir + "document-10000.txt", "10000");
             Stopwatch sw = Stopwatch.StartNew();
             for (int i = 0; i < 64; ++i)

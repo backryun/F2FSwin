@@ -36,6 +36,7 @@ typedef struct _F2_CCB {
     BOOLEAN FirstQuery;
     UCHAR UnusedBatches;
     ULONG OpenId; /* mount-local trace identifier, never a pointer */
+    ULONG ParentIno; /* Final validated directory lookup, zero if unknown. */
     UNICODE_STRING Name; /* owned full path with leading slash; empty for raw volume */
     UNICODE_STRING LinkTarget; /* verified volume path on a no-follow handle */
     NTSTATUS LinkError;
@@ -122,7 +123,7 @@ BOOLEAN F2EmptyEa(F2_VCB *v, const F2_NODE *node);
 const F2_DIRECT *F2ListedBlocks(F2_VCB *v, const F2_NODE *node, ULONG irpFlags, ULONG fileFlags);
 BOOLEAN F2TryInlineRead(F2_VCB *v, const F2_NODE *node, uint64_t offset, PUCHAR out,
                         uint32_t length, uint32_t *done, ULONG irpFlags, ULONG fileFlags);
-NTSTATUS F2QueryLinks(F2_VCB *v, const F2_NODE *node, BOOLEAN full, PVOID buffer, ULONG size, PULONG_PTR written);
+NTSTATUS F2QueryLinks(F2_VCB *v, const F2_CCB *ccb, BOOLEAN full, PVOID buffer, ULONG size, PULONG_PTR written);
 NTSTATUS F2LinkDirectory(F2_VCB *v, const F2_CCB *parent, const F2_NODE *link, BOOLEAN *directory);
 NTSTATUS F2NameKey(const F2_VCB *v, PCUNICODE_STRING name, F2_NAME_KEY *key);
 BOOLEAN F2MatchesKey(const F2_NAME_KEY *key, PCUNICODE_STRING name);

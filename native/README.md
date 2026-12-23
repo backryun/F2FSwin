@@ -444,6 +444,13 @@ Each handle has its own file position. On the [links fixture](../tests/fixtures/
 and `FileHardLinkFullIdInformation`. Windows can open a parent by ID to
 construct the volume-relative paths.
 
+For a file with a single name, the driver can return the validated
+parent directory ID and final component recorded when the handle was
+opened. This includes the actual spelling of a case-insensitive match.
+It avoids building a volume index for that query. If the final component
+was a followed symlink or no parent was recorded, the driver falls back
+to the ordinary enumeration.
+
 The [lookup](hardlink.c) walks directories from the mounted root without
 following symbolic links. File IDs are inode numbers zero-extended to 64
 or 128 bits. Opening a regular file by ID selects the first reachable name.

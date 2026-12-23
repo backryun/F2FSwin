@@ -947,15 +947,19 @@ static void HardLinks(void)
 static void Indexes(void)
 {
     F2_NODE node;
+    F2_FCB target = {0};
+    F2_CCB link = {0};
+    link.Fcb = &target;
     F2_CCB resolved = {0};
     ULONG id[2] = {LINK_SUB};
     UNICODE_STRING binary = {sizeof(id), sizeof(id), (PWCHAR)id};
     Check(F2OpenId(&volume, &binary, &resolved, &node) == STATUS_SUCCESS && node.ino == LINK_SUB);
     ReleasePath(&resolved);
     Check(f2_inode(&volume.Fs, LINK_DATA, &node) == F2_OK);
-    Check(F2QueryLinks(&volume, &node, FALSE, output, 128, &written) == STATUS_SUCCESS && written == 128);
+    target.Node = node;
+    Check(F2QueryLinks(&volume, &link, FALSE, output, 128, &written) == STATUS_SUCCESS && written == 128);
     ULONG calls = nextCalls;
-    Check(F2QueryLinks(&volume, &node, FALSE, output, 128, &written) == STATUS_SUCCESS && nextCalls == calls);
+    Check(F2QueryLinks(&volume, &link, FALSE, output, 128, &written) == STATUS_SUCCESS && nextCalls == calls);
     id[0] = LINK_DATA;
     Check(F2OpenId(&volume, &binary, &resolved, &node) == STATUS_SUCCESS && nextCalls == calls);
     CheckName(L"\\Data.bin", resolved.Name.Buffer, resolved.Name.Length);
@@ -977,7 +981,8 @@ static void Indexes(void)
     Check(F2OpenId(&volume, &binary, &resolved, &node) == STATUS_SUCCESS && nextCalls == calls);
     CheckName(L"\\n00066903", resolved.Name.Buffer, resolved.Name.Length);
     ReleasePath(&resolved);
-    Check(F2QueryLinks(&volume, &node, FALSE, output, 128, &written) == STATUS_SUCCESS && nextCalls == calls);
+    target.Node = node;
+    Check(F2QueryLinks(&volume, &link, FALSE, output, 128, &written) == STATUS_SUCCESS && nextCalls == calls);
     F2DropLinkIndex(&volume);
     syntheticCount = 262145;
     id[0] = 263143;
@@ -1258,6 +1263,53 @@ static void LargeListing(void)
     puts("PASS large listings, partial scans, filters, retries, cache collisions and release.");
 }
 
+static void SingleLinks(void)
+{
+    F2_CCB handle;
+    F2_FCB target = {0};
+    F2_NODE *node = &target.Node;
+    Check(!volume.LinkIndex);
+    Check(ResolvePath(L"\\directory\\child::$DATA", NULL, 0, 0, &handle, node) == STATUS_SUCCESS);
+    handle.Fcb = &target;
+    Check(handle.ParentIno == LINK_NESTED && node->links == 1 && handle.ThroughLink);
+    ULONG calls = nextCalls;
+    for (ULONG size = 8; size <= 41; ++size) {
+        memset(output, 0xaa, sizeof(output));
+        NTSTATUS status = F2QueryFile(&volume, &handle, &file, FileHardLinkInformation,
+                                      output, size, &written);
+        PFILE_LINKS_INFORMATION info = (PFILE_LINKS_INFORMATION)output;
+        Check(status == (size < 40 ? STATUS_BUFFER_OVERFLOW : STATUS_SUCCESS));
+        Check(info->BytesNeeded == 40 && info->EntriesReturned == (size >= 40 ? 1u : 0u));
+        Check(written == (size < 40 ? 8u : 40u) && output[written] == 0xaa);
+        if (size >= 40) {
+            Check(!info->Entry.NextEntryOffset && info->Entry.ParentFileId == LINK_NESTED);
+            CheckName(L"Child", info->Entry.FileName, info->Entry.FileNameLength * sizeof(WCHAR));
+        }
+    }
+    Check(F2QueryFile(&volume, &handle, &file, FileHardLinkFullIdInformation, output,
+                      sizeof(output), &written) == STATUS_SUCCESS);
+    PFILE_LINKS_FULL_ID_INFORMATION full = (PFILE_LINKS_FULL_ID_INFORMATION)output;
+    ULONG id[4] = {LINK_NESTED};
+    Check(full->EntriesReturned == 1 && !memcmp(&full->Entry.ParentFileId, id, sizeof(id)));
+    CheckName(L"Child", full->Entry.FileName, full->Entry.FileNameLength * sizeof(WCHAR));
+    Check(!volume.LinkIndex && nextCalls == calls);
+    ReleasePath(&handle);
+
+    Check(ResolvePath(L"\\dangling", NULL, 0, FILE_OPEN_REPARSE_POINT, &handle, node) == STATUS_SUCCESS);
+    handle.Fcb = &target;
+    Check(handle.ParentIno == LINK_ROOT);
+    Check(F2QueryLinks(&volume, &handle, FALSE, output, sizeof(output), &written) == STATUS_SUCCESS);
+    PFILE_LINKS_INFORMATION link = (PFILE_LINKS_INFORMATION)output;
+    Check(link->EntriesReturned == 1 && link->Entry.ParentFileId == LINK_ROOT && !volume.LinkIndex);
+    CheckName(L"dangling", link->Entry.FileName, link->Entry.FileNameLength * sizeof(WCHAR));
+    ReleasePath(&handle);
+    Check(ResolvePath(L"\\chain", NULL, 0, 0, &handle, node) == STATUS_SUCCESS);
+    Check(!handle.ParentIno);
+    ReleasePath(&handle);
+    Check(!allocations);
+    puts("PASS single-link parent IDs and short buffers without a namespace walk.");
+}
+
 static void SiblingOpens(void)
 {
     F2_CCB resolved;
@@ -1283,6 +1335,7 @@ static void SiblingOpens(void)
     ULONG calls = nextCalls, reads = inodeCalls;
     Check(ResolvePath(L"\\Sub\\Nested\\child", NULL, 0, 0, &resolved, &node) == STATUS_SUCCESS);
     CheckName(path, resolved.Name.Buffer, resolved.Name.Length);
+    Check(resolved.ParentIno == LINK_NESTED);
     Check(!resolved.ThroughLink && node.ino == LINK_CHILD && nextCalls == calls && inodeCalls == reads + 1);
     ReleasePath(&resolved);
     failInode = 1;
@@ -1319,6 +1372,7 @@ static void Paths(void)
     Check(f2_inode(&volume.Fs, LINK_ROOT, &volume.Fs.root) == F2_OK);
     volume.Vpb = &testVpb;
     HardLinks();
+    SingleLinks();
     Indexes();
     LargeListing();
     SiblingOpens();

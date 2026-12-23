@@ -455,6 +455,7 @@ NTSTATUS F2Resolve(F2_VCB *v, PIO_STACK_LOCATION sp, F2_CCB *c, F2_NODE *node)
             parent->Fcb->Node.kind != F2_DIR)) return STATUS_OBJECT_PATH_INVALID;
         base = parent->Name.Length;
         c->ThroughLink = parent->ThroughLink;
+        if (!supplied.Length) c->ParentIno = parent->ParentIno;
         if (supplied.Length && base > sizeof(WCHAR)) slash = sizeof(WCHAR);
     } else if (supplied.Length && supplied.Buffer[0] != L'\\') {
         return STATUS_OBJECT_PATH_SYNTAX_BAD;
@@ -513,6 +514,7 @@ NTSTATUS F2Resolve(F2_VCB *v, PIO_STACK_LOCATION sp, F2_CCB *c, F2_NODE *node)
         pos = start + spelling.Length / sizeof(WCHAR);
         n = c->Name.Length / sizeof(WCHAR);
         if (node->kind != F2_SYMLINK) {
+            if (pos == n) c->ParentIno = directory.ino;
             ++pos;
             /* Child can replace the index. Never retain an alias, a path
              * rewritten by case folding, or a path reached through a link. */
@@ -537,6 +539,7 @@ NTSTATUS F2Resolve(F2_VCB *v, PIO_STACK_LOCATION sp, F2_CCB *c, F2_NODE *node)
                         &resolved, full + next, n - next, &pos);
         if (noFollow) {
             if (!NT_SUCCESS(status) && !Unresolved(status)) return status;
+            c->ParentIno = directory.ino;
             if (TargetReadError(status)) c->LinkError = status;
             c->LinkDirectory = NT_SUCCESS(status) && target.kind == F2_DIR;
             c->LinkTarget = resolved;

@@ -271,8 +271,9 @@ NTSTATUS F2OpenId(F2_VCB *v, PCUNICODE_STRING id, F2_CCB *c, F2_NODE *node)
     return LookupId(v, parts[0], NULL, c, node);
 }
 
-NTSTATUS F2QueryLinks(F2_VCB *v, const F2_NODE *node, BOOLEAN full, PVOID buffer, ULONG size, PULONG_PTR written)
+NTSTATUS F2QueryLinks(F2_VCB *v, const F2_CCB *ccb, BOOLEAN full, PVOID buffer, ULONG size, PULONG_PTR written)
 {
+    const F2_NODE *node = &ccb->Fcb->Node;
     LINKS out = {0};
     if (size < (ULONG)FIELD_OFFSET(FILE_LINKS_INFORMATION, Entry)) return STATUS_INFO_LENGTH_MISMATCH;
     if (!node->links || node->unsupported) return STATUS_NOT_SUPPORTED;
@@ -281,8 +282,20 @@ NTSTATUS F2QueryLinks(F2_VCB *v, const F2_NODE *node, BOOLEAN full, PVOID buffer
     out.Used = out.Needed = FIELD_OFFSET(FILE_LINKS_INFORMATION, Entry);
     out.Full = full;
     out.Remaining = node->kind == F2_DIR ? 1 : node->links;
-    NTSTATUS status = LookupId(v, node->ino, &out, NULL, NULL);
-    if (!NT_SUCCESS(status)) return status;
+    /* A single name proved by path resolution needs no volume-wide walk.
+     * Do not trust i_pino or reconstruct the parent of a followed symlink. */
+    if (ccb->ParentIno && node->links == 1 && node->kind != F2_DIR) {
+        UNICODE_STRING name = ccb->Name;
+        ULONG end = name.Length / sizeof(WCHAR), start = end;
+        while (start && name.Buffer[start - 1] != L'\\') --start;
+        if (!start || start == end) return STATUS_FILE_CORRUPT_ERROR;
+        name.Buffer += start;
+        name.Length = name.MaximumLength = (USHORT)((end - start) * sizeof(WCHAR));
+        AppendLink(&out, ccb->ParentIno, &name);
+    } else {
+        NTSTATUS status = LookupId(v, node->ino, &out, NULL, NULL);
+        if (!NT_SUCCESS(status)) return status;
+    }
     PFILE_LINKS_INFORMATION header = buffer;
     header->BytesNeeded = out.Needed;
     header->EntriesReturned = out.Returned;

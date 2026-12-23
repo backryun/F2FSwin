@@ -301,7 +301,7 @@ F2QueryFile(F2_VCB *v, F2_CCB *ccb, PFILE_OBJECT file, FILE_INFORMATION_CLASS ty
     case FileHardLinkInformation:
     case FileHardLinkFullIdInformation:
         if (ccb->Volume) return STATUS_INVALID_PARAMETER;
-        return F2QueryLinks(v, node, type == FileHardLinkFullIdInformation, buffer, size, written);
+        return F2QueryLinks(v, ccb, type == FileHardLinkFullIdInformation, buffer, size, written);
     case FileNameInformation:
     case FileNormalizedNameInformation: {
         F2_TAIL(FILE_NAME_INFORMATION, out, FileName);
