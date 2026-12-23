@@ -643,6 +643,9 @@ static int parse_checkpoint(F2_VOLUME *v, uint32_t address, unsigned slot)
 {
     const uint8_t *head = v->scratch[slot];
     uint32_t flags = le32(head + CP_FLAGS);
+    uint64_t users = le64(head + 8), valid = le64(head + 16);
+    if (!valid || valid > users || users > v->main_end - v->main_blk)
+        return F2_BAD;
     if ((flags & CP_INVALID) || ((flags & CP_ORPHANS) && (flags & CP_UNMOUNT)) ||
         ((v->features & FEATURE_RO) && !(flags & CP_UNMOUNT)))
         return F2_BAD;
@@ -727,6 +730,7 @@ static int parse_checkpoint(F2_VOLUME *v, uint32_t address, unsigned slot)
         return status;
 
     v->checkpoint_block = address;
+    v->free_blocks = users - valid;
     v->cp_flags = flags;
     v->cp_version = le64(head);
     v->summary_start = address + summary;
@@ -1404,12 +1408,11 @@ static int ro_free_cursor(const uint8_t *entry, uint32_t next, uint8_t alloc)
 static int check_ro_allocation(F2_VOLUME *v, const uint8_t *head)
 {
     uint32_t segments = main_segments(v);
-    uint64_t users = le64(head + 8), valid = le64(head + 16);
+    uint64_t valid = le64(head + 16);
     RO_MAP map = {0};
     map.nodes_left = le32(head + 144);
     map.inodes_left = le32(head + 148);
-    if (!map.inodes_left || map.inodes_left > map.nodes_left || map.nodes_left > valid ||
-        valid > users || users > v->main_end - v->main_blk)
+    if (!map.inodes_left || map.inodes_left > map.nodes_left || map.nodes_left > valid)
         return F2_BAD;
     if (segments > RO_MAP_LIMIT / SIT_MAP_BYTES)
         return F2_UNSUPPORTED;

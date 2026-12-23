@@ -83,6 +83,8 @@ def bind(dll):
     dll.delete_volume.restype = None
     dll.inspect_volume.argtypes = [c.c_void_p, c.POINTER(c.c_uint64), c.POINTER(c.c_uint16)]
     dll.inspect_volume.restype = None
+    dll.free_blocks.argtypes = [c.c_void_p]
+    dll.free_blocks.restype = c.c_uint64
     for object_type, exported in [(Node, dll.node_size), (Entry, dll.entry_size)]:
         exported.argtypes = []
         exported.restype = c.c_uint32
@@ -335,6 +337,32 @@ def sit_without_block(record, bit):
     encoded = struct.unpack_from("<H", updated)[0]
     struct.pack_into("<H", updated, 0, encoded - 1)
     return bytes(updated)
+
+
+def test_free_blocks(dll):
+    for name, free in (("linux-7.3.8", 21999), ("wide-7.3.8", 4215),
+                       ("recovery-7.3.8", 22009), ("remount-7.3.8", 22010)):
+        with opened(dll, Image(fixture(name))) as vol:
+            assert dll.free_blocks(vol.handle) == free
+    data = fixture("sample")
+    address, original = checkpoint(data)
+    users, valid = struct.unpack_from("<QQ", original, 8)
+    for budget, used in ((0, 0), (users, 0), (valid-1, valid), (28673, valid),
+                         (1 << 32, valid), (users, (1 << 64) - 1)):
+        image = Image(data)
+        head = original.copy()
+        struct.pack_into("<QQ", head, 8, budget, used)
+        rewrite_checkpoint(image, address, head)
+        with opened(dll, image, BAD):
+            pass
+    for used in (users, users - 1, valid):
+        image = Image(data)
+        head = original.copy()
+        struct.pack_into("<Q", head, 16, used)
+        rewrite_checkpoint(image, address, head)
+        with opened(dll, image) as vol:
+            assert dll.free_blocks(vol.handle) == users - used
+    print("PASS free block counts on clean and recovered 4/16 KiB volumes, full and invalid checkpoints.")
 
 
 def test_checkpoint_layouts(dll, data):
@@ -1167,6 +1195,7 @@ def test_errors(dll, data, root_block, info):
 def main():
     dll = c.CDLL(str(Path(sys.argv[1]).resolve()))
     bind(dll)
+    test_free_blocks(dll)
     test_baseline(dll)
     test_errors(dll, *test_modern(dll))
     test_journal(dll)

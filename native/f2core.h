@@ -114,6 +114,7 @@ typedef struct {
     F2_DECODE_ZSTD decode_zstd;
     void *context;
     uint64_t bytes, cp_version, main_end;
+    uint64_t free_blocks; /* Last committed user block budget less valid blocks. */
     uint32_t features, cp_flags, journal_count, serial, block_size;
     uint16_t label[32]; /* NUL-terminated or 32 code units */
     uint16_t encoding_flags;

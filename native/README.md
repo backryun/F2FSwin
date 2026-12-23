@@ -18,6 +18,21 @@ and 4096 physical bytes per sector. A 16 KiB F2FS allocation unit therefore
 contains 32 logical sectors on 512e and four on 4Kn. The lower read path
 uses page-aligned buffers and transfers multiples of 4096 bytes in both cases.
 
+## Volume space
+
+The three Windows volume size queries use the F2FS block size as the
+allocation unit. The total starts at segment zero, excluding the
+superblock copies and alignment padding. Free space is `user_block_count`
+minus `valid_block_count` in the selected [checkpoint](../docs/linux-7.3.8/disk.md).
+The remaining space includes file data, metadata and reserved blocks.
+The driver rejects impossible counters before exposing the volume.
+
+On an unclean volume these numbers describe the checkpoint, even when
+read-only recovery makes newer files visible. The driver applies no Linux
+per-user quotas or mount-time reservations. Caller and volume free space
+are identical. The volume remains write-protected regardless of the
+amount of free space.
+
 ## Linux GPT partitions
 
 Windows can expose a Linux filesystem data partition

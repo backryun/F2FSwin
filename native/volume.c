@@ -684,6 +684,7 @@ NTSTATUS F2Verify(F2_VCB *v, PVPB vpb)
         } else if (rc != F2_OK || capacity != v->Capacity ||
             !RtlEqualMemory(check->uuid, v->Fs.uuid, sizeof(check->uuid)) ||
             check->bytes != v->Fs.bytes || check->block_size != v->Fs.block_size ||
+            check->cp != v->Fs.cp || check->free_blocks != v->Fs.free_blocks ||
             check->cp_version != v->Fs.cp_version || check->cp_flags != v->Fs.cp_flags ||
             !f2_same_recovery(check, &v->Fs) ||
             check->root.block != v->Fs.root.block || check->features != v->Fs.features ||

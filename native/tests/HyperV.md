@@ -2,6 +2,21 @@
 
 시험 결과의 SHA-256과 수치는 각 절에 명시된 당시 빌드를 기준으로 한다.
 
+## 볼륨의 전체 공간과 여유 공간 · 2026년 12월 23일
+
+Windows 11 게스트에서 Driver Verifier 표준 검사를 켜고 [Test-GuestSpace.ps1](Test-GuestSpace.ps1)을 실행했다. `GetDiskFreeSpaceW`, `GetDiskFreeSpaceExW`, `GetDiskSpaceInformation`과 .NET `DriveInfo`가 다음 값과 모두 일치했다. 각 볼륨의 파티션은 읽기 전용이었다.
+
+| 표본 | 블록 크기 | 여유 블록 | 전체 블록 |
+| --- | ---: | ---: | ---: |
+| Standard | 4 KiB | 21,999 | 32,256 |
+| Wide | 16 KiB | 4,215 | 15,872 |
+| Recovery | 4 KiB | 22,009 | 32,256 |
+| Remount | 4 KiB | 22,010 | 32,256 |
+| ReadonlyLayout | 4 KiB | 27,126 | 32,766 |
+| PackedSsa | 16 KiB | 2,935 | 15,872 |
+
+전체 블록 수는 첫 세그먼트 이전 영역을 제외했다. Recovery와 Remount의 여유 공간은 마지막 체크포인트 기준이다. 시스템 이벤트 41·1001·6008은 0건이었다.
+
 ## 파일 구간 잠금 · 2026년 12월 23일
 
 Windows 11 게스트에서 `f2fswin.sys`에 Driver Verifier 표준 검사를 적용하고 [Test-GuestLocks.ps1](Test-GuestLocks.ps1)을 실행했다. `--links` 사본에서 `data.bin`, 두 하드링크와 심볼릭 링크 `rel`을 열었다. 배타 잠금 소유자의 읽기와 잠금 구간 밖의 읽기는 성공했다. 다른 핸들이 한 바이트라도 겹치게 읽으면 Win32 오류 33을 받았다. 별도 PowerShell 프로세스에서도 같은 결과였다. 공유 잠금, 범위를 넘는 잠금, 소유자 핸들 종료와 읽기 전용 메모리 매핑을 확인했다.

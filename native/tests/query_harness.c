@@ -533,6 +533,8 @@ static void Sectors(void)
         for (ULONG block = F2_BLOCK; block <= F2_MAX_BLOCK; block *= 4) {
             volume.Fs.block_size = block;
             volume.Fs.bytes = 256u << 20;
+            volume.Fs.cp = 512;
+            volume.Fs.free_blocks = 4215;
             FILE_FS_SECTOR_SIZE_INFORMATION info;
             Check(F2QueryVolume(&volume, FileFsSectorSizeInformation, &info, sizeof(info) - 1,
                                 &written) == STATUS_INFO_LENGTH_MISMATCH && !written);
@@ -551,7 +553,17 @@ static void Sectors(void)
             Check(F2QueryVolume(&volume, FileFsFullSizeInformationEx, &ex, sizeof(ex), &written) == STATUS_SUCCESS);
             Check(size.BytesPerSector == logical && full.BytesPerSector == logical && ex.BytesPerSector == logical);
             Check(size.SectorsPerAllocationUnit * logical == block && full.SectorsPerAllocationUnit * logical == block &&
-                  ex.SectorsPerAllocationUnit * logical == block && ex.ActualTotalAllocationUnits * block == volume.Fs.bytes);
+                  ex.SectorsPerAllocationUnit * logical == block);
+            ULONGLONG units = volume.Fs.bytes / block - 512;
+            Check((ULONGLONG)size.TotalAllocationUnits.QuadPart == units && size.AvailableAllocationUnits.QuadPart == 4215 &&
+                  (ULONGLONG)full.TotalAllocationUnits.QuadPart == units &&
+                  full.CallerAvailableAllocationUnits.QuadPart == 4215 && full.ActualAvailableAllocationUnits.QuadPart == 4215);
+            Check(ex.ActualTotalAllocationUnits == units && ex.CallerTotalAllocationUnits == units &&
+                  ex.ActualAvailableAllocationUnits == 4215 && ex.CallerAvailableAllocationUnits == 4215 &&
+                  ex.UsedAllocationUnits == units - 4215 && ex.AvailableCommittedAllocationUnits == 4215 &&
+                  !ex.TotalReservedAllocationUnits && !ex.PoolAvailableAllocationUnits);
+            volume.Fs.cp = 0;
+            volume.Fs.free_blocks = 0;
             Check(sectorCalls == calls);
         }
     }

@@ -409,7 +409,10 @@ F2QueryVolume(F2_VCB *v, FS_INFORMATION_CLASS type, PVOID buffer, ULONG size, PU
     static const UNICODE_STRING fileSystemName = RTL_CONSTANT_STRING(L"F2FS");
     ULONG sector = v->Sectors.LogicalBytesPerSector;
     ULONG sectorsPerUnit = v->Fs.block_size / sector;
-    ULONGLONG units = v->Fs.bytes / v->Fs.block_size;
+    /* The segment area starts after the superblock copies and alignment
+     * padding. Keep the physical byte count for raw volume information. */
+    ULONGLONG units = v->Fs.bytes / v->Fs.block_size - v->Fs.cp;
+    ULONGLONG available = v->Fs.free_blocks;
 
     *written = 0;
     if (buffer == NULL || size == 0)
@@ -428,6 +431,7 @@ F2QueryVolume(F2_VCB *v, FS_INFORMATION_CLASS type, PVOID buffer, ULONG size, PU
     case FileFsSizeInformation: {
         F2_FIXED(FILE_FS_SIZE_INFORMATION, out);
         out->TotalAllocationUnits.QuadPart = (LONGLONG)units;
+        out->AvailableAllocationUnits.QuadPart = (LONGLONG)available;
         out->SectorsPerAllocationUnit = sectorsPerUnit;
         out->BytesPerSector = sector;
         break;
@@ -435,6 +439,8 @@ F2QueryVolume(F2_VCB *v, FS_INFORMATION_CLASS type, PVOID buffer, ULONG size, PU
     case FileFsFullSizeInformation: {
         F2_FIXED(FILE_FS_FULL_SIZE_INFORMATION, out);
         out->TotalAllocationUnits.QuadPart = (LONGLONG)units;
+        out->CallerAvailableAllocationUnits.QuadPart = (LONGLONG)available;
+        out->ActualAvailableAllocationUnits.QuadPart = (LONGLONG)available;
         out->SectorsPerAllocationUnit = sectorsPerUnit;
         out->BytesPerSector = sector;
         break;
@@ -443,7 +449,10 @@ F2QueryVolume(F2_VCB *v, FS_INFORMATION_CLASS type, PVOID buffer, ULONG size, PU
         F2_FIXED(FILE_FS_FULL_SIZE_INFORMATION_EX, out);
         out->ActualTotalAllocationUnits = units;
         out->CallerTotalAllocationUnits = units;
-        out->UsedAllocationUnits = units;
+        out->ActualAvailableAllocationUnits = available;
+        out->CallerAvailableAllocationUnits = available;
+        out->UsedAllocationUnits = units - available;
+        out->AvailableCommittedAllocationUnits = available;
         out->SectorsPerAllocationUnit = sectorsPerUnit;
         out->BytesPerSector = sector;
         break;
