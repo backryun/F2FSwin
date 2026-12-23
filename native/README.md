@@ -712,6 +712,28 @@ to the damaged page raises an in-page error with `STATUS_CRC_ERROR`.
 See the [Hyper-V test procedure](tests/HyperV.md) for build and staging
 instructions.
 
+## File extents
+
+For plain regular files [FSCTL_GET_RETRIEVAL_POINTERS](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fsa/f8a8bc64-0658-4753-9552-0a25f483b241)
+returns one entry per contiguous run. A VCN counts filesystem blocks
+from the start of the file. An LCN counts the same 4 KiB or 16 KiB blocks
+from the start of the F2FS volume. A hole has LCN −1. The last allocation
+unit can extend beyond the file's byte length. The driver validates the
+actual mappings and coalesces adjacent data across segment boundaries.
+The query reads no file payload. It cannot move or modify any blocks.
+
+An input VCN inside a run returns the start of that run. If the response
+doesn't fit, the driver returns `STATUS_BUFFER_OVERFLOW` with complete
+entries. Continue at the final `NextVcn`. Inline files, empty files and
+requests beyond the final block return `STATUS_END_OF_FILE`. Compressed
+and fs-verity files return `STATUS_NOT_SUPPORTED`. Directory streams and
+volume bad-cluster lists are outside the scope of this query.
+
+On a volume handle with the volume management privilege,
+[FSCTL_GET_RETRIEVAL_POINTER_BASE](https://learn.microsoft.com/en-us/windows-hardware/drivers/ifs/fsctl-get-retrieval-pointer-base)
+returns zero sectors. Do not add the partition offset when interpreting
+LCNs relative to the volume.
+
 ## Sparse files
 
 A hole reads as zeros without a data block on disk. For ordinary files,

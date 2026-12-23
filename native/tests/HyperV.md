@@ -2,6 +2,14 @@
 
 시험 결과의 SHA-256과 수치는 각 절에 명시된 당시 빌드를 기준으로 한다.
 
+## 파일의 물리 배치 조회 · 2026년 12월 23일
+
+Windows 11 게스트에서 [Test-GuestExtents.ps1](Test-GuestExtents.ps1)로 `FSCTL_GET_RETRIEVAL_POINTERS` 결과를 이미지의 블록 주소와 대조했다. 4 KiB 기본 파일은 3개 구간, 같은 파일을 조각낸 경우는 2,050개 구간이었다. 16 KiB 시험 파일은 세그먼트 경계 세 곳에서 주소가 연속되어 2,046개 구간이었다. 두 조각 파일은 31개씩 나눠 끝까지 조회했다. 입력과 출력이 겹치고 1바이트 어긋난 버퍼도 검사했다.
+
+5 GiB 희소 파일은 첫 블록, 빈 구간, 끝 블록을 반환했다. 빈 구간 중간에서 시작한 조회도 첫 VCN을 1로 돌려줬다. 인라인과 빈 파일은 EOF, 압축 및 fs-verity 파일은 지원하지 않음으로 반환했다. `fsutil file queryextents`는 이 게스트에서 NTFS 또는 ReFS가 필요하다는 메시지와 함께 올바른 구간을 출력했다.
+
+[Test-GuestDismount.ps1](Test-GuestDismount.ps1)의 `-MappedView`로 볼륨 기준점 0과 짧은 버퍼 거부를 검사했다. 파일 또는 매핑 사용 중 잠금은 거부됐고 명시적 잠금 해제, 핸들 닫기 두 경우 모두 다시 마운트한 파일의 SHA-256이 일치했다.
+
 ## 목록에서 확인한 파일을 ID로 열기 · 2026년 12월 23일
 
 [Test-GuestLookup.ps1](Test-GuestLookup.ps1)의 `-ListedId`로 `af51ea3`과 수정본을 비교했다. Driver Verifier를 켜고 `--lookup` VHD를 다시 연결해 빌드별로 세 번 측정했다. `many` 디렉터리의 `document-*.txt`를 끝까지 열거한 뒤 마지막 파일을 이름으로 열어 ID를 얻었다. 두 형식의 `OpenFileById` 호출 시간을 따로 측정하고 반환된 경로와 파일 내용을 대조했다.

@@ -1629,7 +1629,7 @@ static int validate_data_block(F2_VOLUME *v, const F2_NODE *node, uint32_t paren
 }
 
 static int map_page(F2_VOLUME *v, const F2_NODE *node, uint8_t inode_version,
-    F2_PATH_NODE cached[3], uint64_t page_index, uint32_t *address, uint64_t *span)
+    F2_PATH_NODE cached[3], uint64_t page_index, uint32_t *address, uint64_t *span, uint64_t *prefix)
 {
     /* The checkpoint comparison buffers are free after mount. Cache each level
      * separately so sequential reads don't keep reloading parent nodes. */
@@ -1678,11 +1678,12 @@ static int map_page(F2_VOLUME *v, const F2_NODE *node, uint8_t inode_version,
             if (!block) {
                 /* A missing node covers the remainder of its subtree.
                  * Recovery may supply individual leaves below that gap. */
-                if (span) {
+                if (span || prefix) {
                     uint64_t width = direct;
                     if (!v->recovery.count)
                         for (uint32_t j = i + 1; j < depth; ++j) width *= POINTERS(v);
-                    *span = width - index % width;
+                    if (span) *span = width - index % width;
+                    if (prefix) *prefix = 1 + index % width;
                 }
                 if (depth == 1 || !v->recovery.count) break;
                 i = depth - 1;
@@ -1694,6 +1695,7 @@ static int map_page(F2_VOLUME *v, const F2_NODE *node, uint8_t inode_version,
                     break;
                 }
                 if (span) *span = 1;
+                if (prefix) *prefix = 1;
             }
             parent_nid = block;
             /* Avoid alternating between NAT and SIT pages for every 4 KiB.
@@ -1723,7 +1725,7 @@ static int map_page(F2_VOLUME *v, const F2_NODE *node, uint8_t inode_version,
 static int address_for_page(F2_VOLUME *v, const F2_NODE *node, uint8_t inode_version,
     F2_PATH_NODE cached[3], uint64_t page_index, uint32_t *address)
 {
-    return map_page(v, node, inode_version, cached, page_index, address, NULL);
+    return map_page(v, node, inode_version, cached, page_index, address, NULL, NULL);
 }
 
 static uint32_t run_limit(const F2_VOLUME *v)
@@ -1947,7 +1949,7 @@ static int walk_ranges(F2_VOLUME *v, const F2_NODE *node, uint64_t offset, uint6
         if (cancel && *cancel) return F2_CANCELLED;
         uint64_t page = offset / v->block_size, span = 1;
         uint32_t block;
-        status = map_page(v, node, version, path, page, &block, &span);
+        status = map_page(v, node, version, path, page, &block, &span, NULL);
         if (status != F2_OK) return status;
         if (storage && block == COMPRESS_ADDR) {
             uint32_t packed;
@@ -1990,6 +1992,67 @@ int f2_ranges(F2_VOLUME *v, const F2_NODE *node, uint64_t offset, uint64_t lengt
               void *out, uint32_t capacity, uint32_t *used, const volatile uint8_t *cancel)
 {
     return walk_ranges(v, node, offset, length, out, capacity, used, NULL, cancel);
+}
+
+/* No payload or hidden metadata is returned. Never use i_ext as evidence
+ * of contiguity. Validate every mapped page against the current snapshot. */
+int f2_extents(F2_VOLUME *v, const F2_NODE *node, uint64_t *start, void *out,
+               uint32_t capacity, uint32_t *used, const volatile uint8_t *cancel)
+{
+    *used = 0;
+    if (cancel && *cancel) return F2_CANCELLED;
+    if (node->kind != F2_FILE || node->unsupported || node->cluster_pages ||
+        node->compression || node->verity) return F2_UNSUPPORTED;
+    uint64_t end = node->size / v->block_size + (node->size % v->block_size != 0);
+    if (node->inline_data || *start >= end) return F2_OK;
+    if (!capacity) return F2_END;
+    uint8_t version;
+    int status = load_inode_page(v, node, &version);
+    if (status != F2_OK) return status;
+    F2_PATH_NODE path[3] = {0};
+    uint64_t base = *start, span = 1;
+    uint32_t first;
+    status = map_page(v, node, version, path, base, &first, &span, NULL);
+    if (status != F2_OK) return status;
+    uint64_t next = base + span;
+    /* A continuation normally needs only one look behind. Missing
+     * subtrees can cover billions of holes in either direction. */
+    while (base) {
+        if (cancel && *cancel) return F2_CANCELLED;
+        uint32_t previous;
+        uint64_t prefix = 1;
+        status = map_page(v, node, version, path, base - 1, &previous, NULL, &prefix);
+        if (status != F2_OK) return status;
+        if (first ? (!previous || (uint64_t)previous + 1 != first) : previous != 0) break;
+        first = previous;
+        base -= prefix;
+    }
+    *start = base;
+    uint32_t count = 0;
+    for (;;) {
+        if (cancel && *cancel) return F2_CANCELLED;
+        uint32_t block = 0;
+        span = 1;
+        if (next < end) {
+            status = map_page(v, node, version, path, next, &block, &span, NULL);
+            if (status != F2_OK) return status;
+            if (first ? (uint64_t)first + (next - base) == block : block == 0) {
+                next += span;
+                continue;
+            }
+        }
+        if (cancel && *cancel) return F2_CANCELLED;
+        F2_EXTENT run = {next < end ? next : end, first ? (int64_t)first : -1};
+        memcpy((uint8_t *)out + (size_t)count * sizeof(run), &run, sizeof(run));
+        ++count;
+        if (next >= end || count == capacity) {
+            *used = count;
+            return next >= end ? F2_OK : F2_END;
+        }
+        base = next;
+        first = block;
+        next += span;
+    }
 }
 
 int f2_storage_size(F2_VOLUME *v, const F2_NODE *node, uint64_t *bytes, const volatile uint8_t *cancel)

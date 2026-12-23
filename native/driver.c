@@ -56,31 +56,42 @@ typedef struct {
     ULONG Length;
     PFILE_GET_EA_INFORMATION EaList;
     FILE_ALLOCATED_RANGE_BUFFER Range;
+    STARTING_VCN_INPUT_BUFFER Vcn;
 } OUTPUT;
 
 C_ASSERT(sizeof(FILE_ALLOCATED_RANGE_BUFFER) == sizeof(F2_RANGE));
 C_ASSERT(FIELD_OFFSET(FILE_ALLOCATED_RANGE_BUFFER, Length) == FIELD_OFFSET(F2_RANGE, length));
+C_ASSERT(FIELD_OFFSET(RETRIEVAL_POINTERS_BUFFER, Extents) == 16);
+C_ASSERT(sizeof(((PRETRIEVAL_POINTERS_BUFFER)0)->Extents[0]) == sizeof(F2_EXTENT));
+C_ASSERT(FIELD_OFFSET(F2_EXTENT, lcn) == sizeof(LARGE_INTEGER));
 
-/* This FSCTL uses METHOD_NEITHER. Snapshot the input once before mapping
+/* Both FSCTLs use METHOD_NEITHER. Snapshot the input once before mapping
  * output (the two can overlap), and before taking the volume resource. */
 static NTSTATUS CaptureRange(PIRP irp, PIO_STACK_LOCATION sp, OUTPUT *out)
 {
     PVOID source = sp->Parameters.FileSystemControl.Type3InputBuffer;
-    if (sp->Parameters.FileSystemControl.InputBufferLength < sizeof(out->Range))
+    BOOLEAN extents = sp->Parameters.FileSystemControl.FsControlCode == FSCTL_GET_RETRIEVAL_POINTERS;
+    ULONG bytes = extents ? sizeof(out->Vcn) : sizeof(out->Range);
+    if (sp->Parameters.FileSystemControl.InputBufferLength < bytes)
         return STATUS_INVALID_PARAMETER;
     if (!source || (irp->RequestorMode == UserMode && IoGetRequestorProcess(irp) != PsGetCurrentProcess()))
         return STATUS_INVALID_USER_BUFFER;
     __try {
         if (irp->RequestorMode == UserMode)
-            ProbeForRead(source, sizeof(out->Range), 1);
-        RtlCopyMemory(&out->Range, source, sizeof(out->Range));
+            ProbeForRead(source, bytes, 1);
+        if (extents) RtlCopyMemory(&out->Vcn, source, sizeof(out->Vcn));
+        else RtlCopyMemory(&out->Range, source, sizeof(out->Range));
     } __except (FsRtlIsNtstatusExpected(GetExceptionCode()) ?
                 EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
         return STATUS_INVALID_USER_BUFFER;
     }
+    out->Length = sp->Parameters.FileSystemControl.OutputBufferLength;
+    if (extents) {
+        if (out->Length < sizeof(RETRIEVAL_POINTERS_BUFFER)) return STATUS_BUFFER_TOO_SMALL;
+        return out->Vcn.StartingVcn.QuadPart < 0 ? STATUS_INVALID_PARAMETER : STATUS_SUCCESS;
+    }
     LONGLONG start = out->Range.FileOffset.QuadPart, length = out->Range.Length.QuadPart;
     if (start < 0 || length < 0 || length > MAXLONGLONG - start) return STATUS_INVALID_PARAMETER;
-    out->Length = sp->Parameters.FileSystemControl.OutputBufferLength;
     return out->Length < sizeof(F2_RANGE) ? STATUS_BUFFER_TOO_SMALL : STATUS_SUCCESS;
 }
 
@@ -112,7 +123,8 @@ static NTSTATUS MapOutput(PIRP irp, PIO_STACK_LOCATION sp, OUTPUT *out)
     switch (sp->MajorFunction) {
     case IRP_MJ_FILE_SYSTEM_CONTROL: {
         if ((sp->MinorFunction != IRP_MN_USER_FS_REQUEST && sp->MinorFunction != IRP_MN_KERNEL_CALL) ||
-            sp->Parameters.FileSystemControl.FsControlCode != FSCTL_QUERY_ALLOCATED_RANGES)
+            (sp->Parameters.FileSystemControl.FsControlCode != FSCTL_QUERY_ALLOCATED_RANGES &&
+             sp->Parameters.FileSystemControl.FsControlCode != FSCTL_GET_RETRIEVAL_POINTERS))
             return STATUS_SUCCESS;
         NTSTATUS status = CaptureRange(irp, sp, out);
         if (!NT_SUCCESS(status)) return status;
@@ -301,10 +313,41 @@ static NTSTATUS FileSystemControl(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCA
         if (!c || c->Volume || c->Fcb->Node.kind != F2_FILE) return STATUS_INVALID_PARAMETER;
         uint32_t count = 0;
         NTSTATUS status = F2ScanAllocation(v, &c->Fcb->Node, (uint64_t)out->Range.FileOffset.QuadPart,
-            (uint64_t)out->Range.Length.QuadPart, out->Data, out->Length / sizeof(F2_RANGE), &count, NULL, irp);
+            (uint64_t)out->Range.Length.QuadPart, out->Data, out->Length / sizeof(F2_RANGE), &count, NULL, NULL, irp);
         status = CheckReadResult(v, c, irp, sp, status);
         if (NT_SUCCESS(status) || status == STATUS_BUFFER_OVERFLOW) *written = count * sizeof(F2_RANGE);
         return status;
+    }
+    if (code == FSCTL_GET_RETRIEVAL_POINTERS) {
+        if (!c || c->Volume || c->Fcb->Node.kind != F2_FILE) return STATUS_INVALID_PARAMETER;
+        const ULONG header = FIELD_OFFSET(RETRIEVAL_POINTERS_BUFFER, Extents);
+        uint64_t start = (uint64_t)out->Vcn.StartingVcn.QuadPart;
+        uint32_t count = 0;
+        NTSTATUS status = F2ScanAllocation(v, &c->Fcb->Node, 0, c->Fcb->Node.size,
+            (PUCHAR)out->Data + header, (out->Length - header) / sizeof(F2_EXTENT),
+            &count, NULL, &start, irp);
+        status = CheckReadResult(v, c, irp, sp, status);
+        if (NT_SUCCESS(status) || status == STATUS_BUFFER_OVERFLOW) {
+            if (!count) return STATUS_END_OF_FILE;
+            /* Include zeroed alignment padding. The output can be unaligned. */
+            RETRIEVAL_POINTERS_BUFFER result;
+            RtlZeroMemory(&result, sizeof(result));
+            result.ExtentCount = count;
+            result.StartingVcn.QuadPart = (LONGLONG)start;
+            RtlCopyMemory(out->Data, &result, header);
+            *written = header + count * sizeof(F2_EXTENT);
+        }
+        return status;
+    }
+    if (code == FSCTL_GET_RETRIEVAL_POINTER_BASE) {
+        if (!c || !c->Volume) return STATUS_INVALID_PARAMETER;
+        if (!CanLockVolume(irp)) return STATUS_ACCESS_DENIED;
+        if (!irp->AssociatedIrp.SystemBuffer || size < sizeof(RETRIEVAL_POINTER_BASE))
+            return STATUS_BUFFER_TOO_SMALL;
+        /* F2FS data addresses are already relative to volume block zero. */
+        RtlZeroMemory(irp->AssociatedIrp.SystemBuffer, sizeof(RETRIEVAL_POINTER_BASE));
+        *written = sizeof(RETRIEVAL_POINTER_BASE);
+        return STATUS_SUCCESS;
     }
     if (code == FSCTL_GET_REPARSE_POINT)
         return F2GetReparse(c, irp->AssociatedIrp.SystemBuffer, size, written);
@@ -495,7 +538,7 @@ static NTSTATUS VolumeRequest(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp,
             if (out->Length < sizeof(FILE_COMPRESSION_INFORMATION)) return STATUS_INFO_LENGTH_MISMATCH;
             uint64_t bytes;
             NTSTATUS measured = F2ScanAllocation(v, &c->Fcb->Node, 0, c->Fcb->Node.size,
-                                                 NULL, 0, NULL, &bytes, irp);
+                                                 NULL, 0, NULL, &bytes, NULL, irp);
             measured = CheckReadResult(v, c, irp, sp, measured);
             if (!NT_SUCCESS(measured)) return measured;
             PFILE_COMPRESSION_INFORMATION info = out->Data;

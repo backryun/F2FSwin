@@ -102,9 +102,11 @@ NTSTATUS F2Status(F2_VCB *v, int code);
 VOID F2DrainReads(F2_VCB *v);
 BOOLEAN F2TryPrivateRead(F2_VCB *v, const F2_NODE *node, uint64_t offset, PUCHAR out,
                          uint32_t length, uint32_t *done, PIRP irp, NTSTATUS *status);
-/* A non-NULL storage pointer requests the data size instead of ranges. */
+/* A non-NULL storage or VCN pointer selects a size or extent scan.
+ * Offset and length bound the byte range used for private reader selection. */
 NTSTATUS F2ScanAllocation(F2_VCB *v, const F2_NODE *node, uint64_t offset, uint64_t length,
-                          void *out, uint32_t capacity, uint32_t *count, uint64_t *storage, PIRP irp);
+                          void *out, uint32_t capacity, uint32_t *count, uint64_t *storage,
+                          uint64_t *vcn, PIRP irp);
 VOID F2Trace(F2_VCB *v, PCWSTR action, F2_CCB *c, ULONG detail);
 NTSTATUS F2Mount(PDRIVER_OBJECT driver, PIO_STACK_LOCATION stack);
 NTSTATUS F2GetSectors(PDEVICE_OBJECT target, PFILE_FS_SECTOR_SIZE_INFORMATION result);

@@ -45,6 +45,7 @@ if (-not ('F2fsGuestDismount' -as [type])) {
     Add-Type -TypeDefinition @'
 using System;
 using System.ComponentModel;
+using System.IO;
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
 
@@ -175,6 +176,23 @@ public sealed class F2fsGuestDismount : IDisposable
         throw Failed("CreateFileW " + path, error);
     }
 
+    public static void CheckRetrievalBase(SafeFileHandle handle)
+    {
+        const uint getRetrievalPointerBase = 0x90234;
+        byte[] result = BitConverter.GetBytes(-1L);
+        uint returned;
+        if (!DeviceIoControl(handle, getRetrievalPointerBase, IntPtr.Zero, 0, result, 8, out returned, IntPtr.Zero))
+            throw Failed("FSCTL_GET_RETRIEVAL_POINTER_BASE", Marshal.GetLastWin32Error());
+        if (returned != 8 || BitConverter.ToInt64(result, 0) != 0)
+            throw new IOException("Expected F2FS blocks relative to volume sector zero.");
+        result = BitConverter.GetBytes(-1L);
+        uint shortBytes = 0;
+        bool ok = DeviceIoControl(handle, getRetrievalPointerBase, IntPtr.Zero, 0, result, 7, out shortBytes, IntPtr.Zero);
+        int error = Marshal.GetLastWin32Error();
+        if (ok || error != 122 || shortBytes != 0 || BitConverter.ToInt64(result, 0) != -1)
+            throw new IOException("Short retrieval base " + ok + ", Win32 " + error + ", bytes " + shortBytes);
+    }
+
     public static uint[] GetDeviceNumbers(SafeFileHandle handle)
     {
         uint returned;
@@ -288,6 +306,8 @@ try {
                 throw 'Open handle does not refer to the verified disk and partition.'
             }
 
+            [F2fsGuestDismount]::CheckRetrievalBase($handle)
+            'PASS volume-relative retrieval base and short buffer.'
             # A real open file must keep the exclusive lock from succeeding.
             $busy = [F2fsGuestDismount]::OpenVolume($filePath)
             try {

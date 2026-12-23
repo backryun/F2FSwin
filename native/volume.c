@@ -326,10 +326,11 @@ static VOID EndPrivateRead(F2_VCB *v, F2_READER *reader)
 }
 
 /* Long address walks can otherwise stall every open on this volume.
- * Neither operation needs a decoder, hash provider or file payload.
+ * These operations need no decoder, hash provider or file payload.
  * The FSCTL input is captured and its output mapped before taking Gate. */
 NTSTATUS F2ScanAllocation(F2_VCB *v, const F2_NODE *node, uint64_t offset, uint64_t length,
-                          void *out, uint32_t capacity, uint32_t *count, uint64_t *storage, PIRP irp)
+                          void *out, uint32_t capacity, uint32_t *count, uint64_t *storage,
+                          uint64_t *vcn, PIRP irp)
 {
     F2_READER *reader = NULL;
     if (offset < node->size && min(length, node->size - offset) >= 4u * 1024 * 1024 &&
@@ -339,8 +340,10 @@ NTSTATUS F2ScanAllocation(F2_VCB *v, const F2_NODE *node, uint64_t offset, uint6
     __try {
         F2_VOLUME *fs = reader ? &reader->Fs : &v->Fs;
         const F2_NODE *snapshot = reader ? &reader->Node : node;
-        int rc = storage ? f2_storage_size(fs, snapshot, storage, &irp->Cancel) :
-                           f2_ranges(fs, snapshot, offset, length, out, capacity, count, &irp->Cancel);
+        int rc;
+        if (storage) rc = f2_storage_size(fs, snapshot, storage, &irp->Cancel);
+        else if (vcn) rc = f2_extents(fs, snapshot, vcn, out, capacity, count, &irp->Cancel);
+        else rc = f2_ranges(fs, snapshot, offset, length, out, capacity, count, &irp->Cancel);
         status = rc == F2_END ? STATUS_BUFFER_OVERFLOW : ReadStatus(reader ? &reader->Io : &v->Io, rc);
     } __finally {
         if (reader) EndPrivateRead(v, reader);

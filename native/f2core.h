@@ -205,6 +205,14 @@ typedef struct {
 } F2_RANGE;
 int f2_ranges(F2_VOLUME *v, const F2_NODE *node, uint64_t offset, uint64_t length,
               void *out, uint32_t capacity, uint32_t *used, const volatile uint8_t *cancel);
+/* File and volume block numbers for plain file data. The first VCN is
+ * rounded down to the run containing the input VCN. LCN -1 is a hole. */
+typedef struct {
+    uint64_t next;
+    int64_t lcn;
+} F2_EXTENT;
+int f2_extents(F2_VOLUME *v, const F2_NODE *node, uint64_t *start, void *out,
+               uint32_t capacity, uint32_t *used, const volatile uint8_t *cancel);
 /* Count data blocks for sparse or compressed files. Stop at logical EOF,
  * excluding address nodes and fs-verity metadata. No payload I/O. */
 int f2_storage_size(F2_VOLUME *v, const F2_NODE *node, uint64_t *bytes, const volatile uint8_t *cancel);
