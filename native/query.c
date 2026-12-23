@@ -667,6 +667,7 @@ MatchName(UNICODE_STRING *pattern, UNICODE_STRING *name, BOOLEAN ignoreCase,
  * before checking the media. */
 #define INODES_PER_PAGE 512u
 #define MAX_UNUSED_BATCHES 16u
+#define FILTER_WARMUP 8u
 typedef struct _F2_INODE_ROW {
     F2_NODE Node;
     F2_DIRECT Direct;
@@ -944,8 +945,13 @@ F2QueryDirectory(F2_VCB *v, F2_CCB *ccb, PIO_STACK_LOCATION stack,
     }
 
     BOOLEAN batch = !BooleanFlagOn(stack->Flags, SL_RETURN_SINGLE_ENTRY | SL_INDEX_SPECIFIED) &&
-        !noUpdate && size >= F2_BLOCK &&
-        (!pattern->Length || (pattern->Length == sizeof(WCHAR) && pattern->Buffer[0] == L'*'));
+        !noUpdate && size >= F2_BLOCK && format->Type != FileNamesInformation;
+    BOOLEAN filtered = pattern->Length && !(pattern->Length == sizeof(WCHAR) && pattern->Buffer[0] == L'*');
+    /* Only speculate after a wildcard has produced a run of actual
+     * results. Count entries committed to this handle's cursor, never
+     * short-buffer retries. A miss ends the run immediately. */
+    UCHAR streak = batch && cursor ? ccb->ConsecutiveMatches : 0;
+    if (filtered && LiteralPattern(pattern)) batch = FALSE;
     name.Buffer = nameBuffer;
     name.MaximumLength = sizeof(nameBuffer);
     for (;;) {
@@ -966,6 +972,7 @@ F2QueryDirectory(F2_VCB *v, F2_CCB *ccb, PIO_STACK_LOCATION stack,
         }
 
         if (!NT_SUCCESS(F2DecodeName(&entry, &name))) {
+            streak = 0;
             F2IndexName(v, parent, cursor, candidate, &entry, NULL);
             cursor = candidate;
             continue;
@@ -978,6 +985,7 @@ F2QueryDirectory(F2_VCB *v, F2_CCB *ccb, PIO_STACK_LOCATION stack,
             break;
         }
         if (!matches) {
+            streak = 0;
             cursor = candidate;
             continue;
         }
@@ -990,8 +998,9 @@ F2QueryDirectory(F2_VCB *v, F2_CCB *ccb, PIO_STACK_LOCATION stack,
 
         ULONG eaSize = 0;
         if (format->Type != FileNamesInformation) {
+            BOOLEAN prefetch = batch && (!filtered || streak == FILTER_WARMUP);
             status = DirectoryInode(v, ccb, entry.ino,
-                                    format->Type != FileDirectoryInformation, batch, &node, &eaSize);
+                                    format->Type != FileDirectoryInformation, prefetch, &node, &eaSize);
             if (!NT_SUCCESS(status)) {
                 if (*written != 0) status = STATUS_SUCCESS;
                 break;
@@ -1020,6 +1029,7 @@ F2QueryDirectory(F2_VCB *v, F2_CCB *ccb, PIO_STACK_LOCATION stack,
             break; /* retry from the same entry with a larger buffer */
 
         cursor = candidate;
+        if (batch && filtered && streak < FILTER_WARMUP) ++streak;
         if (BooleanFlagOn(stack->Flags, SL_RETURN_SINGLE_ENTRY))
             break;
         previous = current;
@@ -1028,8 +1038,10 @@ F2QueryDirectory(F2_VCB *v, F2_CCB *ccb, PIO_STACK_LOCATION stack,
             break;
     }
 
-    if (!noUpdate)
+    if (!noUpdate) {
         ccb->Cursor = cursor;
+        ccb->ConsecutiveMatches = streak;
+    }
     if (temporary.Buffer != NULL)
         ExFreePoolWithTag(temporary.Buffer, F2_TAG);
     return status;

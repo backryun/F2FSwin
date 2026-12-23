@@ -341,7 +341,7 @@ the boundary uses the normal inode lookup for the entire read. Paging
 and noncached requests, compressed or verified files, and volumes with
 replay or orphan records also use the normal lookup.
 
-During an unfiltered listing with attributes, the driver can read up
+During a listing with attributes, the driver can read up
 to 32 adjacent 4 KiB inodes or eight 16 KiB inodes in the existing
 128 KiB transfer buffer. Each run stays within a NAT page and a node
 segment. The parser checks the live allocation bit and owner of every
@@ -352,8 +352,11 @@ itself does not establish that the attributes are empty.
 
 When a large directory query needs a regular file's inode, the driver can
 save its validated inline payload even if Windows asks for one entry at a
-time. Filtered and single-entry queries reuse only the inode they need.
-They never trigger reads of neighboring inodes.
+time. Unfiltered scans can start read-ahead immediately. For wildcard
+filters, a handle must first return eight consecutive matching entries.
+A nonmatching or hidden entry resets the count. A short-buffer retry
+cannot count the same entry twice. Literal and single-entry queries
+read only the requested inode.
 It packs whole files into up to 48 paged pool allocations of 64 KiB each
 (3 MiB per volume). Reusing the oldest page invalidates its previous
 contents. A read must match the open file's inode snapshot and a live

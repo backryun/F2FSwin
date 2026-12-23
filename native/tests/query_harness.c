@@ -1145,7 +1145,8 @@ static void DirectListing(void)
 
 static void BatchedListing(void)
 {
-    UNICODE_STRING filtered = RTL_CONSTANT_STRING(L"n0000100?");
+    UNICODE_STRING filtered = RTL_CONSTANT_STRING(L"n000010?1");
+    UNICODE_STRING dense = RTL_CONSTANT_STRING(L"n000010*");
     UNICODE_STRING all = RTL_CONSTANT_STRING(L"*");
     volume.Fs.read_blocks = UnusedRead;
     syntheticCount = 100;
@@ -1183,6 +1184,28 @@ static void BatchedListing(void)
     while (RunQ(FileFullDirectoryInformation, 0, sizeof(output), NULL) == STATUS_SUCCESS)
         Check(written && ccb.Cursor <= syntheticCount);
     Check(ccb.Cursor == syntheticCount && batchCalls == 50 && inodeCalls == reads);
+    F2DropInodes(&volume);
+    Handle();
+    batchCalls = 0;
+    reads = inodeCalls;
+    Check(RunQ(FileFullDirectoryInformation, 0, sizeof(output), &dense) == STATUS_SUCCESS);
+    Check(inodeCalls == reads + 8 && batchCalls && ccb.ConsecutiveMatches == 8);
+    ULONG after = batchCalls;
+    Check(RunQ(FileFullDirectoryInformation, SL_NO_CURSOR_UPDATE, sizeof(output), &filtered) == STATUS_SUCCESS);
+    Check(ccb.ConsecutiveMatches == 8 && batchCalls == after);
+    while (RunQ(FileFullDirectoryInformation, 0, sizeof(output), NULL) == STATUS_SUCCESS)
+        Check(written && ccb.Cursor <= syntheticCount);
+    Check(ccb.Cursor == syntheticCount && batchCalls == 46 && ccb.ConsecutiveMatches == 8);
+    F2DropInodes(&volume);
+    Check(RunQ(FileFullDirectoryInformation, SL_RESTART_SCAN, sizeof(output), NULL) == STATUS_SUCCESS);
+    Check(inodeCalls >= reads + 16 && ccb.ConsecutiveMatches == 8);
+    Check(RunQ(FileFullDirectoryInformation, SL_RETURN_SINGLE_ENTRY, sizeof(output), NULL) == STATUS_SUCCESS);
+    Check(!ccb.ConsecutiveMatches);
+    F2DropInodes(&volume);
+    Handle();
+    batchCalls = 0;
+    Check(RunQ(FileFullDirectoryInformation, 0, sizeof(output), &filtered) == STATUS_SUCCESS);
+    Check(!batchCalls && !ccb.ConsecutiveMatches);
     F2DropInodes(&volume);
     F2DropNames(&volume);
     InlineListing();

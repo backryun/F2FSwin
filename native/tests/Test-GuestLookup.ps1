@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-only
 [CmdletBinding()]
-param([Parameter(Mandatory)][guid]$VMId, [string]$Letter = 'T')
+param([Parameter(Mandatory)][guid]$VMId, [string]$Letter = 'T', [switch]$Filtered)
 
 Set-StrictMode -Version 2
 $ErrorActionPreference = 'Stop'
@@ -51,6 +51,31 @@ namespace F2FSwinTests
         private static void ReadName(string path, string expected)
         {
             if (File.ReadAllText(path) != expected + "\n") throw new IOException(path);
+        }
+
+        public static void Filtered(string root)
+        {
+            var dir = new DirectoryInfo(root + "many");
+            foreach (string pattern in new[] { "document-*.txt", "document-18???.txt", "document-18?91.txt",
+                                                "document-*.txt" })
+            {
+                Stopwatch watch = Stopwatch.StartNew();
+                FileInfo[] files = dir.GetFiles(pattern);
+                watch.Stop();
+                int count = pattern == "document-*.txt" ? 8192 : pattern == "document-18???.txt" ? 192 : 2;
+                if (files.Length != count) throw new IOException(pattern + " returned " + files.Length);
+                var found = new bool[8192];
+                foreach (FileInfo file in files)
+                {
+                    int n = int.Parse(file.Name.Substring(9, 5));
+                    if (n < 10000 || n > 18191 || found[n-10000] || file.Length != 6 ||
+                        file.Name != "document-" + n + ".txt" ||
+                        (count != 8192 && n < 18000) || (count == 2 && n % 100 != 91))
+                        throw new IOException("Bad or duplicate entry " + file.Name);
+                    found[n-10000] = true;
+                }
+                Console.WriteLine("PASS {0} {1} files {2:F2} ms", pattern, count, watch.Elapsed.TotalMilliseconds);
+            }
         }
 
         private static void SingleLink(string dir)
@@ -154,6 +179,10 @@ namespace F2FSwinTests
     }
 }
 '@
+}
+if ($Filtered) {
+    [F2FSwinTests.Lookup]::Filtered($mount.Root)
+    return
 }
 [F2FSwinTests.Lookup]::Run($mount.Root)
 'PASS Unicode, case collisions, missing names and write denial.'
