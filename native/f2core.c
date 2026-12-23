@@ -859,6 +859,13 @@ static int checkpoint_nat(F2_VOLUME *v, uint32_t nid, uint32_t *ino, uint32_t *b
     return F2_OK;
 }
 
+/* The read-only view never commits a checkpoint. A clean checkpoint
+ * can predate a remount that left matching nodes in the warm log. */
+int f2_volume_dirty(const F2_VOLUME *v)
+{
+    return !(v->cp_flags & CP_UNMOUNT) || v->recovery.count != 0 || v->recovery.orphan_count != 0;
+}
+
 int f2_same_recovery(const F2_VOLUME *a, const F2_VOLUME *b)
 {
     if (memcmp(&a->recovery, &b->recovery, sizeof(a->recovery)) != 0)

@@ -50,7 +50,9 @@ def check_linux(dll, raw, orphan):
         with opened(dll, Image(raw, batch=batch)) as vol:
             info, label = vol.volume_info()
             assert label == "F2FS-RECOVER" and info[3] == (0x46 if orphan else 0x45)
+            assert dll.f2_volume_dirty(vol.handle) == 1
             files = compare(vol, RECOVERED)
+            assert dll.f2_volume_dirty(vol.handle) == 1
             assert files["added.txt"].inline_data
             assert vol.read(files["sparse.bin"], 1031 * BLOCK_SIZE - 13, 17) == (OK, bytes(13) + b"end ")
             if orphan:
@@ -65,6 +67,7 @@ def check_prefix(dll, raw, first):
         image = Image(raw)
         image.flip((first + count) * BLOCK_SIZE + FOOTER + 16)
         with opened(dll, image) as vol:
+            assert dll.f2_volume_dirty(vol.handle) == 1
             compare(vol, expected)
     # An uncommitted update to inode 4 must not be committed by inode 7.
     image = Image(raw)
@@ -72,6 +75,20 @@ def check_prefix(dll, raw, first):
     with opened(dll, image) as vol:
         compare(vol, RECOVERED | {"edited.bin": INPUTS["after"]})
     print("PASS checkpoint-only view, old log terminator and per-inode fsync boundary.")
+
+
+def check_dirty(dll, raw, first):
+    # All three fixtures have CP_UMOUNT. Only the remount has a valid
+    # post-checkpoint log. A stale first entry restores the clean view.
+    for name in ("sample", "linux-7.3.8"):
+        with opened(dll, Image(fixture(name))) as vol:
+            assert dll.f2_volume_dirty(vol.handle) == 0
+    image = Image(raw)
+    image.flip(first * BLOCK_SIZE + FOOTER + 16)
+    with opened(dll, image) as vol:
+        assert vol.volume_info()[0][3] & 1
+        assert dll.f2_volume_dirty(vol.handle) == 0
+    print("PASS clean checkpoint, matching remount log, stale terminator and pending orphans.")
 
 
 def check_invalid(dll, raw, first):
@@ -177,6 +194,8 @@ def check_io(dll, raw, first):
 if __name__ == "__main__":
     lib = c.CDLL(str(Path(sys.argv[1]).resolve()))
     bind(lib)
+    lib.f2_volume_dirty.argtypes = [c.c_void_p]
+    lib.f2_volume_dirty.restype = c.c_int
     for stem, digest in HASHES.items():
         data = fixture(stem)
         assert hashlib.sha256(data).hexdigest() == digest
@@ -186,5 +205,7 @@ if __name__ == "__main__":
             check_prefix(lib, data, start)
             check_invalid(lib, data, start)
             check_io(lib, data, start)
+        else:
+            check_dirty(lib, data, warm_start(data))
         assert hashlib.sha256(data).hexdigest() == digest
         del data

@@ -166,6 +166,7 @@ typedef struct {
 int f2_mount(F2_VOLUME *v, F2_READ_BLOCK read_block, void *context, uint64_t capacity,
              F2_RESERVE reserve, F2_SCRATCH *scratch, F2_GROW grow);
 int f2_same_recovery(const F2_VOLUME *a, const F2_VOLUME *b);
+int f2_volume_dirty(const F2_VOLUME *v);
 int f2_inode(F2_VOLUME *v, uint32_t ino, F2_NODE *out);
 /* Optional directory read-ahead. All returned inode numbers lie in the
  * same aligned group of 32 as ino. Non-NULL inline_bytes points to exactly

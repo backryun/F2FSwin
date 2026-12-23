@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-only
 [CmdletBinding()]
-param([Parameter(Mandatory)][guid]$VMId, [string]$Letter = 'T')
+param([Parameter(Mandatory)][guid]$VMId, [string]$Letter = 'T', [switch]$Remount)
 
 Set-StrictMode -Version 2
 $ErrorActionPreference = 'Stop'
-$mount = & "$PSScriptRoot\Test-GuestMount.ps1" -VMId $VMId -Letter $Letter -Recovery
+$mode = if ($Remount) { @{ Remount = $true } } else { @{ Recovery = $true } }
+$mount = & "$PSScriptRoot\Test-GuestMount.ps1" -VMId $VMId -Letter $Letter @mode
 if ($mount.Label -cne 'F2FS-RECOVER' -or !$mount.PartitionReadOnly -or
     $mount.WriteOpenDeniedWin32 -notin 5,19) { throw 'Unexpected recovery volume or write access.' }
 

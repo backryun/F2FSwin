@@ -98,6 +98,14 @@ UIDs, GIDs, POSIX ACLs or SELinux policies.
 single-device volume with segment summaries. It never frees blocks or
 writes a checkpoint. Each mount starts from the disk again.
 
+[FSCTL_IS_VOLUME_DIRTY](https://learn.microsoft.com/en-us/windows-hardware/drivers/ifs/fsctl-is-volume-dirty)
+reports `VOLUME_IS_DIRTY` if the selected checkpoint lacks the clean
+unmount flag or the mount found pending recovery records or orphans.
+Opening a file or reading the recovered view leaves that bit set. A
+clear bit does not certify filesystem integrity. Use a query-only volume
+handle. On the test guest `fsutil dirty query` failed with write protection
+even on the clean read-only volume.
+
 The last checkpoint can predate a remount. Even with the clean unmount
 flag set, the driver checks the next warm-node slot for a matching
 checkpoint version and CRC. For each inode the last fsync mark commits

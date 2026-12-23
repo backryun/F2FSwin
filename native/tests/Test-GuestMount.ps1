@@ -17,6 +17,7 @@ param(
     [Parameter(ParameterSetName='Combined')][switch]$Combined,
     [Parameter(ParameterSetName='CombinedCorrupt')][switch]$CombinedCorrupt,
     [Parameter(ParameterSetName='Recovery')][switch]$Recovery,
+    [Parameter(ParameterSetName='Remount')][switch]$Remount,
     [Parameter(ParameterSetName='Orphans')][ValidateSet('Small','Wide','Conflict')][string]$Orphans,
     [Parameter(ParameterSetName='Replay')][switch]$Replay,
     [Parameter(ParameterSetName='Fsync')][ValidateSet('Small','Wide','BadCrc')][string]$Fsync,
@@ -82,6 +83,10 @@ if ($Bulk) {
 } elseif ($Recovery) {
     $diskId = [guid]'01a276df-ca60-7409-b86b-923548ade020'
     $partId = [guid]'01a276df-ca6c-7ce2-afc7-c018acacec4b'
+    $writeProbe = 'added.txt'
+} elseif ($Remount) {
+    $diskId = [guid]'ff77343a-c1f9-41c9-a0d8-08efc16be3b2'
+    $partId = [guid]'c4ea135b-113d-417c-8885-ae1bb7f48a11'
     $writeProbe = 'added.txt'
 } elseif ($Orphans) {
     switch ($Orphans) {

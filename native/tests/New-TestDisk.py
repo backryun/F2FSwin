@@ -381,6 +381,16 @@ RECOVERY = DiskLayout(
     UUID("01a276df-ca6c-74b9-89b0-2bc6323681a7"),
     GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
 )
+REMOUNT = DiskLayout(
+    "remount-7.3.8",
+    Fixture(FIXTURES / "remount-7.3.8.img.gz",
+            "77b9abb2e2798932a9f7e46ac87d7afb748c1f66afef203586cbc087b554a674",
+            "F2FS Remount Recovery"),
+    UUID("ff77343a-c1f9-41c9-a0d8-08efc16be3b2"),
+    UUID("c4ea135b-113d-417c-8885-ae1bb7f48a11"),
+    UUID("581580b8-5999-4f91-bec3-a268d6c4facd"),
+    GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
+)
 NOIC4 = DiskLayout(
     "noic-4096-7.3.8",
     Fixture(FIXTURES / "noic-4096-7.3.8.img.xz",
@@ -970,6 +980,8 @@ def main():
                          help="Change an LZ4 literal and refresh its CRC while retaining the original Merkle tree.")
     options.add_argument("--recovery", dest="layout", action="store_const", const=RECOVERY,
                          help="Wrap the unmodified Linux crash image with orphan and fsync records.")
+    options.add_argument("--remount", dest="layout", action="store_const", const=REMOUNT,
+                         help="Wrap a clean checkpoint with later fsync records from a Linux remount.")
     options.add_argument("--replay", dest="layout", action="store_const", const=REPLAY,
                          help="Create the multi-segment Linux 7.3.8 crash disk.")
     options.add_argument("--replay-conflict", dest="layout", action="store_const", const=REPLAY_CONFLICT,

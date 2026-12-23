@@ -300,14 +300,16 @@ static NTSTATUS FileSystemControl(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCA
         *written = sizeof(USHORT);
         return STATUS_SUCCESS;
     }
+    if (code == FSCTL_IS_VOLUME_DIRTY) {
+        if (!c || !c->Volume || !irp->AssociatedIrp.SystemBuffer) return STATUS_INVALID_PARAMETER;
+        if (size < sizeof(ULONG)) return STATUS_INVALID_USER_BUFFER;
+        *(PULONG)irp->AssociatedIrp.SystemBuffer = f2_volume_dirty(&v->Fs) ? VOLUME_IS_DIRTY : 0;
+        *written = sizeof(ULONG);
+        return STATUS_SUCCESS;
+    }
     if (!c || !c->Volume) return STATUS_INVALID_DEVICE_REQUEST;
     switch (code) {
     case FSCTL_IS_VOLUME_MOUNTED: return STATUS_SUCCESS;
-    case FSCTL_IS_VOLUME_DIRTY:
-        if (size < sizeof(ULONG) || !irp->AssociatedIrp.SystemBuffer) return STATUS_BUFFER_TOO_SMALL;
-        *(PULONG)irp->AssociatedIrp.SystemBuffer = 0;
-        *written = sizeof(ULONG);
-        return STATUS_SUCCESS;
     case FSCTL_LOCK_VOLUME:
         if (!CanLockVolume(irp)) return STATUS_PRIVILEGE_NOT_HELD;
         F2Trace(v, L"lock", c, IoGetRequestorProcessId(irp));

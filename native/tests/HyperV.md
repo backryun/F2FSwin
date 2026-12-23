@@ -2,6 +2,12 @@
 
 시험 결과의 SHA-256과 수치는 각 절에 명시된 당시 빌드를 기준으로 한다.
 
+## 읽기 전용 볼륨의 종료 상태 · 2026년 12월 23일
+
+Windows 11 게스트에서 `f2fswin.sys`에만 Driver Verifier 표준 검사를 켜고 [Test-GuestDirty.ps1](Test-GuestDirty.ps1)을 실행했다. `FSCTL_IS_VOLUME_DIRTY`의 반환값은 기본 Linux 7.3.8 디스크에서 0, [생성기](New-TestDisk.py)의 `--recovery`와 `--remount` 사본에서 각각 1이었다. `--remount`는 마지막 체크포인트가 정상 종료를 표시하지만 이후의 로그가 남아 있는 경우다.
+
+4·8바이트 버퍼에 정확히 4바이트를 반환했다. 0·3바이트 버퍼나 일반 파일 핸들은 거부했고 출력 버퍼는 그대로였다. 두 복구 표본에서 각각 파일 4개의 길이와 SHA-256, 목록 두 번, 삭제된 이름, 희소 구간 경계와 쓰기 거부를 확인했다. 핸들을 다시 열어도 상태는 같았다. `fsutil dirty query`는 세 볼륨 모두 Win32 오류 19로 실패했다.
+
 ## 파일 시각의 100 ns 정밀도 · 2026년 12월 23일
 
 기본 [Linux 7.3.8 디스크](New-TestDisk.py)의 사본에서 [Test-GuestTimes.ps1](Test-GuestTimes.ps1)을 실행했다. Windows 11 게스트에서 `f2fswin.sys`에 Driver Verifier 표준 검사를 적용했다. 폴더 목록의 생성·접근·수정 시각과 `GetFileInformationByHandleEx`로 받은 네 시각을 원본 inode와 대조했다. `tiny.txt`, `sparse.bin`, `linux738\linux-7.3.8.txt` 모두 일치했다.
