@@ -52,6 +52,15 @@ symbolic link's own metadata.
 .\native\Get-F2FSwinStat.ps1 -LiteralPath 'T:\data.bin'
 ```
 
+To see how many runs of consecutive blocks a file occupies, use
+[Get-F2FSwinLayout.ps1](native/Get-F2FSwinLayout.ps1) with the same C#
+helper. Add `-Extents` for byte offsets and holes. This query supports
+plain files, including sparse files.
+
+```powershell
+.\native\Get-F2FSwinLayout.ps1 -LiteralPath 'T:\folder\large.bin'
+```
+
 For files protected by [fs-verity](native/README.md#fs-verity), F2FSwin
 checks each requested block against the root hash recorded on the volume.
 For [compressed files](tests/fixtures/combined-7.3.8.txt), it verifies the

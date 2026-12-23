@@ -714,6 +714,20 @@ instructions.
 
 ## File extents
 
+[Get-F2FSwinLayout.ps1](Get-F2FSwinLayout.ps1) uses the same
+[C# helper](F2FSwinDrive.cs) as the inode query. The summary counts
+contiguous data runs, data blocks and holes separately. `HoleBytes`
+includes only holes within the logical file size. An inline file has
+no separate data blocks. The optional `-Extents` output gives byte
+offsets and lengths in file order, with a null volume offset for a hole.
+The helper reads at most 256 entries per request.
+
+```powershell
+.\Get-F2FSwinLayout.ps1 -LiteralPath 'T:\folder\large.bin'
+Get-Item -LiteralPath 'R:\sparse.bin' | .\Get-F2FSwinLayout.ps1 -Extents |
+    Format-Table FileOffset, Length, VolumeOffset, Hole
+```
+
 For plain regular files [FSCTL_GET_RETRIEVAL_POINTERS](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fsa/f8a8bc64-0658-4753-9552-0a25f483b241)
 returns one entry per contiguous run. A VCN counts filesystem blocks
 from the start of the file. An LCN counts the same 4 KiB or 16 KiB blocks

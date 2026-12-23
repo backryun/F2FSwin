@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 using System;
+using System.Collections.Generic;
 using System.ComponentModel;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -61,23 +62,128 @@ namespace F2FSwin
         [DllImport("ntdll.dll")]
         static extern uint RtlNtStatusToDosError(int status);
 
+        static LinuxStat ReadStat(SafeFileHandle handle)
+        {
+            const int fileStatLxInformation = 70;
+            IoStatus io;
+            LinuxStat result;
+            uint size = (uint)Marshal.SizeOf(typeof(LinuxStat));
+            int status = NtQueryInformationFile(handle, out io, out result, size, fileStatLxInformation);
+            if (status < 0) throw new Win32Exception((int)RtlNtStatusToDosError(status));
+            if (io.Information.ToInt64() != size || (result.Flags & 7) != 7)
+                throw new IOException("Incomplete F2FS inode metadata.");
+            return result;
+        }
+
         public static LinuxStat Stat(string path, bool noFollow)
         {
             const uint readAttributes = 0x80, readEa = 0x8, backup = 0x02000000, openReparse = 0x00200000;
-            const int fileStatLxInformation = 70;
             using (var handle = CreateFile(path, readAttributes | readEa, 7, IntPtr.Zero, 3,
                                           backup | (noFollow ? openReparse : 0), IntPtr.Zero))
             {
                 if (handle.IsInvalid) throw new Win32Exception();
                 ReadLabel(handle);
+                return ReadStat(handle);
+            }
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct VolumeSize
+        {
+            public long Total, Available;
+            public uint Sectors, SectorBytes;
+        }
+
+        [DllImport("ntdll.dll")]
+        static extern int NtQueryVolumeInformationFile(SafeFileHandle handle, out IoStatus io,
+            out VolumeSize result, uint length, int infoClass);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool DeviceIoControl(SafeFileHandle handle, uint code, ref long input, int inputSize,
+            [Out] byte[] output, int size, out uint returned, IntPtr overlapped);
+
+        public sealed class Layout
+        {
+            public string Path { get; internal set; }
+            public long Length { get; internal set; }
+            public long BlockSize { get; internal set; }
+            public long DataRuns { get; internal set; }
+            public long HoleRuns { get; internal set; }
+            public long HoleBytes { get; internal set; }
+            public long DataBlocks { get; internal set; }
+            public bool Inline { get; internal set; }
+        }
+
+        public sealed class Extent
+        {
+            public string Path { get; internal set; }
+            public long FileOffset { get; internal set; }
+            public long Length { get; internal set; }
+            public long? VolumeOffset { get; internal set; }
+            public bool Hole { get { return !VolumeOffset.HasValue; } }
+        }
+
+        // Keep the same handle for filesystem identity, geometry, EOF and
+        // every continuation. Only a single response buffer is retained.
+        public static IEnumerator<object> GetLayout(string path, bool extents)
+        {
+            const uint retrievalPointers = 0x90073;
+            const int endOfFile = 38, moreData = 234;
+            using (var file = Open(path, 0x88)) // FILE_READ_ATTRIBUTES | FILE_READ_EA
+            {
+                ReadLabel(file);
+                LinuxStat stat = ReadStat(file);
+                if ((stat.Mode & 0xf000) != 0x8000 || stat.EndOfFile < 0)
+                    throw new IOException("Expected a regular F2FS file.");
+                VolumeSize size;
                 IoStatus io;
-                LinuxStat result;
-                uint size = (uint)Marshal.SizeOf(typeof(LinuxStat));
-                int status = NtQueryInformationFile(handle, out io, out result, size, fileStatLxInformation);
+                uint bytes = (uint)Marshal.SizeOf(typeof(VolumeSize));
+                int status = NtQueryVolumeInformationFile(file, out io, out size, bytes, 3);
                 if (status < 0) throw new Win32Exception((int)RtlNtStatusToDosError(status));
-                if (io.Information.ToInt64() != size || (result.Flags & 7) != 7)
-                    throw new IOException("Incomplete F2FS inode metadata.");
-                return result;
+                long block = checked((long)size.Sectors * size.SectorBytes);
+                if (io.Information.ToInt64() != bytes || (block != 4096 && block != 16384))
+                    throw new IOException("Invalid filesystem block size.");
+                var summary = new Layout { Path = path, BlockSize = block, Length = stat.EndOfFile };
+                byte[] result = new byte[16 + 256 * 16];
+                long limit = stat.EndOfFile == 0 ? 0 : 1 + (stat.EndOfFile - 1) / block;
+                long at = 0;
+                for (;;)
+                {
+                    long request = at;
+                    uint used;
+                    bool ok = DeviceIoControl(file, retrievalPointers, ref request, 8,
+                                              result, result.Length, out used, IntPtr.Zero);
+                    int error = ok ? 0 : Marshal.GetLastWin32Error();
+                    if (error == endOfFile && at == 0)
+                    {
+                        summary.Inline = stat.EndOfFile != 0;
+                        break;
+                    }
+                    if (error == 50) throw new NotSupportedException("Layout unavailable for compressed or fs-verity files.");
+                    if (!ok && error != moreData) throw new Win32Exception(error);
+                    if (used < 32 || used > result.Length || used % 16 != 0 ||
+                        BitConverter.ToUInt32(result, 0) != used / 16 - 1 || BitConverter.ToInt64(result, 8) != at)
+                        throw new IOException("Invalid extent response.");
+                    for (int pos = 16; pos < used; pos += 16)
+                    {
+                        long next = BitConverter.ToInt64(result, pos);
+                        long lcn = BitConverter.ToInt64(result, pos + 8);
+                        if (next <= at || next > limit || lcn < -1 || lcn > uint.MaxValue)
+                            throw new IOException("Invalid extent coordinates.");
+                        long start = checked(at * block);
+                        long length = (next == limit ? stat.EndOfFile : checked(next * block)) - start;
+                        if (lcn == -1) { ++summary.HoleRuns; summary.HoleBytes += length; }
+                        else { ++summary.DataRuns; summary.DataBlocks += next - at; }
+                        if (extents) yield return new Extent {
+                            Path = path, FileOffset = start, Length = length,
+                            VolumeOffset = lcn == -1 ? (long?)null : checked(lcn * block)
+                        };
+                        at = next;
+                    }
+                    if (ok != (at == limit)) throw new IOException("Incomplete extent response.");
+                    if (ok) break;
+                }
+                if (!extents) yield return summary;
             }
         }
 

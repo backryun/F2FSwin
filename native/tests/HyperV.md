@@ -8,6 +8,8 @@ Windows 11 게스트에서 [Test-GuestExtents.ps1](Test-GuestExtents.ps1)로 `FS
 
 5 GiB 희소 파일은 첫 블록, 빈 구간, 끝 블록을 반환했다. 빈 구간 중간에서 시작한 조회도 첫 VCN을 1로 돌려줬다. 인라인과 빈 파일은 EOF, 압축 및 fs-verity 파일은 지원하지 않음으로 반환했다. `fsutil file queryextents`는 이 게스트에서 NTFS 또는 ReFS가 필요하다는 메시지와 함께 올바른 구간을 출력했다.
 
+[Test-GuestLayout.ps1](Test-GuestLayout.ps1)로 [PowerShell 도구](../Get-F2FSwinLayout.ps1)의 요약과 개별 구간을 검사했다. 5 GiB 경계에서 마지막 154바이트만 포함했으며 빈 구간의 볼륨 오프셋은 비어 있었다. `--scattered` VHD의 `bulk.bin`은 4,294,979,641바이트, 1,048,580개 블록, 32,758개 데이터 구간으로 나왔다. 같은 디스크의 16 MiB 파일은 구간 하나였다.
+
 [Test-GuestDismount.ps1](Test-GuestDismount.ps1)의 `-MappedView`로 볼륨 기준점 0과 짧은 버퍼 거부를 검사했다. 파일 또는 매핑 사용 중 잠금은 거부됐고 명시적 잠금 해제, 핸들 닫기 두 경우 모두 다시 마운트한 파일의 SHA-256이 일치했다.
 
 ## 목록에서 확인한 파일을 ID로 열기 · 2026년 12월 23일
