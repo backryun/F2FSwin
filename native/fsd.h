@@ -11,6 +11,9 @@
 #define F2_NAME_MAX 255
 #define F2_PATH_BYTES 32760u
 #define F2_CACHE_READ_LIMIT (128u * 1024u)
+/* Larger steps were not faster in the guest. With 1 MiB, a volume lock
+ * right after a close was refused once. */
+#define F2_READ_AHEAD (64u * 1024u)
 typedef struct {
     int Length;
     uint8_t Bytes[F2_KEY_BYTES];

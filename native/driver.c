@@ -202,7 +202,8 @@ static NTSTATUS CheckReadResult(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATI
     return status;
 }
 
-/* Cc can acquire a clean stream while retiring its shared cache map.
+/* Cc acquires the stream around read-ahead on its worker threads, so a
+ * purge waits for it. Cc can also do so while retiring a shared cache map.
  * No data is writable, but refusing the acquisition can defer CLOSE. */
 static BOOLEAN AcquireCacheWork(PVOID context, BOOLEAN wait)
 {
@@ -262,7 +263,7 @@ static BOOLEAN TryCachedRead(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION 
     F2_FCB *f = c->Fcb;
     if (FlagOn(irp->Flags, IRP_PAGING_IO | IRP_NOCACHE) ||
         !FlagOn(file->Flags, FO_CACHE_SUPPORTED) ||
-        FlagOn(file->Flags, FO_NO_INTERMEDIATE_BUFFERING | FO_SEQUENTIAL_ONLY) ||
+        FlagOn(file->Flags, FO_NO_INTERMEDIATE_BUFFERING) ||
         out->Length > F2_CACHE_READ_LIMIT || KeGetCurrentIrql() != PASSIVE_LEVEL ||
         f->CacheDisabled || f->CacheStarting || !ExAcquireRundownProtection(&c->CachedReads))
         return FALSE;
@@ -280,8 +281,10 @@ static BOOLEAN TryCachedRead(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION 
             if (initialize) {
                 CC_FILE_SIZES sizes = {f->Header.AllocationSize, f->Header.FileSize, f->Header.ValidDataLength};
                 CcInitializeCacheMap(file, &sizes, FALSE, &CacheCallbacks, f);
-                /* Keep speculative reads and write-behind off. */
-                CcSetAdditionalCacheAttributes(file, TRUE, TRUE);
+                /* Cc detects sequential reads itself and skips read-ahead
+                 * on opens for random access. Nothing is ever written. */
+                CcSetAdditionalCacheAttributes(file, FALSE, TRUE);
+                CcSetReadAheadGranularity(file, F2_READ_AHEAD);
             }
             copied = CcCopyRead(file, &at, length, TRUE, out->Data, &result);
         } __except (FsRtlIsNtstatusExpected(GetExceptionCode()) ?

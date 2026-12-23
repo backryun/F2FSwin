@@ -244,7 +244,7 @@ NTSTATUS F2Open(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp)
     if (node.kind == F2_FILE && !node.inline_data && !node.verity && !node.compression &&
         !node.cluster_pages && !node.unsupported && node.size >= F2_CACHE_READ_LIMIT &&
         !v->Fs.recovery.count && !v->Fs.recovery.orphan_count &&
-        !FlagOn(opt, FILE_NO_INTERMEDIATE_BUFFERING | FILE_SEQUENTIAL_ONLY))
+        !FlagOn(opt, FILE_NO_INTERMEDIATE_BUFFERING))
         SetFlag(file->Flags, FO_CACHE_SUPPORTED);
     if (c->Volume) SetFlag(file->Flags, FO_VOLUME_OPEN);
     if (FlagOn(sp->Flags, SL_CASE_SENSITIVE)) SetFlag(file->Flags, FO_OPENED_CASE_SENSITIVE);

@@ -725,12 +725,18 @@ on the same file. Cleanup waits for in-flight copies on its own handle
 before releasing that handle's cache map. Verification disables further
 cached copies on existing streams.
 
-Sequential-only opens, unbuffered I/O, larger requests and mounts with
-replay or orphan records bypass this cache path. Speculative read-ahead
-and write-behind are disabled. The driver's `FastIoRead` routine always
-declines, so every read takes the IRP path. Small uncached requests,
-inline data, compressed files and fs-verity still use the locked parser.
-It also handles requests when all private readers are busy or unavailable.
+The Cache Manager detects sequential reads and fetches the next data in
+steps of 64 KiB from its own threads. It does not read ahead on opens
+for random access. Read-ahead still in progress after the last close
+can delay a volume lock. The [read-ahead test](tests/Test-GuestReadAhead.ps1)
+uses random access as its control on the `--scattered` disk.
+
+Unbuffered I/O, larger requests and mounts with replay or orphan records
+bypass this cache path. Write-behind is disabled. The driver's
+`FastIoRead` routine always declines, so every read takes the IRP path.
+Small uncached requests, inline data, compressed files and fs-verity
+still use the locked parser. It also handles requests when all private
+readers are busy or unavailable.
 
 Allocation queries use the same pool for address walks covering at least
 4 MiB of a file. This includes sparse and compressed storage sizes and
