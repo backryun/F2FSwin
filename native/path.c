@@ -28,7 +28,7 @@ typedef struct {
 #define NAME_BUCKETS 4096u
 #define NAME_PAGE_BYTES 65536u
 typedef struct _CHILD_ROW {
-    struct _CHILD_ROW *Next;
+    struct _CHILD_ROW *Next, *NextId;
     ULONG Ino;
     USHORT Bytes;
     WCHAR Name[1];
@@ -47,6 +47,9 @@ typedef struct _F2_NAMES {
     BOOLEAN Sensitive;
     WCHAR Prefix[512];
     CHILD_ROW *Bucket[NAME_BUCKETS];
+    USHORT ParentBytes;
+    WCHAR Parent[512];
+    CHILD_ROW *ById[NAME_BUCKETS];
 } NAMES;
 
 VOID F2DropNames(F2_VCB *v)
@@ -84,7 +87,55 @@ static BOOLEAN AddName(NAMES *names, ULONG ino, PCUNICODE_STRING name)
     RtlCopyMemory(row->Name, name->Buffer, name->Length);
     row->Next = names->Bucket[hash % NAME_BUCKETS];
     names->Bucket[hash % NAME_BUCKETS] = row;
+    row->NextId = names->ById[ino % NAME_BUCKETS];
+    names->ById[ino % NAME_BUCKETS] = row;
     return TRUE;
+}
+
+/* Keep the listed parent separate from the spelling-sensitive lookup
+ * prefix. It is never a shortcut for resolving a path supplied by a user. */
+VOID F2IndexParent(F2_VCB *v, const F2_CCB *parent)
+{
+    NAMES *names = v->Names;
+    if (!names || !names->Ino || names->Ino != parent->Fcb->Node.ino ||
+        names->ParentBytes || parent->ThroughLink || !parent->Name.Length ||
+        parent->Name.Length > sizeof(names->Parent) || parent->Name.Buffer[0] != L'\\') return;
+    RtlCopyMemory(names->Parent, parent->Name.Buffer, parent->Name.Length);
+    names->ParentBytes = parent->Name.Length;
+}
+
+/* A complete enumeration proves reachability. Never look up an arbitrary
+ * caller-supplied inode in the NAT. Ambiguous rows use the normal walk. */
+NTSTATUS F2OpenListedId(F2_VCB *v, ULONG ino, F2_CCB *c, F2_NODE *node)
+{
+    NAMES *names = v->Names;
+    if (!names || !names->Ino || !names->ParentBytes || ino == v->Fs.root.ino)
+        return STATUS_NOT_FOUND;
+    const CHILD_ROW *match = NULL;
+    for (const CHILD_ROW *p = names->ById[ino % NAME_BUCKETS]; p; p = p->NextId) {
+        if (p->Ino != ino) continue;
+        if (match) return STATUS_NOT_FOUND;
+        match = p;
+    }
+    if (!match) return STATUS_NOT_FOUND;
+    F2_NODE found;
+    int rc = f2_inode(&v->Fs, match->Ino, &found);
+    if (rc != F2_OK) return F2Status(v, rc);
+    if (found.kind != F2_FILE || found.links != 1 || found.unsupported) return STATUS_NOT_FOUND;
+    ULONG prefix = names->ParentBytes;
+    ULONG slash = prefix > sizeof(WCHAR) ? sizeof(WCHAR) : 0;
+    ULONG bytes = prefix + slash + match->Bytes;
+    PWCHAR full = ExAllocatePool2(POOL_FLAG_NON_PAGED, bytes + sizeof(WCHAR), F2_TAG);
+    if (!full) return STATUS_INSUFFICIENT_RESOURCES;
+    RtlCopyMemory(full, names->Parent, prefix);
+    if (slash) full[prefix / sizeof(WCHAR)] = L'\\';
+    RtlCopyMemory((PUCHAR)full + prefix + slash, match->Name, match->Bytes);
+    c->Name.Buffer = full;
+    c->Name.Length = (USHORT)bytes;
+    c->Name.MaximumLength = (USHORT)(bytes + sizeof(WCHAR));
+    c->ParentIno = names->Ino;
+    *node = found;
+    return STATUS_SUCCESS;
 }
 
 /* Directory queries may restart, skip entries, interleave handles or retry

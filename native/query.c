@@ -963,6 +963,7 @@ F2QueryDirectory(F2_VCB *v, F2_CCB *ccb, PIO_STACK_LOCATION stack,
 
         if (code == F2_END) {
             F2IndexName(v, parent, cursor, cursor, NULL, NULL);
+            F2IndexParent(v, ccb);
             status = *written != 0 ? STATUS_SUCCESS : initial ? STATUS_NO_SUCH_FILE : STATUS_NO_MORE_FILES;
             break;
         }

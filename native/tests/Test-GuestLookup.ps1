@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-only
 [CmdletBinding()]
-param([Parameter(Mandatory)][guid]$VMId, [string]$Letter = 'T', [switch]$Filtered)
+param([Parameter(Mandatory)][guid]$VMId, [string]$Letter = 'T', [switch]$Filtered, [switch]$ListedId)
 
 Set-StrictMode -Version 2
 $ErrorActionPreference = 'Stop'
@@ -102,6 +102,40 @@ namespace F2FSwinTests
             }
         }
 
+        public static void ReopenListed(string root)
+        {
+            string path = Directory.EnumerateFiles(root + @"many\", "document-*.txt").Last();
+            using (FileStream stream = File.OpenRead(path))
+            {
+                byte[] data = new byte[512];
+                IoStatus io;
+                if (NtQueryInformationFile(stream.SafeFileHandle, out io, data, 8, 6) != 0 ||
+                    io.Information.ToInt64() != 8) throw new IOException("Missing file ID.");
+                FileId id = new FileId { Size = Marshal.SizeOf(typeof(FileId)), Low = BitConverter.ToInt64(data, 0) };
+                foreach (int type in new[] { 0, 2 })
+                {
+                    id.Type = type;
+                    Stopwatch sw = Stopwatch.StartNew();
+                    using (var h = OpenFileById(stream.SafeFileHandle, ref id, 0x80000000, 7, IntPtr.Zero, 0))
+                    {
+                        sw.Stop();
+                        if (h.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
+                        if (NtQueryInformationFile(h, out io, data, (uint)data.Length, 9) != 0 ||
+                            Encoding.Unicode.GetString(data, 4, BitConverter.ToInt32(data, 0)) != path.Substring(2))
+                            throw new IOException("Wrong path from file ID.");
+                        byte[] expected = File.ReadAllBytes(path);
+                        using (var reopened = new FileStream(h, FileAccess.Read))
+                        {
+                            int n = reopened.Read(data, 0, data.Length);
+                            if (!data.Take(n).SequenceEqual(expected)) throw new IOException("Bad file ID data.");
+                        }
+                        Console.WriteLine("PASS {0}-bit ID {1} {2:F3} ms", type == 0 ? 64 : 128,
+                                          Path.GetFileName(path), sw.Elapsed.TotalMilliseconds);
+                    }
+                }
+            }
+        }
+
         private static void Links(SafeFileHandle file)
         {
             byte[] data = new byte[512];
@@ -179,6 +213,10 @@ namespace F2FSwinTests
     }
 }
 '@
+}
+if ($ListedId) {
+    [F2FSwinTests.Lookup]::ReopenListed($mount.Root)
+    return
 }
 if ($Filtered) {
     [F2FSwinTests.Lookup]::Filtered($mount.Root)

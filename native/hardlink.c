@@ -268,6 +268,8 @@ NTSTATUS F2OpenId(F2_VCB *v, PCUNICODE_STRING id, F2_CCB *c, F2_NODE *node)
     RtlCopyMemory(parts, p, bytes);
     if (parts[0] < v->Fs.root.ino || parts[1] || parts[2] || parts[3])
         return STATUS_INVALID_PARAMETER;
+    NTSTATUS status = F2OpenListedId(v, parts[0], c, node);
+    if (status != STATUS_NOT_FOUND) return status;
     return LookupId(v, parts[0], NULL, c, node);
 }
 

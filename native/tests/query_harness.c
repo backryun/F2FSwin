@@ -1226,11 +1226,13 @@ static void LargeListing(void)
     fcb.Node = volume.Fs.root;
     syntheticCount = 600;
     Handle();
+    RtlInitUnicodeString(&ccb.Name, L"\\");
     Check(RunQ(FileDirectoryInformation, SL_RETURN_SINGLE_ENTRY, sizeof(output), NULL) == STATUS_SUCCESS);
     Check(ccb.Cursor == 1);
     /* An EOF reached by skipping ahead cannot publish a partial index. */
     irp.Parameters.QueryDirectory.FileIndex = syntheticCount;
     Check(RunQ(FileNamesInformation, SL_INDEX_SPECIFIED, sizeof(output), NULL) == STATUS_NO_MORE_FILES);
+    Check(F2OpenListedId(&volume, 1000, &resolved, &node) == STATUS_NOT_FOUND);
     ULONG probes = probeCalls;
     Check(ResolvePath(L"\\n00001599", NULL, SL_CASE_SENSITIVE, 0, &resolved, &node) == STATUS_SUCCESS);
     Check(node.ino == 1599 && probeCalls > probes);
@@ -1238,10 +1240,16 @@ static void LargeListing(void)
 
     /* Filtered scans must index skipped names too. Revisit a short-buffer row. */
     Handle();
+    RtlInitUnicodeString(&ccb.Name, L"\\");
     UNICODE_STRING pattern = RTL_CONSTANT_STRING(L"n0000100?");
     Check(RunQ(FileNamesInformation, 0, 14, &pattern) == STATUS_BUFFER_OVERFLOW && ccb.Cursor == 0);
     Check(RunQ(FileFullDirectoryInformation, 0, sizeof(output), NULL) == STATUS_SUCCESS);
     Check(RunQ(FileFullDirectoryInformation, 0, sizeof(output), NULL) == STATUS_NO_MORE_FILES);
+    RtlZeroMemory(&resolved, sizeof(resolved));
+    Check(F2OpenListedId(&volume, 1599, &resolved, &node) == STATUS_SUCCESS);
+    CheckName(L"\\n00001599", resolved.Name.Buffer, resolved.Name.Length);
+    Check(resolved.ParentIno == volume.Fs.root.ino);
+    ReleasePath(&resolved);
     Handle();
     probes = probeCalls;
     ULONG calls = nextCalls;
@@ -1341,9 +1349,37 @@ static void SiblingOpens(void)
     Check(f2_inode(&volume.Fs, largeDir, &node) == F2_OK);
     fcb.Node = node;
     Handle();
+    RtlInitUnicodeString(&ccb.Name, L"\\directory");
+    ccb.ThroughLink = TRUE;
     while (RunQ(FileNamesInformation, 0, sizeof(output), NULL) == STATUS_SUCCESS)
         Check(written);
     Check(volume.Names);
+    Check(F2OpenListedId(&volume, LINK_CHILD, &resolved, &node) == STATUS_NOT_FOUND);
+    Handle();
+    RtlInitUnicodeString(&ccb.Name, L"\\Sub\\Nested");
+    while (RunQ(FileNamesInformation, 0, sizeof(output), NULL) == STATUS_SUCCESS)
+        Check(written);
+    ULONG id[4] = {LINK_CHILD};
+    UNICODE_STRING binary = {sizeof(id), sizeof(id), (PWCHAR)id};
+    ULONG before = nextCalls, beforeReads = inodeCalls;
+    RtlZeroMemory(&resolved, sizeof(resolved));
+    Check(F2OpenListedId(&volume, LINK_CHILD + 4096, &resolved, &node) == STATUS_NOT_FOUND);
+    Check(inodeCalls == beforeReads);
+    Check(F2OpenListedId(&volume, 40, &resolved, &node) == STATUS_NOT_FOUND);
+    failAllocation = 1;
+    Check(F2OpenId(&volume, &binary, &resolved, &node) == STATUS_INSUFFICIENT_RESOURCES);
+    failInode = 1;
+    Check(F2OpenId(&volume, &binary, &resolved, &node) == STATUS_IO_DEVICE_ERROR);
+    for (USHORT size = 8; size <= 16; size += 8) {
+        binary.Length = size;
+        RtlZeroMemory(&resolved, sizeof(resolved));
+        Check(F2OpenId(&volume, &binary, &resolved, &node) == STATUS_SUCCESS);
+        Check(node.ino == LINK_CHILD && resolved.ParentIno == LINK_NESTED);
+        CheckName(L"\\Sub\\Nested\\Child", resolved.Name.Buffer, resolved.Name.Length);
+        ReleasePath(&resolved);
+    }
+    Check(!volume.LinkIndex && nextCalls == before);
+    puts("PASS listed IDs, canonical paths, collision, symlink exclusion, stale inode I/O and allocation retry.");
     Handle(); /* Release the search pattern, keeping the volume index. */
     /* A symlink to the indexed directory must still be followed each time. */
     for (int i = 0; i < 2; ++i) {
@@ -1378,6 +1414,7 @@ static void SiblingOpens(void)
     Check(ResolvePath(path, NULL, SL_CASE_SENSITIVE, 0, &resolved, &node) == STATUS_IO_DEVICE_ERROR);
     ReleasePath(&resolved);
     F2DropNames(&volume);
+    Check(F2OpenListedId(&volume, LINK_CHILD, &resolved, &node) == STATUS_NOT_FOUND);
     F2DropInodes(&volume);
     failNext = 1;
     CheckPathError(path, 0, STATUS_IO_DEVICE_ERROR);

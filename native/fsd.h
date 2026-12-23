@@ -114,6 +114,8 @@ VOID F2ScheduleRetirement(F2_VCB *v);
 NTSTATUS F2Open(F2_VCB *v, PIO_STACK_LOCATION stack);
 NTSTATUS F2Resolve(F2_VCB *v, PIO_STACK_LOCATION sp, F2_CCB *c, F2_NODE *node);
 NTSTATUS F2OpenId(F2_VCB *v, PCUNICODE_STRING id, F2_CCB *c, F2_NODE *node);
+NTSTATUS F2OpenListedId(F2_VCB *v, ULONG ino, F2_CCB *c, F2_NODE *node);
+VOID F2IndexParent(F2_VCB *v, const F2_CCB *parent);
 VOID F2DropLinkIndex(F2_VCB *v);
 VOID F2DropNames(F2_VCB *v);
 VOID F2IndexName(F2_VCB *v, const F2_NODE *dir, uint64_t cursor, uint64_t next,

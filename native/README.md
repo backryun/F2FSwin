@@ -454,9 +454,16 @@ It avoids building a volume index for that query. If the final component
 was a followed symlink or no parent was recorded, the driver falls back
 to the ordinary enumeration.
 
-The [lookup](hardlink.c) walks directories from the mounted root without
-following symbolic links. File IDs are inode numbers zero-extended to 64
-or 128 bits. Opening a regular file by ID selects the first reachable name.
+File IDs are inode numbers zero-extended to 64 or 128 bits. After a complete
+listing through a path without symlinks, the driver can reopen a single-link
+regular file by ID using that directory's index. It requires one matching
+name and rechecks the inode. The parent path can contain up to 512 UTF-16
+code units. The reverse lookup adds 4,096 pointers to the index and one
+pointer per name within the same 2 MiB storage budget.
+
+Otherwise [the driver](hardlink.c) walks directories from the mounted root
+without following symbolic links. Opening a regular file with multiple
+links by ID selects the first reachable name.
 The first query records names and parent directories in an inode index.
 Later queries reuse those entries and resume the walk if more names are
 needed. The driver checks the inode again before opening it. The walk
