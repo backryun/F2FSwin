@@ -379,6 +379,14 @@ after 16 batches without a useful hit. Each first use of a prefetched
 entry restores one batch. A failed transfer retries the requested inode
 alone unless the device reports a media change or requires verification.
 
+If an inode is corrupt, the listing still returns the entry's name and
+file ID, with zero size and 1970-01-01 timestamps. The type recorded in
+the directory entry decides whether it appears as a directory. Opening
+the entry fails with `STATUS_FILE_CORRUPT_ERROR`. After an I/O error the
+listing keeps its position so the caller can retry. The
+[guest test](tests/Test-GuestInodeErrors.ps1) damages one file and one
+directory in the sample.
+
 The volume's `CASEFOLD` feature enables per-directory matching. Only a
 directory marked `+F` uses [Unicode 12.1 tables](vendor/unicode/README.md).
 For ordinary opens and literal directory queries, [f2unicode.c](f2unicode.c)
@@ -689,9 +697,10 @@ cached copies on existing streams.
 
 Sequential-only opens, unbuffered I/O, larger requests and mounts with
 replay or orphan records bypass this cache path. Speculative read-ahead
-and write-behind are disabled. Small uncached requests, inline data,
-compressed files and fs-verity still use the locked parser. It also
-handles requests when all private readers are busy or unavailable.
+and write-behind are disabled. The driver's `FastIoRead` routine always
+declines, so every read takes the IRP path. Small uncached requests,
+inline data, compressed files and fs-verity still use the locked parser.
+It also handles requests when all private readers are busy or unavailable.
 
 Allocation queries use the same pool for address walks covering at least
 4 MiB of a file. This includes sparse and compressed storage sizes and

@@ -1002,6 +1002,16 @@ F2QueryDirectory(F2_VCB *v, F2_CCB *ccb, PIO_STACK_LOCATION stack,
             BOOLEAN prefetch = batch && (!filtered || streak == FILTER_WARMUP);
             status = DirectoryInode(v, ccb, entry.ino,
                                     format->Type != FileDirectoryInformation, prefetch, &node, &eaSize);
+            if (status == STATUS_FILE_CORRUPT_ERROR) {
+                /* The name is still valid. Report it without metadata so that
+                 * one damaged inode cannot hide the entries after it. Opening
+                 * it still fails. An I/O error keeps the cursor for a retry. */
+                RtlZeroMemory(&node, sizeof(node));
+                node.ino = entry.ino;
+                node.kind = entry.type == F2_DENTRY_DIRECTORY ? F2_DIR : F2_FILE;
+                eaSize = 0;
+                status = STATUS_SUCCESS;
+            }
             if (!NT_SUCCESS(status)) {
                 if (*written != 0) status = STATUS_SUCCESS;
                 break;

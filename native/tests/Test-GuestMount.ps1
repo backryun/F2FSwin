@@ -45,6 +45,7 @@ param(
     [Parameter(ParameterSetName='Lzo')][switch]$Lzo,
     [Parameter(ParameterSetName='Fragmented')][switch]$Fragmented,
     [Parameter(ParameterSetName='ExternalHole')][switch]$ExternalHole,
+    [Parameter(ParameterSetName='InodeErrors')][switch]$InodeErrors,
     [Parameter(ParameterSetName='Sample')][switch]$Sample
 )
 $ErrorActionPreference = 'Stop'
@@ -320,6 +321,10 @@ if ($Bulk) {
 } elseif ($Fragmented) {
     $diskId = [guid]'6a0f6cea-7917-41bc-b2b6-6db3f67afb96'
     $partId = [guid]'e68bec5e-e86e-42c1-b17a-fbfd031aee0e'
+    $writeProbe = 'hello.txt'
+} elseif ($InodeErrors) {
+    $diskId = [guid]'4e8812ac-e566-4927-97f9-c684e1d0c188'
+    $partId = [guid]'56b9f907-0d30-470f-b252-eca50da3d985'
     $writeProbe = 'hello.txt'
 } elseif ($Sample) {
     $diskId = [guid]'3efb2aea-86ba-4dfa-8d96-79820e817e64'

@@ -211,6 +211,15 @@ FRAGMENTED = DiskLayout(
     UUID("0889ed53-76d5-4a45-9905-ef04f68889a2"),
     GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
 )
+INODE_ERRORS = DiskLayout(
+    "inode-errors",
+    Fixture(SAMPLE.path, "bc37db67f9a454d8e710713b011df3a7ffd96afb554135f2d3f7c31ade43dd80",
+            "F2FS Inode Errors"),
+    UUID("4e8812ac-e566-4927-97f9-c684e1d0c188"),
+    UUID("56b9f907-0d30-470f-b252-eca50da3d985"),
+    UUID("e12b0f12-d73e-40a6-a7a6-d25242f2da6a"),
+    GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
+)
 CASEFOLD_READ_ONLY = DiskLayout(
     "casefold-7.3.8",
     Fixture(FIXTURES / "casefold-7.3.8.img.gz",
@@ -812,6 +821,15 @@ def write_disk(path, layout=READ_ONLY):
             disk.write(struct.pack("<I", checksum))
             disk.seek(start + 24 + 142)
             disk.write(payload[142:143])
+        if layout == INODE_ERRORS:
+            # Clear the link counts of crowded/entry-120.txt and folder. Both
+            # names stay in their directories, ahead of intact entries.
+            validate(original.hexdigest() == SAMPLE.sha256, "sample source SHA-256")
+            for block_no, links in ((6780, 1), (6658, 2)):
+                location = PARTITION_OFFSET + block_no * 4096 + 12
+                validate(read_at(disk, location, 4) == struct.pack("<I", links), "original link count")
+                disk.seek(location)
+                disk.write(bytes(4))
         if layout == VERITY_CORRUPT:
             # Offsets come from the mapped Linux 7.3.8 fixture. Change only
             # the two indicated payload bytes on the unpublished copy.
@@ -921,6 +939,8 @@ def main():
                          help="Remove one data block below the first indirect node of large.bin.")
     options.add_argument("--fragmented", dest="layout", action="store_const", const=FRAGMENTED,
                          help="Interleave 8 MiB of the sample's large.bin across four segments.")
+    options.add_argument("--inode-errors", dest="layout", action="store_const", const=INODE_ERRORS,
+                         help="Damage one file inode and one directory inode in the sample.")
     options.add_argument("--casefold", dest="layout", action="store_const", const=CASEFOLD_READ_ONLY,
                          help="Create a read-only Linux 7.3.8 disk with casefold directories.")
     options.add_argument("--xattr", dest="layout", action="store_const", const=XATTR_READ_ONLY,

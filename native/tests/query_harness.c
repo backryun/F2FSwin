@@ -45,6 +45,8 @@ enum {
     FOLD_EXPANDING_DIR, FOLD_EXPANDING_FILE
 };
 static BOOLEAN TestLinks;
+static ULONG corruptIno;
+static UCHAR syntheticType = F2_DENTRY_REGULAR;
 static ULONG largeDir;
 static ULONG nextCalls, probeCalls, syntheticCount, failNext, inodeCalls, failInode;
 static int probeResult = F2_END;
@@ -123,7 +125,7 @@ int f2_next(F2_VOLUME *v, const F2_NODE *dir, uint64_t *cursor, F2_ENTRY *out)
         if (*cursor >= syntheticCount) return F2_END;
         out->ino = (ULONG)*cursor + 1000;
         out->length = (USHORT)sprintf_s((char *)out->name, sizeof(out->name), "n%08lu", out->ino);
-        out->type = 1;
+        out->type = syntheticType;
         ++*cursor;
         return F2_OK;
     }
@@ -176,6 +178,7 @@ int f2_inode(F2_VOLUME *v, uint32_t ino, F2_NODE *out)
     UNREFERENCED_PARAMETER(v);
     ++inodeCalls;
     if (failInode && !--failInode) return F2_IO;
+    if (corruptIno && ino == corruptIno) return F2_BAD;
     memset(out, 0, sizeof(*out));
     out->ino = ino;
     if (syntheticCount && ino >= 1000 && ino - 1000 < syntheticCount) {
@@ -1217,6 +1220,72 @@ static void BatchedListing(void)
     puts("PASS directory read-ahead, filters, throttling, verify, failed batch and single-page retry.");
 }
 
+/* A corrupt inode keeps its name, ID and type hint. Listing continues. */
+static void CorruptListing(void)
+{
+    static const FILE_INFORMATION_CLASS types[] = {
+        FileDirectoryInformation, FileFullDirectoryInformation, FileIdBothDirectoryInformation
+    };
+    F2_NODE saved = volume.Fs.root, node;
+    F2_CCB resolved;
+    volume.Fs.root.size = 40960;
+    fcb.Node = volume.Fs.root;
+    syntheticCount = 600;
+    corruptIno = 1300;
+    for (ULONG pass = 0; pass < 2 * RTL_NUMBER_OF(types); ++pass) {
+        FILE_INFORMATION_CLASS type = types[pass / 2];
+        syntheticType = pass & 1 ? F2_DENTRY_DIRECTORY : F2_DENTRY_REGULAR;
+        ULONG seen = 0;
+        NTSTATUS status;
+        F2DropInodes(&volume);
+        Handle();
+        while ((status = RunQ(type, 0, sizeof(output), NULL)) == STATUS_SUCCESS) {
+            for (PUCHAR p = output;;) {
+                PFILE_DIRECTORY_INFORMATION row = (PFILE_DIRECTORY_INFORMATION)p;
+                WCHAR expected[16];
+                ULONG ino = 1000 + seen++;
+                swprintf_s(expected, RTL_NUMBER_OF(expected), L"n%08lu", ino);
+                CheckName(expected, type == FileDirectoryInformation ? row->FileName :
+                          type == FileFullDirectoryInformation ? ((PFILE_FULL_DIR_INFORMATION)p)->FileName :
+                          ((PFILE_ID_BOTH_DIR_INFORMATION)p)->FileName, row->FileNameLength);
+                Check(row->FileAttributes == (ULONG)(FILE_ATTRIBUTE_READONLY |
+                      (ino == corruptIno && (pass & 1) ? FILE_ATTRIBUTE_DIRECTORY : 0)));
+                if (type == FileIdBothDirectoryInformation)
+                    Check(((PFILE_ID_BOTH_DIR_INFORMATION)p)->FileId.QuadPart == ino);
+                if (type != FileDirectoryInformation)
+                    Check(!((PFILE_FULL_DIR_INFORMATION)p)->EaSize);
+                if (ino == corruptIno) Check(!row->EndOfFile.QuadPart && !row->AllocationSize.QuadPart);
+                if (!row->NextEntryOffset) break;
+                p += row->NextEntryOffset;
+            }
+        }
+        Check(status == STATUS_NO_MORE_FILES && seen == syntheticCount);
+    }
+    /* The placeholder must not be cached as a valid inode. */
+    Check(ResolvePath(L"\\n00001300", NULL, 0, 0, &resolved, &node) == STATUS_FILE_CORRUPT_ERROR);
+    ReleasePath(&resolved);
+
+    /* An I/O error before the same entry leaves the cursor for a retry. */
+    F2DropInodes(&volume);
+    Handle();
+    irp.Parameters.QueryDirectory.FileIndex = corruptIno - 1000;
+    failInode = 1;
+    Check(RunQ(FileDirectoryInformation, SL_INDEX_SPECIFIED | SL_RETURN_SINGLE_ENTRY,
+               sizeof(output), NULL) == STATUS_IO_DEVICE_ERROR && !written);
+    Check(ccb.Cursor == corruptIno - 1000);
+    Check(RunQ(FileDirectoryInformation, SL_RETURN_SINGLE_ENTRY, sizeof(output), NULL) == STATUS_SUCCESS);
+    Check(ccb.Cursor == corruptIno - 999);
+
+    syntheticCount = corruptIno = 0;
+    syntheticType = F2_DENTRY_REGULAR;
+    volume.Fs.root = fcb.Node = saved;
+    F2DropNames(&volume);
+    F2DropInodes(&volume);
+    Handle();
+    Check(!allocations);
+    puts("PASS listings past a corrupt inode, type hint, open failure and I/O retry.");
+}
+
 static void LargeListing(void)
 {
     F2_NODE node;
@@ -1434,6 +1503,7 @@ static void Paths(void)
     HardLinks();
     SingleLinks();
     Indexes();
+    CorruptListing();
     LargeListing();
     SiblingOpens();
     CheckPath(L"\\", L"\\", LINK_ROOT, F2_DIR, 3);

@@ -33,6 +33,7 @@
 #define F2_SPECIAL 3u
 #define F2_SYMLINK 4u
 #define F2_DENTRY_REGULAR 1u
+#define F2_DENTRY_DIRECTORY 2u
 #define F2_DENTRY_SYMLINK 7u
 #define F2_SYMLINK_MAX (F2_BLOCK - 1u)
 #define F2_ENCODING_STRICT 1u

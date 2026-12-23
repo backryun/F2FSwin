@@ -224,6 +224,30 @@ static VOID ReleaseCacheWork(PVOID context)
     FsRtlExitFileSystem();
 }
 
+/* Always take the IRP path, which checks locks and media state. A cached
+ * file object has a PrivateCacheMap, and NtReadFile then calls FastIoRead
+ * without checking for a missing table or routine. */
+static _Success_(return) FAST_IO_READ DeclineFastRead;
+_Use_decl_annotations_
+static BOOLEAN DeclineFastRead(PFILE_OBJECT file, PLARGE_INTEGER offset, ULONG length, BOOLEAN wait,
+                               ULONG key, PVOID buffer, PIO_STATUS_BLOCK iosb, PDEVICE_OBJECT device)
+{
+    UNREFERENCED_PARAMETER(file);
+    UNREFERENCED_PARAMETER(offset);
+    UNREFERENCED_PARAMETER(length);
+    UNREFERENCED_PARAMETER(wait);
+    UNREFERENCED_PARAMETER(key);
+    UNREFERENCED_PARAMETER(buffer);
+    UNREFERENCED_PARAMETER(iosb);
+    UNREFERENCED_PARAMETER(device);
+    return FALSE;
+}
+
+static FAST_IO_DISPATCH FastIo = {
+    .SizeOfFastIoDispatch = sizeof(FastIo),
+    .FastIoRead = DeclineFastRead
+};
+
 static CACHE_MANAGER_CALLBACKS CacheCallbacks = {
     AcquireCacheWork, ReleaseCacheWork, AcquireCacheWork, ReleaseCacheWork
 };
@@ -792,6 +816,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING servicePath)
      * object. Its control device must have a distinct object name. */
     UNICODE_STRING name = RTL_CONSTANT_STRING(L"\\FileSystem\\F2FSwinControl");
     for (ULONG i = 0; i <= IRP_MJ_MAXIMUM_FUNCTION; ++i) driver->MajorFunction[i] = Dispatch;
+    driver->FastIoDispatch = &FastIo;
     NTSTATUS status = IoCreateDevice(driver, 0, &name, FILE_DEVICE_DISK_FILE_SYSTEM,
                                     FILE_DEVICE_SECURE_OPEN, FALSE, &Control);
     if (!NT_SUCCESS(status)) return status;

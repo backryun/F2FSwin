@@ -2,6 +2,21 @@
 
 시험 결과의 SHA-256과 수치는 각 절에 명시된 당시 빌드를 기준으로 한다.
 
+## 손상된 inode가 있는 목록과 Fast I/O 테이블 · 2026년 12월 23일
+
+`b3cf3b7`에 두 가지 수정을 적용한 드라이버를 Windows 11 게스트에서 Driver Verifier 표준 검사와 함께 시험했다. [New-TestDisk.py](New-TestDisk.py)의 `--inode-errors`는 기본 표본에서 `crowded\entry-120.txt`와 `folder`의 링크 수를 0으로 바꾼다. 디렉터리 항목은 그대로 둔다.
+
+[Test-GuestInodeErrors.ps1](Test-GuestInodeErrors.ps1)을 두 번 반복한 결과는 다음과 같다.
+
+* 루트의 이름 4개와 `crowded`의 이름 240개가 모두 나왔다. 손상된 파일은 크기 0, 손상된 디렉터리는 디렉터리 속성으로 표시됐고 수정 시각은 둘 다 1970년 1월 1일이었다.
+* 손상된 두 항목을 열면 Win32 오류 1392가 반환됐다. 나머지 239개 파일의 내용은 모두 일치했다.
+
+이전 드라이버는 이 디스크로 시험하지 않았다. 호스트의 [query_harness.c](query_harness.c) 시험은 수정 전 `query.c`에서 실패하고 수정 후 통과한다.
+
+Fast I/O 테이블을 등록한 뒤 `--scattered` VHD에서 [Test-GuestCache.ps1](Test-GuestCache.ps1)을 다시 실행했다. 같은 핸들로 즉시 재읽기한 3회 중앙값은 조각난 구간 4,022.8 MiB/s, 연속 구간 4,121.2 MiB/s였다. 테이블이 없을 때의 커널 오류는 `ntoskrnl` 코드를 읽어 판단한 것이며 실제로 재현하지는 않았다.
+
+`-Mode Edges`, 읽기 취소 24건, 바이트 범위 잠금, 링크, `--lookup` 목록 검색, 1·8스레드 읽기, 4 GiB 경계 매핑, 일반 및 `-MappedView` 분리 시험도 통과했다. 4 GiB + 12,345바이트를 NTFS로 복사한 파일의 SHA-256이 일치했다. 이번 부팅에서 시스템 이벤트 41·1001·6008과 디스크·스토리지 이벤트 7·11·15·51·129·153은 0건이었다. VHD 5개는 쓰기 0건이었고 분리 후 SHA-256이 원본과 일치했다. Hyper-V `ErrorCount`는 연결 직후와 분리 직전 모두 각각 3이었다.
+
 ## 일반 파일의 Windows 캐시 · 2026년 12월 23일
 
 Windows 11 x64 게스트에서 `f2fswin.sys`에 Driver Verifier 표준 검사를 적용했다. 아래 페이징 시험과 같은 VHD, 체크포인트, 구간, 순서로 [Test-GuestCache.ps1](Test-GuestCache.ps1)을 실행했다. `0ef8326`과 캐시 적용 후의 3회 중앙값을 비교했다. 호스트 캐시는 비우지 않았다.
