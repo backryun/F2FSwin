@@ -567,9 +567,13 @@ Earlier verified blocks in a failed multi-block request may already be
 in the caller's buffer. Discard that buffer on error.
 
 The driver uses [Windows CNG](https://learn.microsoft.com/en-us/windows/win32/api/bcrypt/nf-bcrypt-bcryptcreatehash)
-and reuses verified tree blocks only within the current read. The
-protected path reads one filesystem page at a time. Ordinary files keep their
-batched reads. The stored root hash detects inconsistent blocks. A party
+and reuses verified tree blocks only within the current read. For plain
+files it stages up to 128 KiB of consecutive data pages in private memory.
+Each block still needs its own successful verification before copying.
+Holes and physical gaps end a run. Tree pages, compressed files and
+low-memory reads use one filesystem page at a time.
+
+The stored root hash detects inconsistent blocks. A party
 that replaces the whole image can also replace that hash. F2FSwin does
 not authenticate the publisher or transfer fs-verity protection to an
 NTFS copy.

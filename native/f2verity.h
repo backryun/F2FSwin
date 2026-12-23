@@ -17,6 +17,7 @@ int f2_read_verified(F2_VOLUME *v, const F2_NODE *node, const F2_VERITY *proof,
                      uint64_t offset, uint8_t *out, uint32_t length, uint32_t *done,
                      const volatile uint8_t *cancel);
 
-/* Internal transport for file data and hidden metadata pages. */
-int f2_verity_page(F2_VOLUME *v, const F2_NODE *node, uint64_t page, uint8_t *out, int metadata,
-                   const volatile uint8_t *cancel);
+/* A NULL count requests exactly one hidden metadata page. Payload reads
+ * return the number of whole pages staged for verification before EOF. */
+int f2_verity_pages(F2_VOLUME *v, const F2_NODE *node, uint64_t page, uint8_t *out,
+                    uint32_t capacity, uint32_t *count, const volatile uint8_t *cancel);

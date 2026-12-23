@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 [CmdletBinding()]
-param([Parameter(Mandatory)][guid]$VMId, [string]$Letter = 'T', [switch]$Corrupt)
+param([Parameter(Mandatory)][guid]$VMId, [string]$Letter = 'T', [switch]$Corrupt,
+      [ValidateRange(0,5)][int]$Rounds = 0)
 
 Set-StrictMode -Version 2
 $ErrorActionPreference = 'Stop'
@@ -188,6 +189,36 @@ namespace F2FSwinTests
             }
         }
 
+        public static void Measure(string root, int rounds)
+        {
+            byte[] expected = FilePattern(Sha256Length, (byte)'A');
+            using (var handle = Open(Path.Combine(root, "sha256.bin")))
+            {
+                foreach (int size in new[] { 16384, 65536, 131072, 524288 })
+                {
+                    byte[] buffer = new byte[size];
+                    for (int round = 1; round <= rounds; round++)
+                    {
+                        long elapsed = 0;
+                        for (int pass = 0; pass < 8; pass++)
+                        for (int offset = 0; offset < 524288; offset += size)
+                        {
+                            Array.Clear(buffer, 0, size);
+                            ulong transferred;
+                            long start = System.Diagnostics.Stopwatch.GetTimestamp();
+                            int status = ReadAt(handle, buffer, offset, out transferred);
+                            elapsed += System.Diagnostics.Stopwatch.GetTimestamp() - start;
+                            Check(status == Success && transferred == (ulong)size, "Short verified read.");
+                            for (int i = 0; i < size; i++)
+                                if (buffer[i] != expected[offset+i]) throw new IOException("Incorrect bytes.");
+                        }
+                        Console.WriteLine("{0,3} KiB #{1} {2:F2} MiB/s", size / 1024, round,
+                            4.0 * System.Diagnostics.Stopwatch.Frequency / elapsed);
+                    }
+                }
+            }
+        }
+
         public static string Verify(string root, bool corrupt)
         {
             var payloads = new Dictionary<string, byte[]> {
@@ -226,6 +257,8 @@ namespace F2FSwinTests
                 CheckBadRange(file, "sha256.bin", bad - 31, 62, 31);
                 CheckRange(file, "sha256.bin", payloads["sha256.bin"], bad + Block, 257);
                 CheckBadRange(file, "sha256.bin", bad, 257, 0);
+                CheckBadRange(file, "sha256.bin", 0, 128 * Block, bad);
+                CheckRange(file, "sha256.bin", payloads["sha256.bin"], 0, bad);
             }
             using (SafeFileHandle file = Open(sha512Path))
             {
@@ -233,10 +266,11 @@ namespace F2FSwinTests
                 CheckBadRange(file, "sha512.bin", 64 * Block + 37, 257, 0);
                 CheckRange(file, "sha512.bin", payloads["sha512.bin"], Sha512Length, 257);
             }
-            return "PASS fs-verity: five CRC failures returned zero bytes, healthy data and EOF still readable.";
+            return "PASS fs-verity: six CRC failures returned zero bytes, healthy data and EOF still readable.";
         }
     }
 }
 '@
 }
 [F2FSwinTests.Verity]::Verify($mount.Root, [bool]$Corrupt)
+if ($Rounds -and !$Corrupt) { [F2FSwinTests.Verity]::Measure($mount.Root, $Rounds) }

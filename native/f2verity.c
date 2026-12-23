@@ -92,7 +92,7 @@ int f2_open_verity(F2_VOLUME *v, const F2_NODE *node, F2_VERITY *proof)
     uint32_t size;
     int status = location(v, node, raw, &pos, &size);
     if (status != F2_OK) return status;
-    status = f2_verity_page(v, node, pos / v->block_size, raw, 1, NULL);
+    status = f2_verity_pages(v, node, pos / v->block_size, raw, 1, NULL, NULL);
     if (status != F2_OK) return status;
 
     /* location() requires 1 KiB alignment, so the 256-byte descriptor
@@ -122,7 +122,7 @@ int f2_open_verity(F2_VOLUME *v, const F2_NODE *node, F2_VERITY *proof)
     return F2_OK;
 }
 
-/* One untrusted data page, a salted hash input and one authenticated
+/* Untrusted data pages, a salted hash input and one authenticated
  * block per level. The cache is scoped to this read, including paging I/O. */
 typedef struct {
     uint64_t index[F2_VERITY_LEVELS];
@@ -166,7 +166,7 @@ static int verify_path(F2_VOLUME *v, const F2_NODE *node, const F2_VERITY *proof
         const uint8_t *entry = block + pos % v->block_size;
         if (work->index[level] != index) {
             if (cancel && *cancel) return F2_CANCELLED;
-            int status = f2_verity_page(v, node, pos / v->block_size, block, 1, cancel);
+            int status = f2_verity_pages(v, node, pos / v->block_size, block, 1, NULL, cancel);
             if (status != F2_OK) return status;
             status = verify_block(v, proof, work, entry, expected);
             if (status != F2_OK) return status;
@@ -196,15 +196,29 @@ int f2_read_verified(F2_VOLUME *v, const F2_NODE *node, const F2_VERITY *proof,
 
     VERIFY_READ work;
     uint32_t page_size = v->block_size;
-    work.data = workspace(v, node, (1 + proof->levels) * page_size + proof->bytes + MAX_PREFIX);
+    uint64_t end = (offset + length - 1) / page_size + 1;
+    uint64_t requested = end - offset / page_size;
+    uint32_t extra = proof->levels * page_size + proof->bytes + MAX_PREFIX;
+    uint32_t pages = 1;
+    if (!node->cluster_pages && v->read_blocks) {
+        uint32_t units = v->read_limit < F2_DEFAULT_READ_BLOCKS ? v->read_limit : F2_DEFAULT_READ_BLOCKS;
+        uint32_t limit = units / (page_size / F2_BLOCK);
+        if (limit > 1) pages = requested < limit ? (uint32_t)requested : limit;
+    }
+    work.data = workspace(v, node, pages * page_size + extra);
+    if (!work.data && pages > 1) {
+        pages = 1;
+        work.data = workspace(v, node, page_size + extra);
+    }
     if (!work.data) return F2_NO_MEMORY;
-    work.input = work.data + page_size;
+    work.input = work.data + pages * page_size;
     work.tree = work.input + proof->bytes + MAX_PREFIX;
     memset(work.index, 0xff, sizeof(work.index));
     memset(work.input, 0, MAX_PREFIX);
     memcpy(work.input, proof->salt, proof->salt_bytes);
 
-    uint64_t loaded = UINT64_MAX;
+    uint64_t loaded = 0;
+    uint32_t count = 0;
     uint32_t copied = 0;
     while (copied < length) {
         if (cancel && *cancel) return F2_CANCELLED;
@@ -212,18 +226,21 @@ int f2_read_verified(F2_VOLUME *v, const F2_NODE *node, const F2_VERITY *proof,
         int status = verify_path(v, node, proof, &work, offset / proof->bytes, cancel, &expected);
         if (status != F2_OK) return status;
         uint64_t page = offset / page_size;
-        if (page != loaded) {
+        if (page - loaded >= count) {
             if (cancel && *cancel) return F2_CANCELLED;
-            status = f2_verity_page(v, node, page, work.data, 0, cancel);
+            uint32_t capacity = end - page < pages ? (uint32_t)(end - page) : pages;
+            status = f2_verity_pages(v, node, page, work.data, capacity, &count, cancel);
             if (status != F2_OK) return status;
+            if (cancel && *cancel) return F2_CANCELLED;
             uint64_t valid = node->size - page * page_size;
-            if (valid < page_size) memset(work.data + valid, 0, page_size - (uint32_t)valid);
+            uint32_t bytes = count * page_size;
+            if (valid < bytes) memset(work.data + valid, 0, bytes - (uint32_t)valid);
             loaded = page;
         }
         uint32_t skip = (uint32_t)(offset % proof->bytes);
         uint32_t take = proof->bytes - skip;
         if (take > length - copied) take = length - copied;
-        const uint8_t *data = work.data + offset % page_size - skip;
+        const uint8_t *data = work.data + (page - loaded) * page_size + offset % page_size - skip;
         status = verify_block(v, proof, &work, data, expected);
         if (status != F2_OK) return status;
         if (cancel && *cancel) return F2_CANCELLED;

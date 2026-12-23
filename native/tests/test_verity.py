@@ -438,6 +438,64 @@ def test_cancel_and_workspace(dll, data, nodes):
     print("PASS cancellable verification without copying the cancelled block, workspace refusal and retry.")
 
 
+def test_verified_batches(dll, data, nodes):
+    node = nodes["sha256.bin"]
+    payload = PAYLOADS["sha256.bin"]
+    first = physical(data, node, 0) // BLOCK_SIZE
+    runs = []
+    flag = c.c_uint8()
+
+    class TracedImage(Image):
+        cancel = False
+
+        def read_blocks(self, context, index, count, dest):
+            status = super().read_blocks(context, index, count, dest)
+            if index == first:
+                runs.append(count)
+                if self.cancel:
+                    flag.value = 1
+            return status
+
+    image = TracedImage(data, batch=True)
+    with opened(dll, image) as volume:
+        pinned = open_verity(volume, node)
+        start, size = 37, 39 * BLOCK_SIZE
+        expected = payload[start:start + size]
+        dll.workspace_limit(volume.handle, 4 * BLOCK_SIZE + 128)
+        assert checked_read(volume, node, start, size, context=pinned)[0] == expected
+        assert not runs
+        dll.workspace_limit(volume.handle, 0xffffffff)
+        for limit, want in ((7, 7), (256, 32)):
+            dll.set_read_limit(volume.handle, limit)
+            assert checked_read(volume, node, start, size, context=pinned)[0] == expected
+            assert runs.pop() == want
+        assert checked_read(volume, node, 1, BLOCK_SIZE, context=pinned)[0] == payload[1:1 + BLOCK_SIZE]
+        assert runs.pop() == 2
+
+        for name in ("sha256.bin", "sha512.bin", "sparse.bin"):
+            original = PAYLOADS[name]
+            got, region = checked_read(volume, nodes[name], 9, len(original) + 23)
+            assert got == original[9:] and region[len(got):] == bytes([FILL]) * 32
+
+        image.failed.add(first + 5)
+        _, region = checked_read(volume, node, start, size, IO, context=pinned)
+        assert region == bytes([FILL]) * size
+        image.failed.clear()
+        image.cancel = True
+        _, region = checked_read(volume, node, start, size, CANCELLED, context=pinned, cancel=flag)
+        assert flag.value and region == bytes([FILL]) * size
+        image.cancel = False
+        bad = 5 * BLOCK_SIZE
+        address = physical(data, node, bad) + 37
+        image.flip(address)
+        _, region = checked_read(volume, node, start, size, INTEGRITY, context=pinned)
+        assert region[:bad - start] == payload[start:bad]
+        assert region[bad - start:] == bytes([FILL]) * (size - bad + start)
+        image.flip(address)
+        assert checked_read(volume, node, start, size, context=pinned)[0] == expected
+    print("PASS verified runs respect transfer and memory limits, EOF, holes, CRC, cancellation and I/O errors.")
+
+
 def main():
     dll = c.CDLL(str(Path(sys.argv[1]).resolve()))
     bind(dll)
@@ -454,6 +512,7 @@ def main():
     test_packed_blocks(dll, data, nodes["sparse.bin"])
     test_pinned_state(dll, data, nodes)
     test_cancel_and_workspace(dll, data, nodes)
+    test_verified_batches(dll, data, nodes)
 
 
 if __name__ == "__main__":

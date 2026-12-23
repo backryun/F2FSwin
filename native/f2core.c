@@ -2004,11 +2004,17 @@ int f2_storage_size(F2_VOLUME *v, const F2_NODE *node, uint64_t *bytes, const vo
 /* A verity descriptor and its tree follow EOF. Apply the normal allocation
  * checks for this layout, with an independent upper bound on logical pages.
  * The verifier passes private storage, never the caller's output buffer. */
-int f2_verity_page(F2_VOLUME *v, const F2_NODE *node, uint64_t page, uint8_t *out, int metadata,
-                   const volatile uint8_t *cancel)
+int f2_verity_pages(F2_VOLUME *v, const F2_NODE *node, uint64_t page, uint8_t *out,
+                    uint32_t capacity, uint32_t *count, const volatile uint8_t *cancel)
 {
-    if (!node->verity || node->unsupported || node->kind != F2_FILE || node->inline_data)
+    if (!node->verity || node->unsupported || node->kind != F2_FILE || node->inline_data ||
+        !capacity || (!count && capacity != 1))
         return F2_BAD;
+    if (count) {
+        uint64_t end = node->size / v->block_size + (node->size % v->block_size != 0);
+        if (page >= end || capacity > end - page) return F2_BAD;
+        *count = 1;
+    }
     uint8_t version;
     int status = load_inode_page(v, node, &version);
     if (status != F2_OK) return status;
@@ -2025,9 +2031,27 @@ int f2_verity_page(F2_VOLUME *v, const F2_NODE *node, uint64_t page, uint8_t *ou
         return F2_OK;
     }
     if (!block) {
-        if (metadata) return F2_BAD;
+        if (!count) return F2_BAD;
         memset(out, 0, v->block_size);
         return F2_OK;
+    }
+    if (count && capacity > 1 && !node->cluster_pages && v->read_blocks) {
+        uint32_t limit = run_limit(v);
+        if (limit > capacity) limit = capacity;
+        while (*count < limit) {
+            uint32_t next;
+            if (cancel && *cancel) return F2_CANCELLED;
+            status = address_for_page(v, node, version, path, page + *count, &next);
+            if (status != F2_OK) return status;
+            if ((uint64_t)block + *count != next) break;
+            ++*count;
+        }
+        if (*count > 1) {
+            uint32_t units = v->block_size / F2_BLOCK;
+            if (cancel && *cancel) return F2_CANCELLED;
+            return v->read_blocks(v->context, (uint64_t)block * units, *count * units, out)
+                == F2_OK ? F2_OK : F2_IO;
+        }
     }
     return read_fs_block(v, block, out);
 }
