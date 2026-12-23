@@ -10,6 +10,7 @@
 #define F2_TAG 'oR2F'
 #define F2_NAME_MAX 255
 #define F2_PATH_BYTES 32760u
+#define F2_CACHE_READ_LIMIT (128u * 1024u)
 typedef struct {
     int Length;
     uint8_t Bytes[F2_KEY_BYTES];
@@ -25,12 +26,15 @@ typedef struct _F2_FCB {
     PFILE_LOCK Locks; /* Allocated on the first byte-range lock, shared by inode. */
     ULONG References;
     ULONG ActiveOpens;
+    BOOLEAN CacheDisabled; /* Do not reuse cached bytes across media verification. */
+    BOOLEAN CacheStarting;
     F2_NODE Node;
     F2_VERITY *Verity; /* Optional trailing allocation, shared by hard links. */
 } F2_FCB;
 
 typedef struct _F2_CCB {
     F2_FCB *Fcb;
+    EX_RUNDOWN_REF CachedReads; /* Drained by CLEANUP outside the volume gate. */
     BOOLEAN Volume;
     BOOLEAN Cleaned;
     BOOLEAN FirstQuery;
@@ -75,6 +79,8 @@ typedef struct _F2_VCB {
     ULONG MountId;
     ULONG NextOpenId;
     BOOLEAN DismountPending; /* logical dismount while the owner still holds VPB_LOCKED */
+    BOOLEAN Purging;
+    ULONG CacheCleanups;
     BOOLEAN Dismounted;
     BOOLEAN Removing;
     PFILE_OBJECT LockOwner;
@@ -135,6 +141,7 @@ BOOLEAN F2MatchesKey(const F2_NAME_KEY *key, PCUNICODE_STRING name);
 NTSTATUS F2GetReparse(F2_CCB *c, PVOID buffer, ULONG size, PULONG_PTR written);
 PSECTION_OBJECT_POINTERS F2ReleaseFile(F2_VCB *v, PFILE_OBJECT file, PEPROCESS process, BOOLEAN close);
 VOID F2DropLocks(F2_VCB *v);
+VOID F2PurgeIdleStreams(F2_VCB *v, ULONG allowedOpens);
 VOID F2Unlock(F2_VCB *v);
 NTSTATUS F2DecodeName(const F2_ENTRY *entry, UNICODE_STRING *name); /* caller supplies buffer */
 NTSTATUS F2EaSize(F2_VCB *v, const F2_NODE *node, PULONG size);

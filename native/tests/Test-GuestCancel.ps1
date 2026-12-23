@@ -5,6 +5,7 @@ param(
     [Parameter(Mandatory)][guid]$VMId,
     [string]$Letter = 'T',
     [string]$BulkManifest,
+    [switch]$Cached,
     [switch]$Ranges,
     [switch]$Extents,
     [switch]$CountOnly,
@@ -14,6 +15,9 @@ param(
 )
 Set-StrictMode -Version 2
 $ErrorActionPreference = 'Stop'
+if ($Cached -and ($BulkManifest -or $Ranges -or $Extents -or $CountOnly)) {
+    throw 'Use -Cached on the sample disk without an allocation query.'
+}
 if (($Ranges -and $Extents) -or ($CountOnly -and ($Ranges -or $Extents))) {
     throw 'Select one allocation query per trial.'
 }
@@ -270,7 +274,7 @@ namespace F2FSwinTests
         }
 
         public static Report Run(string path, long size, long offset, int length, string expected, int attempts,
-                                 int timeout, int trial, bool ranges, bool extents, bool countOnly)
+                                 int timeout, int trial, bool ranges, bool extents, bool countOnly, bool cached)
         {
             uint code = countOnly ? 0x9042bu : extents ? 0x90073u : ranges ? 0x940cfu : 0u;
             if (countOnly)
@@ -300,12 +304,17 @@ namespace F2FSwinTests
             Report report = new Report();
             report.RequestedReads = attempts;
             report.BeforeSha256 = CheckRead(ReadOnce(path, size, offset, buffer, false, timeout, code), buffer, expected);
+            // The full sample read bypasses Cc. Choose a different 128 KiB
+            // window for each cancellation and check any completed copy
+            // against the full, independently verified sample.
+            byte[] target = cached ? new byte[128 * 1024] : buffer;
             Stopwatch clock = Stopwatch.StartNew();
             for (int i = 0; i < attempts && RemainingMilliseconds(clock, trial) > 0; ++i)
             {
                 // An attempt already started can use the rest of its own timeout.
-                if (code != 0) Array.Clear(buffer, 0, buffer.Length);
-                ReadAttempt read = ReadOnce(path, size, offset, buffer, true, timeout, code);
+                if (code != 0 || cached) Array.Clear(target, 0, target.Length);
+                int pos = cached ? (i * 37 % (buffer.Length / target.Length)) * target.Length : 0;
+                ReadAttempt read = ReadOnce(path, size, offset + pos, target, true, timeout, code);
                 ++report.IssuedReads;
                 if (read.CancellationAccepted)
                     ++report.AcceptedCancels;
@@ -314,15 +323,19 @@ namespace F2FSwinTests
                 report.CancelCallsWithNoPendingIo += read.NoPendingIoCalls;
                 if (read.ReadError == ErrorOperationAborted)
                 {
-                    if (countOnly && read.BytesRead != 0)
-                        throw new IOException("Cancelled count returned partial data.");
+                    if ((countOnly || cached) && read.BytesRead != 0)
+                        throw new IOException("Cancelled request returned partial data.");
                     ++report.AbortedReads;
                     if (read.CancellationAccepted)
                         ++report.AbortedAfterAcceptedCancel;
                 }
                 else
                 {
-                    CheckRead(read, buffer, expected);
+                    string digest = expected;
+                    if (cached)
+                        using (SHA256 sha = SHA256.Create())
+                            digest = BitConverter.ToString(sha.ComputeHash(buffer, pos, target.Length)).Replace("-", "");
+                    CheckRead(read, target, digest);
                     ++report.CompletedReads;
                 }
             }
@@ -338,11 +351,12 @@ namespace F2FSwinTests
 $operation = if ($Ranges) { 'FSCTL_QUERY_ALLOCATED_RANGES' }
              elseif ($Extents) { 'FSCTL_GET_RETRIEVAL_POINTERS' }
              elseif ($CountOnly) { 'FSCTL_GET_RETRIEVAL_POINTER_COUNT' }
+             elseif ($Cached) { 'ReadFile (128 KiB buffered)' }
              else { 'ReadFile' }
 "Cancellation trial on $path with $operation"
 $report = [F2FSwinTests.GuestCancelProbe]::Run(
     $path, $size, $offset, $length, $expected, $Attempts, $ReadTimeoutSeconds * 1000, $TrialSeconds * 1000,
-    [bool]$Ranges, [bool]$Extents, [bool]$CountOnly)
+    [bool]$Ranges, [bool]$Extents, [bool]$CountOnly, [bool]$Cached)
 $report | Format-List
 if ($report.AbortedAfterAcceptedCancel -eq 0) {
     throw "INCONCLUSIVE: no $operation returned ERROR_OPERATION_ABORTED after an accepted cancel request."

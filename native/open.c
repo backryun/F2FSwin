@@ -29,6 +29,66 @@ static VOID DestroyFcb(_In_ __drv_freesMem(Mem) F2_FCB *f)
     ExFreePoolWithTag(f, F2_TAG);
 }
 
+static VOID ReleaseStream(F2_FCB *f)
+{
+    if (--f->References == 0) {
+        NT_ASSERT(!f->ActiveOpens);
+        RemoveEntryList(&f->Link);
+        DestroyFcb(f);
+    }
+}
+
+/* Cc may retain a cleaned file object even when no user has a view.
+ * Gate protects the list and pins. Calling Cc or MM can synchronously
+ * reenter CLOSE, so retain only this stream and resume at its live link.
+ * The lock/remove caller still checks every file object after the walk. */
+VOID F2PurgeIdleStreams(F2_VCB *v, ULONG allowedOpens)
+{
+    if (v->Purging || v->CacheCleanups || v->ActiveOpens != allowedOpens ||
+        v->Dismounted || v->Removing || v->LockOwner || v->FileObjects == allowedOpens)
+        return;
+    v->Purging = TRUE;
+    PLIST_ENTRY link = v->Files.Flink;
+    while (link != &v->Files && !v->Dismounted && !v->Removing) {
+        F2_FCB *f = CONTAINING_RECORD(link, F2_FCB, Link);
+        if (f->ActiveOpens || f->Node.kind != F2_FILE) {
+            link = link->Flink;
+            continue;
+        }
+        ++f->References;
+        ExReleaseResourceLite(&v->Gate);
+        __try {
+            ExAcquireResourceExclusiveLite(&f->Resource, TRUE);
+            __try {
+                /* Query only. A live user mapping prevents the purge. */
+                if (MmCanFileBeTruncated(&f->Sections, NULL)) {
+                    (void)CcPurgeCacheSection(&f->Sections, NULL, 0, FALSE);
+                    (void)MmForceSectionClosed(&f->Sections, TRUE);
+                }
+            } __finally {
+                ExReleaseResourceLite(&f->Resource);
+            }
+        } __finally {
+            ExAcquireResourceExclusiveLite(&v->Gate, TRUE);
+            link = f->Link.Flink;
+            ReleaseStream(f);
+            if (AbnormalTermination()) v->Purging = FALSE;
+        }
+    }
+    /* Deferred closes can take Gate. Drop all resources before waiting
+     * and leave the final object count check to the caller. */
+    if (v->FileObjects != allowedOpens && KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        ExReleaseResourceLite(&v->Gate);
+        __try {
+            (void)CcWaitForCurrentLazyWriterActivity();
+        } __finally {
+            ExAcquireResourceExclusiveLite(&v->Gate, TRUE);
+            if (AbnormalTermination()) v->Purging = FALSE;
+        }
+    }
+    v->Purging = FALSE;
+}
+
 static NTSTATUS GetStream(F2_VCB *v, const F2_NODE *node, F2_FCB **result)
 {
     for (PLIST_ENTRY link = v->Files.Flink; link != &v->Files; link = link->Flink) {
@@ -120,11 +180,7 @@ PSECTION_OBJECT_POINTERS F2ReleaseFile(F2_VCB *v, PFILE_OBJECT file, PEPROCESS p
     --v->FileObjects;
     F2Trace(v, L"close", c, 0);
     FreeOpen(c);
-    if (--f->References == 0) {
-        NT_ASSERT(!f->ActiveOpens);
-        RemoveEntryList(&f->Link);
-        DestroyFcb(f);
-    }
+    ReleaseStream(f);
     return NULL;
 }
 
@@ -138,7 +194,7 @@ NTSTATUS F2Open(F2_VCB *v, PIO_STACK_LOCATION sp)
         FILE_WRITE_ATTRIBUTES | FILE_DELETE_CHILD | DELETE | WRITE_DAC | WRITE_OWNER |
         GENERIC_WRITE | GENERIC_ALL;
 
-    if (v->LockOwner || v->Removing) return STATUS_ACCESS_DENIED;
+    if (v->LockOwner || v->Removing || v->Purging) return STATUS_ACCESS_DENIED;
     if (FlagOn(sp->Flags, SL_OPEN_TARGET_DIRECTORY | SL_OPEN_PAGING_FILE) ||
         FlagOn(opt, FILE_DELETE_ON_CLOSE) || (disposition != FILE_OPEN && disposition != FILE_OPEN_IF) ||
         FlagOn(access, mutations)) return STATUS_MEDIA_WRITE_PROTECTED;
@@ -177,6 +233,7 @@ NTSTATUS F2Open(F2_VCB *v, PIO_STACK_LOCATION sp)
     ++v->FileObjects;
     ++v->ActiveOpens;
     c->OpenId = ++v->NextOpenId;
+    ExInitializeRundownProtection(&c->CachedReads);
     c->Fcb = f;
     c->Access = access;
     c->FirstQuery = TRUE;
@@ -184,6 +241,11 @@ NTSTATUS F2Open(F2_VCB *v, PIO_STACK_LOCATION sp)
     file->FsContext2 = c;
     file->Vpb = v->Vpb;
     file->SectionObjectPointer = &f->Sections;
+    if (node.kind == F2_FILE && !node.inline_data && !node.verity && !node.compression &&
+        !node.cluster_pages && !node.unsupported && node.size >= F2_CACHE_READ_LIMIT &&
+        !v->Fs.recovery.count && !v->Fs.recovery.orphan_count &&
+        !FlagOn(opt, FILE_NO_INTERMEDIATE_BUFFERING | FILE_SEQUENTIAL_ONLY))
+        SetFlag(file->Flags, FO_CACHE_SUPPORTED);
     if (c->Volume) SetFlag(file->Flags, FO_VOLUME_OPEN);
     if (FlagOn(sp->Flags, SL_CASE_SENSITIVE)) SetFlag(file->Flags, FO_OPENED_CASE_SENSITIVE);
     return STATUS_SUCCESS;

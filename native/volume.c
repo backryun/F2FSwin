@@ -667,6 +667,10 @@ NTSTATUS F2Mount(PDRIVER_OBJECT driver, PIO_STACK_LOCATION stack)
 NTSTATUS F2Verify(F2_VCB *v, PVPB vpb)
 {
     if (v->Dismounted || v->Vpb != vpb) return STATUS_WRONG_VOLUME;
+    /* A view can outlive its handle. Never purge a live mapping or
+     * serve future buffered reads from a pre-verify cache map. */
+    for (PLIST_ENTRY entry = v->Files.Flink; entry != &v->Files; entry = entry->Flink)
+        CONTAINING_RECORD(entry, F2_FCB, Link)->CacheDisabled = TRUE;
     F2DrainReads(v);
     F2DropLinkIndex(v);
     F2DropNames(v);

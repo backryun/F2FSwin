@@ -5,7 +5,7 @@ param(
     [Parameter(Mandatory)][guid]$VMId,
     [Parameter(Mandatory)][string]$Manifest,
     [string]$Letter = 'T',
-    [ValidateSet('Both','Mapped','Read')][string]$Mode = 'Both',
+    [ValidateSet('Both','Mapped','Read','Edges')][string]$Mode = 'Both',
     [ValidateRange(1,5)][int]$Rounds = 1
 )
 Set-StrictMode -Version 2
@@ -13,7 +13,8 @@ $ErrorActionPreference = 'Stop'
 $disk = Get-Content -LiteralPath $Manifest -Raw -Encoding UTF8 | ConvertFrom-Json
 $file = $disk.files.'bulk.bin'
 if ($disk.partition_sha256 -cne '6f6c78308bff4754f868ef3586b121c315c56ca04ba3cd89fc27a27bac98ee0e' -or
-    $disk.chunk_bytes -ne 1MB -or $file.size -ne 4GB + 12345 -or $file.chunks.Count -ne 4097) {
+    $disk.chunk_bytes -ne 1MB -or $file.size -ne 4GB + 12345 -or $file.chunks.Count -ne 4097 -or
+    @($file.chunks -cnotmatch '^[0-9a-f]{64}$').Count) {
     throw 'Use the manifest of the pinned --scattered image.'
 }
 $mount = & "$PSScriptRoot\Test-GuestMount.ps1" -VMId $VMId -Letter $Letter -Bulk
@@ -119,8 +120,51 @@ namespace F2FSwinTests {
             }
         }
 
+        static void Edges(string path, string[] hashes) {
+            const int tail = 12345, request = 65537;
+            long start = 4095L * MiB;
+            byte[] buf = new byte[MiB + tail + request];
+            // Leave three bytes below 4 GiB for a single unaligned read
+            // that crosses the boundary and ends in a short transfer.
+            using (var second = Open(path)) {
+                using (var first = Open(path)) {
+                    first.Position = start;
+                    second.Position = start + MiB - 3;
+                    int pos = 0;
+                    while (pos < MiB - 3) {
+                        int n = Math.Min(request, MiB - 3 - pos);
+                        if (first.Read(buf, pos, n) != n) throw new EndOfStreamException();
+                        pos += n;
+                    }
+                    if (second.Read(buf, pos, request) != tail + 3 ||
+                        second.Position != second.Length || second.Read(buf, 0, 1) != 0)
+                        throw new IOException("Wrong length or position at EOF.");
+                    Verify(buf, 1, hashes, 4095);
+                    using (var sha = SHA256.Create()) {
+                        string hash = BitConverter.ToString(sha.ComputeHash(buf, MiB, tail)).Replace("-", "");
+                        if (!String.Equals(hash, hashes[4096], StringComparison.OrdinalIgnoreCase))
+                            throw new IOException("Wrong tail above 4 GiB.");
+                    }
+                }
+                // The handle that populated the first MiB has been cleaned.
+                second.Position = start;
+                for (int pos = 0; pos < MiB; pos += Step)
+                    if (second.Read(buf, pos, Step) != Step) throw new EndOfStreamException();
+                Verify(buf, 1, hashes, 4095);
+                if (second.Read(buf, 0, Step) != tail || second.Position != second.Length)
+                    throw new IOException("Short tail after closing first handle.");
+                for (int i = 0; i < tail; ++i)
+                    if (buf[i] != buf[MiB + i]) throw new IOException("Tail changed.");
+            }
+            Console.WriteLine("PASS two opens, cleanup, unaligned 4 GiB crossing, EOF and tail hashes.");
+        }
+
         public static void Run(string path, string[] hashes, string mode, int rounds) {
             if (IntPtr.Size != 8) throw new PlatformNotSupportedException("Use x64 PowerShell.");
+            if (mode == "Edges") {
+                for (int r = 0; r < rounds; ++r) Edges(path, hashes);
+                return;
+            }
             byte[] buf = new byte[128 * MiB];
             long[] ticks = new long[buf.Length / Step];
             for (int i = 0; i < buf.Length; i += 4096) buf[i] = 1;
@@ -139,4 +183,4 @@ namespace F2FSwinTests {
 '@
 }
 [F2FSwinTests.CacheProbe]::Run($mount.Root + 'bulk.bin', [string[]]$file.chunks, $Mode, $Rounds)
-'PASS first and repeat passes, all MiB digests, read-only volume and write denial.'
+if ($Mode -ne 'Edges') { 'PASS first and repeat passes, all MiB digests, read-only volume and write denial.' }

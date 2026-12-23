@@ -202,6 +202,87 @@ static NTSTATUS CheckReadResult(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATI
     return status;
 }
 
+/* Cc can acquire a clean stream while retiring its shared cache map.
+ * No data is writable, but refusing the acquisition can defer CLOSE. */
+static BOOLEAN AcquireCacheWork(PVOID context, BOOLEAN wait)
+{
+    F2_FCB *f = context;
+    FsRtlEnterFileSystem();
+    if (IoGetTopLevelIrp() || !ExAcquireResourceSharedLite(&f->Resource, wait)) {
+        FsRtlExitFileSystem();
+        return FALSE;
+    }
+    IoSetTopLevelIrp((PIRP)FSRTL_CACHE_TOP_LEVEL_IRP);
+    return TRUE;
+}
+
+static VOID ReleaseCacheWork(PVOID context)
+{
+    F2_FCB *f = context;
+    IoSetTopLevelIrp(NULL);
+    ExReleaseResourceLite(&f->Resource);
+    FsRtlExitFileSystem();
+}
+
+static CACHE_MANAGER_CALLBACKS CacheCallbacks = {
+    AcquireCacheWork, ReleaseCacheWork, AcquireCacheWork, ReleaseCacheWork
+};
+
+/* Cc can issue a paging IRP on this very stream. Never enter it with
+ * Gate held or use the lower-read pin, which verification drains under
+ * Gate. CLEANUP waits for the handle pin only after dropping Gate. */
+static BOOLEAN TryCachedRead(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp,
+                             LONGLONG offset, OUTPUT *out, uint32_t *done, NTSTATUS *status)
+{
+    PFILE_OBJECT file = sp->FileObject;
+    F2_FCB *f = c->Fcb;
+    if (FlagOn(irp->Flags, IRP_PAGING_IO | IRP_NOCACHE) ||
+        !FlagOn(file->Flags, FO_CACHE_SUPPORTED) ||
+        FlagOn(file->Flags, FO_NO_INTERMEDIATE_BUFFERING | FO_SEQUENTIAL_ONLY) ||
+        out->Length > F2_CACHE_READ_LIMIT || KeGetCurrentIrql() != PASSIVE_LEVEL ||
+        f->CacheDisabled || f->CacheStarting || !ExAcquireRundownProtection(&c->CachedReads))
+        return FALSE;
+
+    BOOLEAN initialize = file->PrivateCacheMap == NULL;
+    if (initialize) f->CacheStarting = TRUE;
+    LARGE_INTEGER at;
+    at.QuadPart = offset;
+    ULONG length = (ULONG)min(out->Length, f->Node.size - (uint64_t)offset);
+    IO_STATUS_BLOCK result = {0};
+    BOOLEAN copied = FALSE;
+    ExReleaseResourceLite(&v->Gate);
+    __try {
+        __try {
+            if (initialize) {
+                CC_FILE_SIZES sizes = {f->Header.AllocationSize, f->Header.FileSize, f->Header.ValidDataLength};
+                CcInitializeCacheMap(file, &sizes, FALSE, &CacheCallbacks, f);
+                /* Keep speculative reads and write-behind off. */
+                CcSetAdditionalCacheAttributes(file, TRUE, TRUE);
+            }
+            copied = CcCopyRead(file, &at, length, TRUE, out->Data, &result);
+        } __except (FsRtlIsNtstatusExpected(GetExceptionCode()) ?
+                    EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+            result.Status = GetExceptionCode();
+        }
+    } __finally {
+        ExAcquireResourceExclusiveLite(&v->Gate, TRUE);
+        if (initialize) f->CacheStarting = FALSE;
+        ExReleaseRundownProtection(&c->CachedReads);
+    }
+    /* Resource pressure may still allow a direct read. Recheck the
+     * handle, media and cancellation before taking that fallback. */
+    if (result.Status == STATUS_INSUFFICIENT_RESOURCES) {
+        *status = CheckReadResult(v, c, irp, sp, STATUS_SUCCESS);
+        return !NT_SUCCESS(*status);
+    }
+    *status = CheckReadResult(v, c, irp, sp, result.Status);
+    if (!NT_SUCCESS(*status)) return TRUE;
+    if (!copied || f->CacheDisabled) return FALSE;
+    if (result.Information != length) *status = STATUS_DEVICE_DATA_ERROR;
+    else *done = length;
+    return TRUE;
+}
+
 static NTSTATUS ReadFileData(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp,
                              OUTPUT *out, PULONG_PTR written)
 {
@@ -228,8 +309,10 @@ static NTSTATUS ReadFileData(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION 
     /* Leave an outstanding lower-device read alone until its completion
      * routine releases our bounce buffer. Poll between logical blocks. */
     NTSTATUS status;
-    if (F2TryPrivateRead(v, &c->Fcb->Node, (uint64_t)offset, out->Data, out->Length,
-                         &received, irp, &status)) {
+    if (TryCachedRead(v, c, irp, sp, offset, out, &received, &status)) {
+        if (!NT_SUCCESS(status)) return status;
+    } else if (F2TryPrivateRead(v, &c->Fcb->Node, (uint64_t)offset, out->Data, out->Length,
+                                &received, irp, &status)) {
         status = CheckReadResult(v, c, irp, sp, status);
         if (!NT_SUCCESS(status)) return status;
     } else {
@@ -384,6 +467,9 @@ static NTSTATUS FileSystemControl(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCA
     case FSCTL_IS_VOLUME_MOUNTED: return STATUS_SUCCESS;
     case FSCTL_LOCK_VOLUME:
         if (!CanLockVolume(irp)) return STATUS_PRIVILEGE_NOT_HELD;
+        F2PurgeIdleStreams(v, 1);
+        if (v->Purging || v->Dismounted || v->Removing || c->Cleaned || irp->Cancel)
+            return STATUS_ACCESS_DENIED;
         F2Trace(v, L"lock", c, IoGetRequestorProcessId(irp));
         /* A cleaned file object can still carry a mapped section. Never
          * treat CLEANUP alone as permission for an exclusive lock. */
@@ -436,7 +522,8 @@ static NTSTATUS Pnp(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp, PULONG_PTR writt
     UCHAR minor = sp->MinorFunction;
     F2Trace(v, L"pnp", NULL, minor);
     if (minor == IRP_MN_QUERY_REMOVE_DEVICE) {
-        if (v->FileObjects) return STATUS_DEVICE_BUSY;
+        F2PurgeIdleStreams(v, 0);
+        if (v->FileObjects || v->Purging || v->Dismounted || v->Removing) return STATUS_DEVICE_BUSY;
         v->Removing = TRUE;
     }
     if (minor == IRP_MN_CANCEL_REMOVE_DEVICE) v->Removing = FALSE;
@@ -610,8 +697,15 @@ static NTSTATUS DispatchVolume(PDEVICE_OBJECT device, PIRP irp, PIO_STACK_LOCATI
             ExAcquireResourceExclusiveLite(&v->Gate, TRUE);
         }
         PSECTION_OBJECT_POINTERS sections = NULL;
+        F2_CCB *cleanup = NULL;
         __try {
             if (sp->MajorFunction == IRP_MJ_CLEANUP || sp->MajorFunction == IRP_MJ_CLOSE) {
+                F2_CCB *handle = sp->FileObject->FsContext2;
+                if (sp->MajorFunction == IRP_MJ_CLEANUP && handle && !handle->Cleaned &&
+                    !handle->Volume && handle->Fcb->Node.kind == F2_FILE) {
+                    cleanup = handle;
+                    ++v->CacheCleanups;
+                }
                 sections = F2ReleaseFile(v, sp->FileObject, IoGetRequestorProcess(irp),
                                          (BOOLEAN)(sp->MajorFunction == IRP_MJ_CLOSE));
                 status = STATUS_SUCCESS;
@@ -625,12 +719,21 @@ static NTSTATUS DispatchVolume(PDEVICE_OBJECT device, PIRP irp, PIO_STACK_LOCATI
         }
         if (v->Dismounted && !v->Retiring && !v->FileObjects) F2ScheduleRetirement(v);
         ExReleaseResourceLite(&v->Gate);
+        if (cleanup) {
+            ExWaitForRundownProtectionRelease(&cleanup->CachedReads);
+            (void)CcUninitializeCacheMap(sp->FileObject, NULL, NULL);
+        }
         /* A mapped read can keep the last cleaned FILE_OBJECT referenced
          * for minutes. Ask MM to discard unused sections, or mark them for
          * deletion after the final mapping goes away. An in-use view stays
          * valid. MM may issue CLOSE for a different open synchronously.
          * The current CLEANUP IRP and its FCB stay live until completion. */
         if (sections) (void)MmForceSectionClosed(sections, TRUE);
+        if (cleanup) {
+            ExAcquireResourceExclusiveLite(&v->Gate, TRUE);
+            --v->CacheCleanups;
+            ExReleaseResourceLite(&v->Gate);
+        }
         if (event == FSRTL_VOLUME_UNLOCK && NT_SUCCESS(status))
             (void)FsRtlNotifyVolumeEvent(sp->FileObject, FSRTL_VOLUME_UNLOCK);
         else if (event == FSRTL_VOLUME_LOCK && !NT_SUCCESS(status))

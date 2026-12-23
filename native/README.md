@@ -676,9 +676,22 @@ replay or orphan records. They use nonpaged memory and never grow a
 transfer buffer. A mapped view may fault after the last handle closes.
 The file object stays referenced by the section until final close.
 
-Small requests, inline data, compressed files and fs-verity
-use the original locked path. It also handles requests when all readers
-are busy or the driver cannot allocate a reader.
+### Windows file cache
+
+For plain files at least 128 KiB long, buffered reads of up to 128 KiB
+at `PASSIVE_LEVEL` can use the Windows Cache Manager. The driver checks
+byte-range locks before each read, including hits. It initializes the
+cache on demand and calls [CcCopyRead](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-cccopyread)
+without holding the volume lock. A cache miss can issue a paging read
+on the same file. Cleanup waits for in-flight copies on its own handle
+before releasing that handle's cache map. Verification disables further
+cached copies on existing streams.
+
+Sequential-only opens, unbuffered I/O, larger requests and mounts with
+replay or orphan records bypass this cache path. Speculative read-ahead
+and write-behind are disabled. Small uncached requests, inline data,
+compressed files and fs-verity still use the locked parser. It also
+handles requests when all private readers are busy or unavailable.
 
 Allocation queries use the same pool for address walks covering at least
 4 MiB of a file. This includes sparse and compressed storage sizes and
@@ -703,7 +716,10 @@ reports zero bytes transferred.
 
 Closing the last user handle can leave a file mapped. The driver keeps
 the volume alive until the final close and rejects lock requests while
-the file is mapped.
+the file is mapped. When locking a volume or querying device removal,
+the driver purges idle streams without active views and lets deferred
+closes finish outside the volume lock. It then checks the file object
+count again before granting exclusive access.
 [Test-GuestDismount.ps1](tests/Test-GuestDismount.ps1) checks that a mapped
 view stays readable after a failed lock, then releases it and retries the
 lock. It exercises both drive letters and volume GUID paths.
