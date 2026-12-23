@@ -76,6 +76,9 @@ def test_scattered(dll, data, node):
             groups.clear()
             assert vol.read(node, 0, 2 * BLOCK) == (OK, expected[:2 * BLOCK])
             assert groups == [[(7680, 1), (7688, 1)]]
+            groups.clear()
+            assert vol.read(node, BLOCK - 1, 2) == (OK, expected[BLOCK - 1:BLOCK + 1])
+            assert groups == [[(7680, 1), (7688, 1)]]
             assert vol.read(node, 5, len(expected) - 13) == (OK, expected[5:-8])
         for failure in (NO_MEMORY, IO, CANCELLED):
             groups.clear()

@@ -762,8 +762,36 @@ def test_batched_reads(dll, data, node, first_pointer):
             if requested is not None:
                 dll.set_read_limit(volume.handle, requested)
             assert volume.read(node, 1, length) == (OK, contents[1:length + 1])
-            assert source.payload == [(first, 1), (first + 1, limit),
-                                      (first + limit + 1, 2), (first + limit + 3, 1)]
+            assert source.payload == [(first, limit), (first + limit, 4)]
+
+    def guarded_read(volume, start, end, expected, status=OK):
+        guard = bytes([0xd9]) * 17
+        size = end - start
+        raw = (c.c_uint8 * (size + 34)).from_buffer_copy(guard + bytes(size) + guard)
+        out = c.cast(c.byref(raw, len(guard)), c.POINTER(c.c_uint8))
+        done = c.c_uint32(0xffffffff)
+        result = dll.f2_read_cancellable(volume.handle, c.byref(node), start, out, size,
+                                         c.byref(done), c.byref(flag))
+        assert (result, done.value) == (status, size if status == OK else 0)
+        assert bytes(raw[:17]) == bytes(raw[-17:]) == guard
+        if status == OK:
+            assert bytes(raw[17:-17]) == expected[start:end]
+
+    source = RecordingImage()
+    with opened(dll, source) as volume:
+        for start, end in ((0, BLOCK_SIZE + 1), (1, 2 * BLOCK_SIZE),
+                           (BLOCK_SIZE - 1, BLOCK_SIZE + 1), (39, 9 * BLOCK_SIZE - 6)):
+            source.payload.clear()
+            guarded_read(volume, start, end, contents)
+            assert source.payload == [(first, 1 + (end - 1) // BLOCK_SIZE)]
+        source.cancel = True
+        guarded_read(volume, 31, BLOCK_SIZE + 37, contents, CANCELLED)
+        flag.value = 0
+        source.cancel = False
+        source.failed.add(first + 1)
+        guarded_read(volume, 13, BLOCK_SIZE + 1, contents, IO)
+        source.failed.clear()
+        guarded_read(volume, 13, BLOCK_SIZE + 1, contents)
 
     main = u32(data, 1024 + 92)
     ssa = u32(data, 1024 + 88)
@@ -901,9 +929,24 @@ def test_batched_reads(dll, data, node, first_pointer):
         fail_at = 0
         groups.clear()
         assert volume.read(node, 1, 2 * BLOCK_SIZE) == (OK, expected[1:1 + 2 * BLOCK_SIZE])
-        assert not groups
+        assert groups == [[(first + i, 1) for i in sorted(order[:3])]]
+        groups.clear()
         assert volume.read(node, 1, 3 * BLOCK_SIZE - 1) == (OK, expected[1:3 * BLOCK_SIZE])
-        assert groups == [[(first + i, 1) for i in sorted(order[1:3])]]
+        assert groups == [[(first + i, 1) for i in sorted(order[:3])]]
+        for limit in (2, 7, 32, 128):
+            dll.set_read_limit(volume.handle, limit)
+            for start, end in ((7, 2 * BLOCK_SIZE), (BLOCK_SIZE - 1, BLOCK_SIZE + 1),
+                               (0, 23 * BLOCK_SIZE + 7), (17, len(expected) - 23)):
+                groups.clear()
+                guarded_read(volume, start, end, expected)
+                assert groups
+        for failure in (NO_MEMORY, IO, CANCELLED):
+            groups.clear()
+            fail_at = 1
+            guarded_read(volume, 17, len(expected) - 23, expected, OK if failure == NO_MEMORY else failure)
+            assert len(groups) == 1
+        fail_at = 0
+        guarded_read(volume, 17, len(expected) - 23, expected)
     groups.clear()
     fragment.flip(summary_entry(pages[order[-1]]) + 4)
     with opened(dll, fragment) as volume:
@@ -922,6 +965,10 @@ def test_batched_reads(dll, data, node, first_pointer):
         assert volume.read(node, 0, len(expected)) == (OK, expected)
         assert groups == [[(first, 3), (first + 5, 1), (first + 8, 2)],
                           [(first + 11, 2), (first + 14, 2)]]
+        guarded_read(volume, 19, len(expected) - 3, expected)
+        guarded_read(volume, 13, 6 * BLOCK_SIZE + 5, expected)
+        guarded_read(volume, 6 * BLOCK_SIZE + 12, len(expected) - 8, expected)
+    print("PASS partial first and last blocks, guarded output, holes, split runs, cancellation and fallback.")
     print("PASS grouped runs: reverse completion, ownership, gaps, holes, decline, error, cancel and retry.")
 
     sparse = RecordingImage()
@@ -939,6 +986,7 @@ def test_batched_reads(dll, data, node, first_pointer):
     for image in (wrong_owner, outside):
         with opened(dll, image) as volume:
             assert volume.read(node, 0, 2 * BLOCK_SIZE) == (BAD, b"")
+            guarded_read(volume, BLOCK_SIZE - 1, BLOCK_SIZE + 1, contents, BAD)
             assert image.payload == []
 
     # Validate even the last page of a 1 MiB run before submitting any payload.

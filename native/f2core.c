@@ -2121,7 +2121,8 @@ static int listed_address(F2_VOLUME *v, const F2_NODE *node, const F2_DIRECT *di
  * Stop at holes and never include an unrequested block to bridge a gap. */
 static int read_fragments(F2_VOLUME *v, const F2_NODE *node, uint8_t version,
     F2_PATH_NODE path[3], uint64_t page, uint32_t first, uint32_t next,
-    uint32_t limit, uint32_t *count, uint8_t *out, const volatile uint8_t *cancel)
+    uint32_t limit, uint32_t *count, uint8_t *out, uint32_t skip, uint32_t length,
+    const volatile uint8_t *cancel)
 {
     uint32_t *blocks = v->data_blocks;
     uint8_t *order = v->read_order;
@@ -2158,7 +2159,7 @@ static int read_fragments(F2_VOLUME *v, const F2_NODE *node, uint8_t version,
     for (uint32_t i = 0; i < n;) {
         if (cancel && *cancel) return F2_CANCELLED;
         uint32_t start = blocks[order[i]], run = 1;
-        int scatter = 0;
+        int scatter = skip || n > length / v->block_size;
         while (i + run < n && (uint64_t)start + run == blocks[order[i + run]]) {
             if (order[i + run] != order[i] + run) scatter = 1;
             ++run;
@@ -2198,7 +2199,12 @@ static int read_fragments(F2_VOLUME *v, const F2_NODE *node, uint8_t version,
             /* The next lower transfer may overwrite the entire buffer. */
             for (uint32_t j = 0; j < run; ++j) {
                 if (cancel && *cancel) return F2_CANCELLED;
-                memcpy(out + order[i + j] * v->block_size, dest + j * v->block_size, v->block_size);
+                uint32_t logical = order[i + j];
+                uint32_t begin = logical ? 0 : skip;
+                uint32_t at = logical * v->block_size + begin - skip;
+                uint32_t bytes = v->block_size - begin;
+                if (bytes > length - at) bytes = length - at;
+                memcpy(out + at, dest + j * v->block_size + begin, bytes);
             }
         }
         i += run;
@@ -2292,15 +2298,22 @@ int f2_read_listed(F2_VOLUME *v, const F2_NODE *node, uint64_t offset, uint8_t *
          * Physical adjacency alone never establishes ownership. */
         uint32_t count = 1;
         uint32_t units = v->block_size / F2_BLOCK;
-        if (v->read_blocks && block && take == v->block_size) {
-            uint32_t full = (length - copied) / v->block_size;
+        uint32_t left = length - copied;
+        int ordinary = v->read_buffer && !direct && !node->cluster_pages &&
+            !node->compression && !v->recovery.count && !v->recovery.orphan_count;
+        if (v->read_blocks && block && (take == v->block_size || (ordinary && take < left))) {
+            /* Only the existing transfer buffer may receive bytes outside
+             * the user's range. Round to intersecting pages without wrapping
+             * a near-4 GiB request. */
+            uint32_t covered = ordinary ?
+                1 + (uint32_t)(((uint64_t)skip + left - 1) / v->block_size) : left / v->block_size;
             uint32_t limit = run_limit(v);
             if (node->cluster_pages) {
-                uint32_t left = node->cluster_pages - (uint32_t)(page % node->cluster_pages);
-                if (limit > left) limit = left;
+                uint32_t cluster = node->cluster_pages - (uint32_t)(page % node->cluster_pages);
+                if (limit > cluster) limit = cluster;
             }
             uint32_t next = 0;
-            if (limit > full) limit = full;
+            if (limit > covered) limit = covered;
             while (count < limit) {
                 if (cancel && *cancel)
                     return F2_CANCELLED;
@@ -2314,23 +2327,29 @@ int f2_read_listed(F2_VOLUME *v, const F2_NODE *node, uint64_t offset, uint8_t *
             }
             /* A private reader can overlap even two disjoint pages. Keep
              * the serial reorder threshold for readers without a queue. */
-            if (count < limit && next && (limit >= 4 || v->read_runs) && v->read_buffer &&
-                !direct && !node->cluster_pages &&
-                !node->compression && !v->recovery.count && !v->recovery.orphan_count) {
+            if (count < limit && next && (limit >= 4 || v->read_runs) && ordinary) {
                 status = read_fragments(v, node, inode_version, cached, page, block,
-                                        next, limit, &count, out + copied, cancel);
+                                        next, limit, &count, out + copied, skip, left, cancel);
                 if (status != F2_OK) return status;
-                copied += count * v->block_size;
-                offset += count * v->block_size;
+                take = count * v->block_size - skip;
+                if (take > left) take = left;
+                copied += take;
+                offset += take;
                 continue;
             }
         }
         if (cancel && *cancel)
             return F2_CANCELLED;
         if (count > 1) {
-            if (v->read_blocks(v->context, (uint64_t)block * units, count * units, out + copied) != F2_OK)
+            take = count * v->block_size - skip;
+            int clipped = skip || take > left;
+            if (take > left) take = left;
+            uint8_t *dest = clipped ? v->read_buffer : out + copied;
+            if (!dest) return F2_BAD;
+            if (v->read_blocks(v->context, (uint64_t)block * units, count * units, dest) != F2_OK)
                 return F2_IO;
-            take = count * v->block_size;
+            if (cancel && *cancel) return F2_CANCELLED;
+            if (clipped) memcpy(out + copied, dest + skip, take);
         } else if (block == 0) {
             memset(out + copied, 0, take);
         } else {

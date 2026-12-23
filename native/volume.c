@@ -351,13 +351,13 @@ NTSTATUS F2ScanAllocation(F2_VCB *v, const F2_NODE *node, uint64_t offset, uint6
 BOOLEAN F2TryPrivateRead(F2_VCB *v, const F2_NODE *node, uint64_t offset, PUCHAR out,
                          uint32_t length, uint32_t *done, PIRP irp, NTSTATUS *status)
 {
-    /* A pair of full blocks already benefits from concurrent dispatch.
-     * Keep short files on the shared path. */
+    /* A request spanning two blocks can overlap their transfers even
+     * when only the first or last few bytes of a block are needed. */
     ULONG minimum = F2_DEFAULT_READ_BLOCKS * F2_BLOCK;
     if (node->size >= minimum) {
         minimum = 64u * 1024u;
         if (!v->Fs.recovery.count && !v->Fs.recovery.orphan_count)
-            minimum = 2u * v->Fs.block_size + (ULONG)((0u - offset) & (v->Fs.block_size - 1));
+            minimum = v->Fs.block_size + ((offset & (v->Fs.block_size - 1)) == 0);
     }
     if (node->inline_data || node->verity || node->compression || node->cluster_pages ||
         node->unsupported || length < minimum || FlagOn(irp->Flags, IRP_PAGING_IO)) return FALSE;

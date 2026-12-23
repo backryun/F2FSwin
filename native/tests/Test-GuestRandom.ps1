@@ -5,7 +5,8 @@ param(
     [Parameter(Mandatory)][guid]$VMId,
     [string]$SampleLetter = 'T',
     [string]$FragmentedLetter = 'U',
-    [ValidateRange(1,5)][int]$Rounds = 3
+    [ValidateRange(1,5)][int]$Rounds = 3,
+    [switch]$Unaligned
 )
 Set-StrictMode -Version 2
 $ErrorActionPreference = 'Stop'
@@ -33,7 +34,7 @@ namespace F2FSwinTests {
             return data;
         }
 
-        public static void Run(string path, byte[] reference, int rounds) {
+        public static void Run(string path, byte[] reference, int rounds, bool unaligned) {
             byte[] buffer = new byte[65536];
             int[] positions = new int[256];
             using (FileStream file = new FileStream(path, FileMode.Open, FileAccess.Read,
@@ -45,7 +46,9 @@ namespace F2FSwinTests {
                         state ^= state << 13;
                         state ^= state >> 17;
                         state ^= state << 5;
-                        positions[i] = (1024 + (int)(((ulong)state * (uint)(2049 - pages)) >> 32)) * 4096;
+                        int starts = (unaligned ? 2048 : 2049) - pages;
+                        positions[i] = (1024 + (int)(((ulong)state * (uint)starts) >> 32)) * 4096
+                                     + (unaligned ? 123 : 0);
                     }
                     for (int round = 1; round <= rounds; ++round) {
                         long[] ticks = new long[positions.Length];
@@ -77,6 +80,7 @@ $a = Join-Path $sample.Root 'folder\large.bin'
 $b = Join-Path $fragmented.Root 'folder\large.bin'
 $reference = [F2FSwinTests.RandomRead]::Validate($a)
 [void][F2FSwinTests.RandomRead]::Validate($b)
-[F2FSwinTests.RandomRead]::Run($a, $reference, $Rounds)
-[F2FSwinTests.RandomRead]::Run($b, $reference, $Rounds)
+if ($Unaligned) { 'Starting each read 123 bytes into a block.' }
+[F2FSwinTests.RandomRead]::Run($a, $reference, $Rounds, $Unaligned)
+[F2FSwinTests.RandomRead]::Run($b, $reference, $Rounds, $Unaligned)
 'PASS both SHA-256 hashes, all seek ranges and write denial.'

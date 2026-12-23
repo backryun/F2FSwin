@@ -627,13 +627,17 @@ at most 256 whole 4 KiB blocks or 64 whole 16 KiB blocks. It stops at a
 hole, the transfer limit or the end of the request. It never reads across
 an unrequested gap. A run stays in filesystem blocks until the storage
 callback converts its address and length to 4 KiB transfer units.
-Readers that can submit disjoint runs can start with two full blocks.
-Serial readers require four full blocks before considering reordering.
+Readers that can submit disjoint runs can start with two blocks.
+Serial readers require four blocks before considering reordering.
+If the request starts or ends partway through a block, the transfer
+buffer holds the complete block. Only the requested bytes are copied
+to the caller, even when disk order differs from file order.
 Compressed files, fs-verity, replay and orphan records use their existing
 read paths.
 
 On volumes without replay or orphan records, an ordinary read
-covering two full blocks of a file at least 128 KiB long can run while
+of at least one block in length that spans a block boundary in a
+file at least 128 KiB long can run while
 another thread lists a directory or reads another file on the same
 volume. Other volumes use a 64 KiB request threshold for these files.
 For shorter files the request threshold is 128 KiB. At
