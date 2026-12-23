@@ -2,6 +2,14 @@
 
 시험 결과의 SHA-256과 수치는 각 절에 명시된 당시 빌드를 기준으로 한다.
 
+## 파일 구간 잠금 · 2026년 12월 23일
+
+Windows 11 게스트에서 `f2fswin.sys`에 Driver Verifier 표준 검사를 적용하고 [Test-GuestLocks.ps1](Test-GuestLocks.ps1)을 실행했다. `--links` 사본에서 `data.bin`, 두 하드링크와 심볼릭 링크 `rel`을 열었다. 배타 잠금 소유자의 읽기와 잠금 구간 밖의 읽기는 성공했다. 다른 핸들이 한 바이트라도 겹치게 읽으면 Win32 오류 33을 받았다. 별도 PowerShell 프로세스에서도 같은 결과였다. 공유 잠금, 범위를 넘는 잠금, 소유자 핸들 종료와 읽기 전용 메모리 매핑을 확인했다.
+
+비동기 잠금 요청은 명시적 잠금 해제와 소유자 핸들 종료 시 각각 성공했고, `CancelIoEx`로 취소했을 때 오류 995를 받았다. `-WaitForRemoval` 대기 중 시험 VHD를 분리하자 오류 158로 종료했다. 같은 디스크를 다시 연결해 잠금 시험을 반복했다.
+
+`-Modern`으로 5 GiB 지점, `-Sample`로 128 KiB 읽기, `-Combined`로 압축과 fs-verity가 적용된 블록 경계를 확인했다. [링크 시험](Test-GuestLinks.ps1)과 [매핑 유지 중 분리 시험](Test-GuestDismount.ps1)도 통과했다. 시스템 이벤트 41·1001·6008은 0건이었다.
+
 ## 할당 구간을 조회하는 동안의 탐색 지연 · 2026년 12월 23일
 
 `4bf31a9`와 수정본에서 같은 `--scattered` 디스크 사본과 VM 체크포인트를 사용했다. `f2fswin.sys`에만 Driver Verifier 표준 검사를 켰다. [Test-GuestBulk.ps1](Test-GuestBulk.ps1)의 `-Phase Ranges`로 `bulk.bin` 전체에 `FSCTL_QUERY_ALLOCATED_RANGES`를 한 번 요청하면서 루트 목록을 조회하고 `sidecar.bin`을 열어 4 KiB를 읽었다. 한 번에 연속된 논리 구간 하나(4 GiB + 12,345바이트)를 반환해야 한다. 목록 조회가 끝나기 전에 구간 검사가 끝나도 마지막 지연을 기록했다.

@@ -1,10 +1,28 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 #include "fsd.h"
 
+static VOID FreeLocks(F2_FCB *f)
+{
+    PFILE_LOCK locks = f->Locks;
+    f->Locks = NULL;
+    if (locks) FsRtlFreeFileLock(locks);
+}
+
+/* No new requests are admitted after detach. Finish outstanding lock
+ * requests even if the process holding a conflicting lock stays alive. */
+VOID F2DropLocks(F2_VCB *v)
+{
+    for (PLIST_ENTRY link = v->Files.Flink; link != &v->Files; link = link->Flink) {
+        F2_FCB *f = CONTAINING_RECORD(link, F2_FCB, Link);
+        FreeLocks(f);
+    }
+}
+
 /* All opens share one stream header per inode. CCBs contain only handle-local
  * state. The volume handle has its own synthetic inode 0 and no data path. */
 static VOID DestroyFcb(_In_ __drv_freesMem(Mem) F2_FCB *f)
 {
+    FreeLocks(f);
     FsRtlTeardownPerStreamContexts(&f->Header);
     ExDeleteResourceLite(&f->Paging);
     ExDeleteResourceLite(&f->Resource);
@@ -72,7 +90,7 @@ static VOID FreeOpen(_In_ __drv_freesMem(Mem) F2_CCB *c)
     ExFreePoolWithTag(c, F2_TAG);
 }
 
-PSECTION_OBJECT_POINTERS F2ReleaseFile(F2_VCB *v, PFILE_OBJECT file, BOOLEAN close)
+PSECTION_OBJECT_POINTERS F2ReleaseFile(F2_VCB *v, PFILE_OBJECT file, PEPROCESS process, BOOLEAN close)
 {
     F2_CCB *c = file ? file->FsContext2 : NULL;
     if (!c) return NULL;
@@ -81,6 +99,8 @@ PSECTION_OBJECT_POINTERS F2ReleaseFile(F2_VCB *v, PFILE_OBJECT file, BOOLEAN clo
         if (v->LockOwner == file) F2Unlock(v);
         IoRemoveShareAccess(file, &f->Share);
         c->Cleaned = TRUE;
+        if (f->Locks && process)
+            (void)FsRtlFastUnlockAll(f->Locks, file, process, NULL);
         NT_ASSERT(v->ActiveOpens != 0 && f->ActiveOpens != 0);
         --v->ActiveOpens;
         --f->ActiveOpens;

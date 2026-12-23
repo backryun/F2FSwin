@@ -197,6 +197,14 @@ static NTSTATUS ReadFileData(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION 
         offset = sp->FileObject->CurrentByteOffset.QuadPart;
     if (offset < 0) return STATUS_INVALID_PARAMETER;
     if ((ULONGLONG)offset >= c->Fcb->Node.size) return STATUS_END_OF_FILE;
+    if (!paging && c->Fcb->Locks) {
+        LARGE_INTEGER start, length;
+        start.QuadPart = offset;
+        length.QuadPart = out->Length;
+        if (!FsRtlFastCheckLockForRead(c->Fcb->Locks, &start, &length, sp->Parameters.Read.Key,
+                                       sp->FileObject, IoGetRequestorProcess(irp)))
+            return STATUS_FILE_LOCK_CONFLICT;
+    }
     uint32_t received = 0;
     /* Leave an outstanding lower-device read alone until its completion
      * routine releases our bounce buffer. Poll between logical blocks. */
@@ -393,8 +401,35 @@ static NTSTATUS Pnp(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp, PULONG_PTR writt
     return status;
 }
 
+static NTSTATUS LockControl(F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp, PBOOLEAN transferred)
+{
+    F2_FCB *f = c->Fcb;
+    if (c->Volume || f->Node.kind != F2_FILE) return STATUS_INVALID_PARAMETER;
+    if (!FlagOn(c->Access, FILE_READ_DATA)) return STATUS_ACCESS_DENIED;
+    switch (sp->MinorFunction) {
+    case IRP_MN_LOCK:
+        if (!f->Locks) {
+            f->Locks = FsRtlAllocateFileLock(NULL, NULL);
+            if (!f->Locks) return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        break;
+    case IRP_MN_UNLOCK_SINGLE:
+    case IRP_MN_UNLOCK_ALL:
+    case IRP_MN_UNLOCK_ALL_BY_KEY:
+        if (!f->Locks) return STATUS_RANGE_NOT_LOCKED;
+        break;
+    default:
+        return STATUS_INVALID_DEVICE_REQUEST;
+    }
+    /* FsRtl owns completion, including errors and cancellable waiters.
+     * Neither the IRP nor its stack location may be touched on return. */
+    NTSTATUS status = FsRtlProcessFileLock(f->Locks, irp, NULL);
+    *transferred = TRUE;
+    return status;
+}
+
 static NTSTATUS VolumeRequest(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp,
-                              OUTPUT *out, PULONG_PTR written)
+                              OUTPUT *out, PULONG_PTR written, PBOOLEAN transferred)
 {
     UCHAR op = sp->MajorFunction;
     PFILE_OBJECT file = sp->FileObject;
@@ -440,6 +475,8 @@ static NTSTATUS VolumeRequest(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp,
     if (!c || (c->Cleaned && !FlagOn(irp->Flags, IRP_PAGING_IO))) return STATUS_FILE_CLOSED;
     ULONG before = v->Io.Requests;
     switch (op) {
+    case IRP_MJ_LOCK_CONTROL:
+        return LockControl(c, irp, sp, transferred);
     case IRP_MJ_READ: {
         NTSTATUS status = ReadFileData(v, c, irp, sp, out, written);
         if (status != STATUS_VERIFY_REQUIRED || KeGetCurrentIrql() != PASSIVE_LEVEL) return status;
@@ -497,7 +534,8 @@ static NTSTATUS VolumeRequest(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp,
     }
 }
 
-static NTSTATUS DispatchVolume(PDEVICE_OBJECT device, PIRP irp, PIO_STACK_LOCATION sp, PULONG_PTR written)
+static NTSTATUS DispatchVolume(PDEVICE_OBJECT device, PIRP irp, PIO_STACK_LOCATION sp,
+                               PULONG_PTR written, PBOOLEAN transferred)
 {
     F2_VCB *v = device->DeviceExtension;
     if (!ExAcquireRundownProtection(&v->Lifetime)) return STATUS_DELETE_PENDING;
@@ -516,10 +554,11 @@ static NTSTATUS DispatchVolume(PDEVICE_OBJECT device, PIRP irp, PIO_STACK_LOCATI
         PSECTION_OBJECT_POINTERS sections = NULL;
         __try {
             if (sp->MajorFunction == IRP_MJ_CLEANUP || sp->MajorFunction == IRP_MJ_CLOSE) {
-                sections = F2ReleaseFile(v, sp->FileObject, (BOOLEAN)(sp->MajorFunction == IRP_MJ_CLOSE));
+                sections = F2ReleaseFile(v, sp->FileObject, IoGetRequestorProcess(irp),
+                                         (BOOLEAN)(sp->MajorFunction == IRP_MJ_CLOSE));
                 status = STATUS_SUCCESS;
             } else {
-                status = VolumeRequest(v, irp, sp, &out, written);
+                status = VolumeRequest(v, irp, sp, &out, written, transferred);
             }
         } __except (FsRtlIsNtstatusExpected(GetExceptionCode()) ?
                     EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
@@ -555,6 +594,7 @@ static NTSTATUS Dispatch(PDEVICE_OBJECT device, PIRP irp)
 {
     PIO_STACK_LOCATION sp = IoGetCurrentIrpStackLocation(irp);
     ULONG_PTR written = 0;
+    BOOLEAN transferred = FALSE;
     NTSTATUS status = STATUS_INVALID_DEVICE_REQUEST;
     KIRQL irql = KeGetCurrentIrql();
     if (irql == PASSIVE_LEVEL || (irql == APC_LEVEL &&
@@ -571,11 +611,12 @@ static NTSTATUS Dispatch(PDEVICE_OBJECT device, PIRP irp)
                      sp->MajorFunction == IRP_MJ_SHUTDOWN)
                 status = STATUS_SUCCESS;
         } else {
-            status = DispatchVolume(device, irp, sp, &written);
+            status = DispatchVolume(device, irp, sp, &written, &transferred);
         }
         if (top) IoSetTopLevelIrp(NULL);
         FsRtlExitFileSystem();
     }
+    if (transferred) return status;
     irp->IoStatus.Status = status;
     irp->IoStatus.Information = NT_ERROR(status) ? 0 : written;
     IoCompleteRequest(irp, IO_NO_INCREMENT);

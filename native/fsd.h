@@ -22,6 +22,7 @@ typedef struct _F2_FCB {
     ERESOURCE Paging;
     LIST_ENTRY Link;
     SHARE_ACCESS Share;
+    PFILE_LOCK Locks; /* Allocated on the first byte-range lock, shared by inode. */
     ULONG References;
     ULONG ActiveOpens;
     F2_NODE Node;
@@ -126,7 +127,8 @@ NTSTATUS F2LinkDirectory(F2_VCB *v, const F2_CCB *parent, const F2_NODE *link, B
 NTSTATUS F2NameKey(const F2_VCB *v, PCUNICODE_STRING name, F2_NAME_KEY *key);
 BOOLEAN F2MatchesKey(const F2_NAME_KEY *key, PCUNICODE_STRING name);
 NTSTATUS F2GetReparse(F2_CCB *c, PVOID buffer, ULONG size, PULONG_PTR written);
-PSECTION_OBJECT_POINTERS F2ReleaseFile(F2_VCB *v, PFILE_OBJECT file, BOOLEAN close);
+PSECTION_OBJECT_POINTERS F2ReleaseFile(F2_VCB *v, PFILE_OBJECT file, PEPROCESS process, BOOLEAN close);
+VOID F2DropLocks(F2_VCB *v);
 VOID F2Unlock(F2_VCB *v);
 NTSTATUS F2DecodeName(const F2_ENTRY *entry, UNICODE_STRING *name); /* caller supplies buffer */
 NTSTATUS F2EaSize(F2_VCB *v, const F2_NODE *node, PULONG size);

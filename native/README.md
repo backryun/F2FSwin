@@ -382,6 +382,20 @@ under Windows case comparison. It rejects an ambiguous request such as
 Windows requests use exact spelling. Wildcard expressions keep Windows
 matching semantics. Encrypted directories remain unsupported.
 
+## Byte-range locks
+
+Windows applications can coordinate reads with [LockFileEx](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-lockfileex)
+and `UnlockFileEx`. All names resolving to the same inode share one
+lock table. An exclusive lock blocks overlapping reads on another open,
+even in the same process. Shared locks allow other readers. A read-only
+memory mapping can still access locked bytes, as specified by Windows.
+
+The first lock request allocates the table. [FsRtlProcessFileLock](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-_fsrtl_advanced_fcb_header-fsrtlprocessfilelock)
+handles immediate requests, waiting locks and cancellation. Cleanup
+releases the locks for the requesting process and file object. Detaching
+the volume releases pending requests. Locks exist only in memory and
+never grant write access. See [Test-GuestLocks.ps1](tests/Test-GuestLocks.ps1).
+
 ## Timestamps
 
 Directory entries and file handles report creation, access, write and

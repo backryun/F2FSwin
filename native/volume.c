@@ -735,6 +735,7 @@ VOID F2Detach(F2_VCB *v)
     v->DismountPending = FALSE;
     v->Dismounted = TRUE;
     F2DrainReads(v);
+    F2DropLocks(v);
     FreeReadBuffers(v);
     v->LockOwner = NULL;
     KIRQL saved;
