@@ -306,7 +306,10 @@ VOID F2DrainReads(F2_VCB *v)
 
 static F2_READER *BeginPrivateRead(F2_VCB *v, const F2_NODE *node)
 {
-    if (KeGetCurrentIrql() != PASSIVE_LEVEL || !v->Fs.read_blocks ||
+    /* Plain paging reads can enter at APC_LEVEL. The reader, parser
+     * snapshot and transfer storage are nonpaged. Neither the shared
+     * decoder nor the paged directory cache can be used here. */
+    if (KeGetCurrentIrql() > APC_LEVEL || !v->Fs.read_blocks ||
         !ExAcquireRundownProtection(&v->Reads)) return NULL;
     F2_READER *reader = ClaimReader(v);
     if (!reader) {
@@ -362,12 +365,16 @@ BOOLEAN F2TryPrivateRead(F2_VCB *v, const F2_NODE *node, uint64_t offset, PUCHAR
         if (!v->Fs.recovery.count && !v->Fs.recovery.orphan_count)
             minimum = v->Fs.block_size + ((offset & (v->Fs.block_size - 1)) == 0);
     }
+    BOOLEAN paging = BooleanFlagOn(irp->Flags, IRP_PAGING_IO);
     if (node->inline_data || node->verity || node->compression || node->cluster_pages ||
-        node->unsupported || length < minimum || FlagOn(irp->Flags, IRP_PAGING_IO)) return FALSE;
+        node->unsupported || length < minimum) return FALSE;
+    if (paging) {
+        if (!irp->MdlAddress || v->Fs.recovery.count || v->Fs.recovery.orphan_count) return FALSE;
+    } else if (KeGetCurrentIrql() != PASSIVE_LEVEL) return FALSE;
     F2_READER *reader = BeginPrivateRead(v, node);
     if (!reader) return FALSE;
     __try {
-        if (reader->CanGrow && offset < reader->Node.size && !irp->Cancel)
+        if (!paging && reader->CanGrow && offset < reader->Node.size && !irp->Cancel)
             GrowReadBuffer(reader, min(length, reader->Node.size - offset));
         int rc = f2_read_cancellable(&reader->Fs, &reader->Node, offset, out, length, done, &irp->Cancel);
         *status = ReadStatus(&reader->Io, rc);

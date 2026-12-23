@@ -192,7 +192,10 @@ static NTSTATUS MapOutput(PIRP irp, PIO_STACK_LOCATION sp, OUTPUT *out)
 static NTSTATUS CheckReadResult(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp, NTSTATUS status)
 {
     if (v->Dismounted || v->DismountPending || v->Removing) return STATUS_VOLUME_DISMOUNTED;
-    if (sp->FileObject->FsContext2 != c || c->Cleaned) return STATUS_FILE_CLOSED;
+    /* A view can fault after the last user handle received CLEANUP.
+     * The section still holds a reference until CLOSE. */
+    if (sp->FileObject->FsContext2 != c ||
+        (c->Cleaned && !FlagOn(irp->Flags, IRP_PAGING_IO))) return STATUS_FILE_CLOSED;
     if (irp->Cancel) return STATUS_CANCELLED;
     if ((NT_SUCCESS(status) || status == STATUS_BUFFER_OVERFLOW) &&
         FlagOn(v->Vpb->RealDevice->Flags, DO_VERIFY_VOLUME)) return STATUS_VERIFY_REQUIRED;

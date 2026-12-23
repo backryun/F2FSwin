@@ -670,7 +670,13 @@ request even on cancellation, a short transfer or an I/O error. Only
 complete groups are copied back in file order. The other six readers
 issue one run at a time.
 
-Small requests, inline data, paging I/O, compressed files and fs-verity
+Multi-block paging reads on plain files can use the same readers through
+`APC_LEVEL` when the I/O manager supplies an MDL and the mount has no
+replay or orphan records. They use nonpaged memory and never grow a
+transfer buffer. A mapped view may fault after the last handle closes.
+The file object stays referenced by the section until final close.
+
+Small requests, inline data, compressed files and fs-verity
 use the original locked path. It also handles requests when all readers
 are busy or the driver cannot allocate a reader.
 
