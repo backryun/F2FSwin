@@ -4,7 +4,7 @@
 param(
     [Parameter(Mandatory)][guid]$VMId,
     [Parameter(Mandatory)][string]$Manifest,
-    [Parameter(Mandatory)][ValidateSet('Copy','Concurrent','Browse','Sequential','Ranges')][string]$Phase,
+    [Parameter(Mandatory)][ValidateSet('Copy','Concurrent','Browse','Sequential','Ranges','Mapped')][string]$Phase,
     [string]$Letter = 'T',
     [ValidateRange(2,16)][int]$Workers = 8,
     [ValidateRange(4,128)][int]$ReadsPerWorker = 16,
@@ -46,6 +46,7 @@ if (-not ('F2FSwinTests.Bulk' -as [type])) {
 using System;
 using System.Diagnostics;
 using System.IO;
+using System.IO.MemoryMappedFiles;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Threading;
@@ -311,6 +312,41 @@ namespace F2FSwinTests
             }
         }
 
+        public static void Mapped(string path, long size, string[] hashes)
+        {
+            const int mib = 1024 * 1024;
+            if (IntPtr.Size != 8) throw new PlatformNotSupportedException("Use a 64-bit process.");
+            int tail = checked((int)(size - (4096L * mib)));
+            // One view crosses 4 GiB, the other starts beyond 4 GiB.
+            // Keep both views alive after closing the stream and section.
+            using (var file = Open(path, size))
+            using (var map = MemoryMappedFile.CreateFromFile(file, null, 0, MemoryMappedFileAccess.Read,
+                                                            HandleInheritability.None, true))
+            using (var window = map.CreateViewAccessor(3968L * mib, 128L * mib + tail, MemoryMappedFileAccess.Read))
+            using (var last = map.CreateViewAccessor(4096L * mib + 37, tail - 37, MemoryMappedFileAccess.Read))
+            using (var sha = SHA256.Create())
+            {
+                map.Dispose();
+                file.Dispose();
+                byte[] buffer = new byte[mib];
+                if (window.ReadArray(128L * mib, buffer, 0, 37) != 37 ||
+                    last.ReadArray(0, buffer, 37, tail - 37) != tail - 37)
+                    throw new EndOfStreamException("Short mapped tail.");
+                VerifyChunk(sha, buffer, 0, tail, hashes[4096], path, 4096L * mib);
+                for (int i = 0; i < 128; ++i)
+                {
+                    // Permute the 128 MiB window across all 64 data segments.
+                    int chunk = (i * 53 + 127) % 128;
+                    if (window.ReadArray((long)chunk * mib, buffer, 0, mib) != mib)
+                        throw new EndOfStreamException("Short mapped chunk.");
+                    VerifyChunk(sha, buffer, 0, mib, hashes[3968 + chunk], path, (3968L + chunk) * mib);
+                }
+                if (window.ReadArray(128L * mib, buffer, 0, tail + 1) != tail)
+                    throw new IOException("Mapped view length mismatch.");
+                VerifyChunk(sha, buffer, 0, tail, hashes[4096], path, 4096L * mib);
+            }
+        }
+
         public static ReadReport Run(string bulkPath, string sidecarPath, long bulkSize, long sidecarSize,
             string[] bulkHashes, string[] sidecarHashes, int chunkBytes, int workers, int rangesPerWorker,
             bool concurrent)
@@ -482,6 +518,11 @@ if ($Phase -eq 'Ranges') {
     return
 }
 $bulkHashes = [string[]]$expected.files.'bulk.bin'.chunks
+if ($Phase -eq 'Mapped') {
+    [F2FSwinTests.Bulk]::Mapped($bulkPath, $expectedSizes['bulk.bin'], $bulkHashes)
+    'PASS 128 MiB mapped after handle close, 4 GiB crossing, unaligned view and tail SHA-256.'
+    return
+}
 if ($Phase -eq 'Sequential') {
     [F2FSwinTests.Bulk]::Sequential($bulkPath, $expectedSizes['bulk.bin'], $bulkHashes)
     'PASS 5 x 128 MiB, 4 GiB boundary, tail, EOF and write denial.'

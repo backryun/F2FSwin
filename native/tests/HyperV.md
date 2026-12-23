@@ -2,6 +2,12 @@
 
 시험 결과의 SHA-256과 수치는 각 절에 명시된 당시 빌드를 기준으로 한다.
 
+## 4 GiB 경계의 메모리 매핑과 취소 · 2026년 12월 23일
+
+`16fb3ab` 드라이버에서 [Test-GuestBulk.ps1](Test-GuestBulk.ps1)의 `-Phase Mapped`로 4 GiB 경계를 가로지르는 뷰와 4 GiB보다 37바이트 뒤에서 시작하는 뷰를 열었다. 파일과 매핑 핸들을 모두 닫은 뒤 128 MiB의 순서를 섞어 읽었다. 매 MiB와 마지막 12,345바이트의 SHA-256이 일치했다. 별도 시험에서는 8개 스레드에서 64개 범위를 확인하고 폴더를 탐색하며 전체 파일을 NTFS로 복사했다. 이때 한 번 측정한 복사 시간은 3.781초였고 전체 SHA-256이 일치했다.
+
+`--scattered` 이미지의 [주소 대조 시험](test_bulk.py)은 4 GiB 직전 32,768개 블록의 위치를 독립적으로 계산했다. [Test-GuestCancel.ps1](Test-GuestCancel.ps1)에 `-BulkManifest .\bulk.json`을 지정하고 일반 읽기, `-Ranges`, `-Extents`를 각각 12회 취소했다. 세 경우 모두 12회씩 `ERROR_OPERATION_ABORTED`를 확인했고 취소 전후 결과 해시가 일치했다. 32,758개 구간이 포함된 물리 배치 응답의 SHA-256은 `aeb85a1bd33469406120ea913ab47e1b21eadc820a5ad6f891b27fc365ab6330`이었다.
+
 ## 파일의 물리 배치 조회 · 2026년 12월 23일
 
 Windows 11 게스트에서 [Test-GuestExtents.ps1](Test-GuestExtents.ps1)로 `FSCTL_GET_RETRIEVAL_POINTERS` 결과를 이미지의 블록 주소와 대조했다. 4 KiB 기본 파일은 3개 구간, 같은 파일을 조각낸 경우는 2,050개 구간이었다. 16 KiB 시험 파일은 세그먼트 경계 세 곳에서 주소가 연속되어 2,046개 구간이었다. 두 조각 파일은 31개씩 나눠 끝까지 조회했다. 입력과 출력이 겹치고 1바이트 어긋난 버퍼도 검사했다.

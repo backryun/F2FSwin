@@ -866,6 +866,9 @@ chunk and counts both requests and blocks. Use `--batch-kib` with 128,
 batching. Use `--profile` to count payload and metadata reads for requests
 from 64 KiB to 1 MiB. The guest's `-Phase Sequential` times the same
 128 MiB just below 4 GiB, excluding the per-MiB hash checks.
+`-Phase Mapped` verifies that window in permuted order through a view
+that crosses 4 GiB and a second view starting 37 bytes above 4 GiB.
+Both views remain open after closing the stream and mapping handles.
 To interleave that window across groups of four segments, pass
 `--fragmented` to [New-BulkDisk.py](tests/New-BulkDisk.py) with
 f2fs-tools 1.17.0. The generator checks the entire source image against
@@ -875,6 +878,11 @@ layouts share the same disk and partition identifiers. Use `--scattered`
 to place the 256 blocks of each aligned MiB in separate runs. The
 [cancellation test](tests/Test-GuestCancel.ps1) accepts `-BulkManifest`
 with the path to `bulk.json` to target the last full MiB below 4 GiB.
+Add `-Ranges` for a logical allocation scan or `-Extents` to cancel a
+physical layout scan of the pinned `--scattered` image. The latter
+checks the entire response digest before and after cancellation.
+Run `test_bulk.py` with `--extents` to reproduce that digest and compare
+each scattered address with the generator's permutation.
 The [random read test](tests/Test-GuestRandom.ps1) compares the same
 4–64 KiB seeks in a contiguous extent and a copy interleaved across
 four segments. The [parser test](tests/test_random.py) checks the data

@@ -6,15 +6,21 @@ param(
     [string]$Letter = 'T',
     [string]$BulkManifest,
     [switch]$Ranges,
+    [switch]$Extents,
     [ValidateRange(1,32)][int]$Attempts = 12,
     [ValidateRange(1,15)][int]$ReadTimeoutSeconds = 5,
     [ValidateRange(2,60)][int]$TrialSeconds = 20
 )
 Set-StrictMode -Version 2
 $ErrorActionPreference = 'Stop'
-if ($Ranges -and !$BulkManifest) { throw 'Use -BulkManifest for a full range scan.' }
+if ($Ranges -and $Extents) { throw 'Select one allocation query per trial.' }
+if (($Ranges -or $Extents) -and !$BulkManifest) { throw 'Use -BulkManifest for allocation scans.' }
 if ($BulkManifest) {
     $manifest = Get-Content -LiteralPath $BulkManifest -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($Extents -and $manifest.partition_sha256 -cne
+        '6f6c78308bff4754f868ef3586b121c315c56ca04ba3cd89fc27a27bac98ee0e') {
+        throw 'The physical layout trial requires the pinned --scattered bulk image.'
+    }
     $file = $manifest.files.'bulk.bin'
     $length = 1MB
     $size = 4GB + 12345L
@@ -113,7 +119,7 @@ namespace F2FSwinTests
             return (int)Math.Max(0, limit - clock.ElapsedMilliseconds);
         }
 
-        private static void Reader(string path, long expectedSize, long offset, byte[] buffer, ReadAttempt attempt, bool ranges)
+        private static void Reader(string path, long expectedSize, long offset, byte[] buffer, ReadAttempt attempt, uint code)
         {
             try
             {
@@ -146,8 +152,9 @@ namespace F2FSwinTests
                     uint bytes;
                     long[] input = { 0, long.MaxValue };
                     attempt.EnteringRead = true;
-                    bool read = ranges ?
-                        DeviceIoControl(file, 0x940cf, input, 16, buffer, 16, out bytes, IntPtr.Zero) :
+                    bool read = code != 0 ?
+                        DeviceIoControl(file, code, input, code == 0x90073 ? 8u : 16u,
+                                        buffer, (uint)buffer.Length, out bytes, IntPtr.Zero) :
                         ReadFile(file, buffer, (uint)buffer.Length, out bytes, IntPtr.Zero);
                     attempt.ReadError = read ? 0 : Marshal.GetLastWin32Error();
                     attempt.BytesRead = bytes;
@@ -170,10 +177,10 @@ namespace F2FSwinTests
         }
 
         private static ReadAttempt ReadOnce(string path, long size, long offset, byte[] buffer, bool cancel,
-                                            int timeoutMilliseconds, bool ranges)
+                                            int timeoutMilliseconds, uint code)
         {
             ReadAttempt attempt = new ReadAttempt();
-            Thread worker = new Thread(() => Reader(path, size, offset, buffer, attempt, ranges));
+            Thread worker = new Thread(() => Reader(path, size, offset, buffer, attempt, code));
             worker.IsBackground = true;
             Stopwatch clock = Stopwatch.StartNew();
             worker.Start();
@@ -197,7 +204,7 @@ namespace F2FSwinTests
                             while (!attempt.EnteringRead && !attempt.ReadReturned &&
                                    RemainingMilliseconds(clock, timeoutMilliseconds) > 0)
                                 Thread.Yield();
-                            if (ranges) Thread.Sleep(10);
+                            if (code != 0) Thread.Sleep(10);
                             long start = clock.ElapsedMilliseconds;
                             SpinWait retry = new SpinWait();
                             while (!attempt.ReadReturned && RemainingMilliseconds(clock, timeoutMilliseconds) > 0)
@@ -260,8 +267,16 @@ namespace F2FSwinTests
         }
 
         public static Report Run(string path, long size, long offset, int length, string expected, int attempts,
-                                 int timeout, int trial, bool ranges)
+                                 int timeout, int trial, bool ranges, bool extents)
         {
+            uint code = extents ? 0x90073u : ranges ? 0x940cfu : 0u;
+            if (extents)
+            {
+                // Header and 32,758 on-disk runs, including the partial EOF block.
+                offset = 0;
+                length = 16 + 32758 * 16;
+                expected = "aeb85a1bd33469406120ea913ab47e1b21eadc820a5ad6f891b27fc365ab6330";
+            }
             if (ranges)
             {
                 offset = 0;
@@ -274,13 +289,13 @@ namespace F2FSwinTests
             byte[] buffer = new byte[length];
             Report report = new Report();
             report.RequestedReads = attempts;
-            report.BeforeSha256 = CheckRead(ReadOnce(path, size, offset, buffer, false, timeout, ranges), buffer, expected);
+            report.BeforeSha256 = CheckRead(ReadOnce(path, size, offset, buffer, false, timeout, code), buffer, expected);
             Stopwatch clock = Stopwatch.StartNew();
             for (int i = 0; i < attempts && RemainingMilliseconds(clock, trial) > 0; ++i)
             {
                 // An attempt already started can use the rest of its own timeout.
-                if (ranges) Array.Clear(buffer, 0, buffer.Length);
-                ReadAttempt read = ReadOnce(path, size, offset, buffer, true, timeout, ranges);
+                if (code != 0) Array.Clear(buffer, 0, buffer.Length);
+                ReadAttempt read = ReadOnce(path, size, offset, buffer, true, timeout, code);
                 ++report.IssuedReads;
                 if (read.CancellationAccepted)
                     ++report.AcceptedCancels;
@@ -300,18 +315,19 @@ namespace F2FSwinTests
                 }
             }
             report.TrialMilliseconds = clock.ElapsedMilliseconds;
-            if (ranges) Array.Clear(buffer, 0, buffer.Length);
-            report.AfterSha256 = CheckRead(ReadOnce(path, size, offset, buffer, false, timeout, ranges), buffer, expected);
+            if (code != 0) Array.Clear(buffer, 0, buffer.Length);
+            report.AfterSha256 = CheckRead(ReadOnce(path, size, offset, buffer, false, timeout, code), buffer, expected);
             return report;
         }
     }
 }
 '@
 }
-$operation = if ($Ranges) { 'FSCTL_QUERY_ALLOCATED_RANGES' } else { 'ReadFile' }
+$operation = if ($Ranges) { 'FSCTL_QUERY_ALLOCATED_RANGES' } elseif ($Extents) { 'FSCTL_GET_RETRIEVAL_POINTERS' } else { 'ReadFile' }
 "Cancellation trial on $path with $operation"
 $report = [F2FSwinTests.GuestCancelProbe]::Run(
-    $path, $size, $offset, $length, $expected, $Attempts, $ReadTimeoutSeconds * 1000, $TrialSeconds * 1000, [bool]$Ranges)
+    $path, $size, $offset, $length, $expected, $Attempts, $ReadTimeoutSeconds * 1000, $TrialSeconds * 1000,
+    [bool]$Ranges, [bool]$Extents)
 $report | Format-List
 if ($report.AbortedAfterAcceptedCancel -eq 0) {
     throw "INCONCLUSIVE: no $operation returned ERROR_OPERATION_ABORTED after an accepted cancel request."

@@ -8,10 +8,11 @@ import hashlib
 import json
 import mmap
 from pathlib import Path
+import struct
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_core import BLOCK_SIZE, FILE, IO, Image, OK, bind, opened, u32
+from test_core import BLOCK_SIZE, FILE, IO, Image, Node, OK, bind, opened, u32
 
 MIB = 1 << 20
 BOUNDARY = 1 << 32
@@ -107,6 +108,39 @@ def check_file(volume, name, node, reference):
     print(f"PASS {name} {node.size} bytes, {len(chunks)} chunks, SHA-256 {digest.hexdigest()}", flush=True)
 
 
+def check_scattered_layout(dll, partition, manifest):
+    # Derive the expected windows from New-BulkDisk.py's segment permutation
+    # independently of the on-disk extent cache or the parser's address walk.
+    if manifest["partition_sha256"] != "6f6c78308bff4754f868ef3586b121c315c56ca04ba3cd89fc27a27bac98ee0e":
+        raise ValueError("Use the --scattered layout for this check.")
+    from test_extents import extents
+    dll.f2_extents.argtypes = [ctypes.c_void_p, ctypes.POINTER(Node), ctypes.POINTER(ctypes.c_uint64),
+                               ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32),
+                               ctypes.POINTER(ctypes.c_uint8)]
+    dll.f2_extents.restype = ctypes.c_int
+    with opened(dll, Image(partition, batch=True)) as volume:
+        node = dict(volume.directory(volume.inode(3)))["bulk.bin"]
+        base, rows = extents(volume, node, capacity=32758)
+        assert base == 0 and len(rows) == 32758 and rows[-1][0] == 1048580
+        segments = [s for s in range(1994, 2059) if s != 2048]
+        row = 0
+        for j in range(32768):
+            vcn = (BOUNDARY - 128 * MIB) // BLOCK_SIZE + j
+            while rows[row][0] <= vcn:
+                row += 1
+            start = rows[row - 1][0] if row else 0
+            segment = segments[4 * (j // 2048) + j % 4]
+            slot = (j % 2048) // 4
+            expected = 11264 + segment * 512 + (slot % 64) * 8 + slot // 64
+            assert rows[row][1] + vcn - start == expected, (vcn, rows[row], expected)
+        # Test-GuestCancel.ps1 -Extents compares the entire Windows response.
+        digest = hashlib.sha256(struct.pack("<IIQ", len(rows), 0, base))
+        for end, lcn in rows:
+            digest.update(struct.pack("<Qq", end, lcn))
+        assert digest.hexdigest() == "aeb85a1bd33469406120ea913ab47e1b21eadc820a5ad6f891b27fc365ab6330"
+    print("PASS 32768 scattered data addresses, 32758 complete runs and Windows response digest.")
+
+
 def profile_window(dll, partition, manifest):
     # Use the last 128 whole MiB below 4 GiB. Older readers fetch each
     # interleaved page separately. Keep those reads out of node counts.
@@ -151,6 +185,7 @@ def main():
     parser.add_argument("directory", type=Path, help="Output directory from New-BulkDisk.py")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--profile", action="store_true", help="Compare 64 KiB to 1 MiB sequential requests.")
+    mode.add_argument("--extents", action="store_true", help="Check the --scattered physical map.")
     mode.add_argument("--single-block", action="store_true", help="Disable the optional batch callback.")
     mode.add_argument("--batch-kib", type=int, choices=(128, 256, 512, 1024),
                       help="Set and check the maximum contiguous payload read in KiB.")
@@ -163,6 +198,9 @@ def main():
     with (args.directory / "bulk.vhd").open("rb") as disk, mmap.mmap(
         disk.fileno(), manifest["partition_length"], access=mmap.ACCESS_READ, offset=MIB
     ) as partition:
+        if args.extents:
+            check_scattered_layout(dll, partition, manifest)
+            return
         if args.profile:
             profile_window(dll, partition, manifest)
             return
