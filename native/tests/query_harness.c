@@ -645,6 +645,24 @@ static void Attributes(void)
           all->AccessInformation.AccessFlags == ccb.Access &&
           all->PositionInformation.CurrentByteOffset.QuadPart == 99000 &&
           all->ModeInformation.Mode == FILE_SYNCHRONOUS_IO_NONALERT);
+    FILE_STREAM_INFORMATION *stream = (FILE_STREAM_INFORMATION *)output;
+    limit = FIELD_OFFSET(FILE_STREAM_INFORMATION, StreamName);
+    Check(F2QueryFile(&volume, &ccb, &file, FileStreamInformation, output, limit - 1, &written)
+          == STATUS_INFO_LENGTH_MISMATCH && !written);
+    Check(F2QueryFile(&volume, &ccb, &file, FileStreamInformation, output, limit + 3, &written)
+          == STATUS_BUFFER_OVERFLOW && written == limit + sizeof(WCHAR));
+    Check(F2QueryFile(&volume, &ccb, &file, FileStreamInformation, output, sizeof(output), &written)
+          == STATUS_SUCCESS && !stream->NextEntryOffset && written == limit + stream->StreamNameLength);
+    CheckName(L"::$DATA", stream->StreamName, stream->StreamNameLength);
+    Check(stream->StreamSize.QuadPart == (LONGLONG)fcb.Node.size &&
+          stream->StreamAllocationSize.QuadPart == (LONGLONG)fcb.Node.size - 100 + 4096);
+    fcb.Node.kind = F2_DIR;
+    Check(F2QueryFile(&volume, &ccb, &file, FileStreamInformation, output, sizeof(output), &written)
+          == STATUS_SUCCESS && !written);
+    fcb.Node.kind = F2_SYMLINK;
+    Check(F2QueryFile(&volume, &ccb, &file, FileStreamInformation, output, sizeof(output), &written)
+          == STATUS_SUCCESS && !written);
+    fcb.Node.kind = F2_FILE;
     limit = FIELD_OFFSET(FILE_ALL_INFORMATION, NameInformation.FileName) + 6;
     Check(F2QueryFile(&volume, &ccb, &file, FileAllInformation, output, limit, &written) == STATUS_BUFFER_OVERFLOW);
     Check(written == limit - 2 && all->NameInformation.FileNameLength == path.Length); /* no split surrogate */
@@ -1273,6 +1291,18 @@ static void Paths(void)
     CheckPath(L"\\directory\\outside-dir", L"\\Data.bin", LINK_DATA, F2_FILE, 3);
     CheckPath(L"\\root\\Sub", L"\\Sub", LINK_SUB, F2_DIR, 2);
     CheckPath(L"\\repeat", L"\\Sub", LINK_SUB, F2_DIR, 2);
+    CheckPath(L"\\Data.bin::$DATA", L"\\Data.bin", LINK_DATA, F2_FILE, 3);
+    CheckPath(L"\\alias.bin::$data", L"\\Alias.bin", LINK_DATA, F2_FILE, 3);
+    CheckPath(L"\\REL::$DaTa", L"\\Data.bin", LINK_DATA, F2_FILE, 3);
+    CheckPathError(L"\\Sub::$DATA", 0, STATUS_OBJECT_NAME_NOT_FOUND);
+    CheckPathError(L"\\Sub::$DATA\\Hard.bin", 0, STATUS_OBJECT_NAME_INVALID);
+    CheckPathError(L"\\Data.bin::$DATA\\", 0, STATUS_OBJECT_NAME_INVALID);
+    CheckPathError(L"\\Data.bin:Zone.Identifier:$DATA", 0, STATUS_OBJECT_NAME_INVALID);
+    CheckPathError(L"\\Data.bin:$DATA", 0, STATUS_OBJECT_NAME_INVALID);
+    CheckPathError(L"\\Data.bin::$DATA::$DATA", 0, STATUS_OBJECT_NAME_INVALID);
+    CheckPathError(L"\\::$DATA", 0, STATUS_OBJECT_NAME_INVALID);
+    CheckPathError(L"::$DATA", 0, STATUS_OBJECT_NAME_INVALID);
+    CheckPathError(L"\\data.bin::$DATA", SL_CASE_SENSITIVE, STATUS_OBJECT_NAME_NOT_FOUND);
 
     CheckPathError(L"\\loop1", 0, STATUS_REPARSE_POINT_NOT_RESOLVED);
     CheckPathError(L"\\escape", 0, STATUS_ACCESS_DENIED);
@@ -1295,6 +1325,13 @@ static void Paths(void)
     relative.Vpb = volume.Vpb;
     relative.FsContext = &parentFcb;
     relative.FsContext2 = &parent;
+    Check(ResolvePath(L"child::$data", &relative, 0, 0, &resolved, &node) == STATUS_SUCCESS);
+    CheckName(L"\\Sub\\Nested\\Child", resolved.Name.Buffer, resolved.Name.Length);
+    Check(node.ino == LINK_CHILD);
+    ReleasePath(&resolved);
+    Check(ResolvePath(L"\\REL::$DATA", NULL, 0, FILE_OPEN_REPARSE_POINT, &resolved, &node)
+          == STATUS_OBJECT_NAME_NOT_FOUND);
+    ReleasePath(&resolved);
     Check(ResolvePath(L"child", &relative, 0, 0, &resolved, &node) == STATUS_SUCCESS);
     CheckName(L"\\Sub\\Nested\\Child", resolved.Name.Buffer, resolved.Name.Length);
     Check(node.ino == LINK_CHILD);

@@ -110,6 +110,20 @@ namespace F2FSwinTests
         [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
         private static extern bool FindClose(IntPtr search);
 
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct StreamInfo
+        {
+            public long Size;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 296)]
+            public string Name;
+        }
+
+        [DllImport("kernel32.dll", ExactSpelling = true, CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr FindFirstStreamW(string path, int level, out StreamInfo data, uint flags);
+
+        [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+        private static extern bool FindNextStreamW(IntPtr search, out StreamInfo data);
+
         private static void Check(bool passed, string message)
         {
             if (!passed)
@@ -270,6 +284,38 @@ namespace F2FSwinTests
             finally { FindClose(search); }
         }
 
+        public static void CheckStreams(string root)
+        {
+            string path = root + "data.bin";
+            StreamInfo stream;
+            IntPtr search = FindFirstStreamW(path, 0, out stream, 0);
+            if (search == new IntPtr(-1)) throw new Win32Exception();
+            try
+            {
+                Check(stream.Name == "::$DATA" && stream.Size == Expected.Length,
+                      "Unexpected default stream name or size.");
+                using (var original = Open(path))
+                {
+                    FileId reference = CheckIdentity(original);
+                    foreach (string alias in new[] { path + stream.Name, root + "alias.bin::$data", root + "rel::$DaTa" })
+                        using (var handle = Open(alias)) CheckAlias(handle, reference, alias);
+                    using (var directory = Open(root + "sub", 7, BackupSemantics))
+                    using (var relative = OpenRelative(directory, "hard.bin::$DATA"))
+                        CheckAlias(relative, reference, "relative stream");
+                }
+                Check(!FindNextStreamW(search, out stream) && Marshal.GetLastWin32Error() == 38,
+                      "Expected a single data stream.");
+            }
+            finally { FindClose(search); }
+
+            using (var exclusive = Open(path, 0))
+                Rejected(root + "alias.bin::$DATA", ReadAccess, 32);
+            Rejected(path + "::$DATA", WriteAccess, 5, 19);
+            foreach (string suffix in new[] { ":Zone.Identifier", ":name:$DATA", ":$DATA", "::$INDEX_ALLOCATION" })
+                Rejected(path + suffix, ReadAccess, 2, 123);
+            Rejected(root + "sub::$DATA", ReadAccess, 2, 123);
+        }
+
         public static void CheckHardLinks(string root)
         {
             FileId reference;
@@ -373,6 +419,8 @@ namespace F2FSwinTests
 
 [F2FSwinTests.Links]::CheckHardLinks($mount.Root)
 'PASS hard links, file IDs, link count, sharing, file positions and write protection.'
+[F2FSwinTests.Links]::CheckStreams($mount.Root)
+'PASS unnamed stream enumeration, reopening, aliases, sharing and named stream rejection.'
 [F2FSwinTests.Links]::CheckNames($mount.Root)
 'PASS native hard link records, parent IDs, short buffers and all three Win32 paths.'
 [F2FSwinTests.Links]::CheckSymbolicLinks($mount.Root)

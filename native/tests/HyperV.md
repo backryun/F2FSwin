@@ -2,6 +2,12 @@
 
 시험 결과의 SHA-256과 수치는 각 절에 명시된 당시 빌드를 기준으로 한다.
 
+## 기본 데이터 스트림과 파일 복사 · 2026년 12월 23일
+
+Windows 11 게스트에서 Driver Verifier 표준 검사를 켜고 [링크 시험](Test-GuestLinks.ps1)을 실행했다. `FindFirstStreamW`와 `FindNextStreamW`가 일반 파일에 `::$DATA` 하나만 반환했다. 그 이름으로 파일을 다시 열고 하드링크, 심볼릭 링크와 디렉터리 핸들 기준 상대 경로를 통해 같은 데이터·파일 ID·링크 수를 확인했다. 이름이 있는 스트림 열기, 쓰기 열기와 공유 위반은 거부됐다. [구간 잠금 시험](Test-GuestLocks.ps1)에서도 기본 스트림을 명시한 읽기가 잠금을 따랐다.
+
+`--sample` 디스크의 루트를 `robocopy /E /COPY:DAT /DCOPY:DAT /R:0 /W:0`으로 게스트 NTFS의 새 폴더에 복사했다. 파일 247개(13,900,359바이트)를 복사하고 각각의 SHA-256과 UTC 수정 시각을 원본과 대조했다. 불일치와 시스템 이벤트 41·1001·6008은 모두 0건이었다.
+
 ## 볼륨의 전체 공간과 여유 공간 · 2026년 12월 23일
 
 Windows 11 게스트에서 Driver Verifier 표준 검사를 켜고 [Test-GuestSpace.ps1](Test-GuestSpace.ps1)을 실행했다. `GetDiskFreeSpaceW`, `GetDiskFreeSpaceExW`, `GetDiskSpaceInformation`과 .NET `DriveInfo`가 다음 값과 모두 일치했다. 각 볼륨의 파티션은 읽기 전용이었다.

@@ -397,6 +397,16 @@ under Windows case comparison. It rejects an ambiguous request such as
 Windows requests use exact spelling. Wildcard expressions keep Windows
 matching semantics. Encrypted directories remain unsupported.
 
+## Default data stream
+
+Windows can enumerate and reopen the [unnamed data stream](https://learn.microsoft.com/en-us/windows/win32/fileio/file-streams)
+of a regular file. `file` and `file::$DATA` refer to the same inode,
+with the same share checks and byte-range locks. The stream type is
+case-insensitive. The file name follows the directory's lookup rules.
+Directories and symbolic links opened as reparse points have no data
+stream. Named streams are unsupported. Linux extended attributes remain
+available through the Windows EA interface.
+
 ## Byte-range locks
 
 Windows applications can coordinate reads with [LockFileEx](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-lockfileex)

@@ -383,7 +383,7 @@ F2QueryFile(F2_VCB *v, F2_CCB *ccb, PFILE_OBJECT file, FILE_INFORMATION_CLASS ty
         break;
     }
     case FileStreamInformation: {
-        if (standard.Directory || ccb->Volume)
+        if (node->kind != F2_FILE || ccb->Volume)
             break;
         F2_TAIL(FILE_STREAM_INFORMATION, out, StreamName);
         out->StreamNameLength = dataStream.Length;

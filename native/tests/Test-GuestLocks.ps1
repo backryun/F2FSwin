@@ -203,7 +203,7 @@ if ($Modern) {
     [F2FSwinTests.Locks]::Waiter($root+'data.bin', $root+'alias.bin', 'remove')
     'PASS waiting lock released after disk removal.'
 } else {
-    foreach ($other in 'data.bin','alias.bin','sub\hard.bin','rel') {
+    foreach ($other in 'data.bin','alias.bin','sub\hard.bin','rel','data.bin::$DATA') {
         [F2FSwinTests.Locks]::Check($root+'data.bin', $root+$other, 2, 7)
     }
     'PASS shared and exclusive ranges, partial overlap, owner reads, cleanup, links and past EOF.'

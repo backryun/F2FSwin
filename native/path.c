@@ -434,6 +434,22 @@ NTSTATUS F2Resolve(F2_VCB *v, PIO_STACK_LOCATION sp, F2_CCB *c, F2_NODE *node)
     }
     if (FlagOn(sp->Parameters.Create.Options, FILE_OPEN_BY_FILE_ID))
         return F2OpenId(v, &supplied, c, node);
+
+    /* FileStreamInformation advertises one unnamed data stream. Strip its
+     * explicit type before resolving the file so aliases share one FCB.
+     * Never reinterpret a named stream as the contents of the base file. */
+    BOOLEAN dataStream = FALSE;
+    for (ULONG i = 0; i < supplied.Length / sizeof(WCHAR); ++i) {
+        if (supplied.Buffer[i] != L':') continue;
+        static const UNICODE_STRING type = RTL_CONSTANT_STRING(L"::$DATA");
+        USHORT length = (USHORT)(supplied.Length - i * sizeof(WCHAR));
+        UNICODE_STRING suffix = { length, length, supplied.Buffer + i };
+        if (!i || supplied.Buffer[i - 1] == L'\\' || !RtlEqualUnicodeString(&suffix, &type, TRUE))
+            return STATUS_OBJECT_NAME_INVALID;
+        supplied.Length -= length;
+        dataStream = TRUE;
+        break;
+    }
     if (parent) {
         if (supplied.Length && (supplied.Buffer[0] == L'\\' || parent->Volume ||
             parent->Fcb->Node.kind != F2_DIR)) return STATUS_OBJECT_PATH_INVALID;
@@ -539,6 +555,7 @@ NTSTATUS F2Resolve(F2_VCB *v, PIO_STACK_LOCATION sp, F2_CCB *c, F2_NODE *node)
     }
     if (trailing && node->kind != F2_DIR && !c->LinkDirectory) return STATUS_NOT_A_DIRECTORY;
     if (node->unsupported || node->kind == F2_SPECIAL) return STATUS_NOT_SUPPORTED;
+    if (dataStream && node->kind != F2_FILE) return STATUS_OBJECT_NAME_NOT_FOUND;
     return STATUS_SUCCESS;
 }
 
