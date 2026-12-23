@@ -1,10 +1,19 @@
 # SPDX-License-Identifier: GPL-3.0-only
-[CmdletBinding()]
-param([Parameter(Mandatory)][guid]$VMId, [string]$Letter = 'T', [switch]$Plain)
+[CmdletBinding(DefaultParameterSetName='Packed')]
+param(
+    [Parameter(Mandatory)][guid]$VMId,
+    [string]$Letter = 'T',
+    [Parameter(ParameterSetName='Plain')][switch]$Plain,
+    [Parameter(ParameterSetName='Scattered')][switch]$Scattered,
+    [ValidateRange(0,5)][int]$Rounds = 0
+)
 
 Set-StrictMode -Version 2
 $ErrorActionPreference = 'Stop'
-if ($Plain) {
+if ($Scattered) {
+    $mount = & "$PSScriptRoot\Test-GuestMount.ps1" -VMId $VMId -Letter $Letter -PackedScattered
+    $label = 'F2FS-PACKED'
+} elseif ($Plain) {
     $mount = & "$PSScriptRoot\Test-GuestMount.ps1" -VMId $VMId -Letter $Letter -PlainSsa
     $label = 'F2FS-PLAIN'
 } else {
@@ -97,3 +106,30 @@ try {
     $stream.Dispose()
 }
 "PASS $label with 16 KiB allocation units. Four hashes and sizes, $($offsets.Count) boundary or EOF reads, read-only volume flag and write denial."
+
+if ($Rounds) {
+    # Time the first four closed segments. Verify all bytes outside the timed loop.
+    $bytes = [byte[]]::new(32MB)
+    # 2,048 logical blocks filled with byte 65 + (block index modulo 26).
+    $digest = '5D3E9D22B3EE93008132F37D6EE9DC6D7726EC9E59A7E35828B1E0CB9A2F7701'
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        foreach ($size in 32KB,64KB,128KB,512KB,1MB) {
+            for ($round = 1; $round -le $Rounds; $round++) {
+                [Array]::Clear($bytes, 0, $bytes.Length)
+                $stream = [IO.FileStream]::new($bulkPath, 'Open', 'Read', 'Read', 1, 'SequentialScan')
+                try {
+                    $timer = [Diagnostics.Stopwatch]::StartNew()
+                    for ($pos = 0; $pos -lt $bytes.Length; $pos += $size) {
+                        if ($stream.Read($bytes, $pos, $size) -ne $size) { throw 'Short read.' }
+                    }
+                    $timer.Stop()
+                } finally { $stream.Dispose() }
+                if ([BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-', '') -ne $digest) {
+                    throw 'Data mismatch.'
+                }
+                '{0} {1,4} KiB #{2} {3,8:F2} MiB/s' -f $Letter, ($size / 1KB), $round, (32 / $timer.Elapsed.TotalSeconds)
+            }
+        }
+    } finally { $sha.Dispose() }
+}

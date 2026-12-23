@@ -589,14 +589,16 @@ mapping in file order, sorts the indices of the validated blocks by
 disk address and reads each contiguous run once. For runs that need
 reordering it copies pages from the reader's existing transfer buffer
 to their file offsets before issuing the next read. The window contains
-at most 256 whole 4 KiB blocks and stops at a hole, the transfer limit
-or the end of the request. It never reads across an unrequested gap.
+at most 256 whole 4 KiB blocks or 64 whole 16 KiB blocks. It stops at a
+hole, the transfer limit or the end of the request. It never reads across
+an unrequested gap. A run stays in filesystem blocks until the storage
+callback converts its address and length to 4 KiB transfer units.
 Readers that can submit disjoint runs can start with two full blocks.
 Serial readers require four full blocks before considering reordering.
 Compressed files, fs-verity, replay and orphan records use their existing
 read paths.
 
-On 4 KiB volumes without replay or orphan records, an ordinary read
+On volumes without replay or orphan records, an ordinary read
 covering two full blocks of a file at least 128 KiB long can run while
 another thread lists a directory or reads another file on the same
 volume. Other volumes use a 64 KiB request threshold for these files.

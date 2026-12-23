@@ -2161,17 +2161,18 @@ static int read_fragments(F2_VOLUME *v, const F2_NODE *node, uint8_t version,
                 run = end - i;
             }
         }
-        uint8_t *dest = scatter ? v->read_buffer : out + order[i] * F2_BLOCK;
+        uint8_t *dest = scatter ? v->read_buffer : out + order[i] * v->block_size;
         if (!filled) {
-            int rc = run == 1 ? v->read_block(v->context, start, dest) :
-                                v->read_blocks(v->context, start, run, dest);
+            uint32_t units = v->block_size / F2_BLOCK;
+            int rc = run * units == 1 ? v->read_block(v->context, start, dest) :
+                v->read_blocks(v->context, (uint64_t)start * units, run * units, dest);
             if (rc != F2_OK) return F2_IO;
         }
         if (scatter) {
             /* The next lower transfer may overwrite the entire buffer. */
             for (uint32_t j = 0; j < run; ++j) {
                 if (cancel && *cancel) return F2_CANCELLED;
-                memcpy(out + order[i + j] * F2_BLOCK, dest + j * F2_BLOCK, F2_BLOCK);
+                memcpy(out + order[i + j] * v->block_size, dest + j * v->block_size, v->block_size);
             }
         }
         i += run;
@@ -2288,13 +2289,13 @@ int f2_read_listed(F2_VOLUME *v, const F2_NODE *node, uint64_t offset, uint8_t *
             /* A private reader can overlap even two disjoint pages. Keep
              * the serial reorder threshold for readers without a queue. */
             if (count < limit && next && (limit >= 4 || v->read_runs) && v->read_buffer &&
-                v->block_size == F2_BLOCK && !direct && !node->cluster_pages &&
+                !direct && !node->cluster_pages &&
                 !node->compression && !v->recovery.count && !v->recovery.orphan_count) {
                 status = read_fragments(v, node, inode_version, cached, page, block,
                                         next, limit, &count, out + copied, cancel);
                 if (status != F2_OK) return status;
-                copied += count * F2_BLOCK;
-                offset += count * F2_BLOCK;
+                copied += count * v->block_size;
+                offset += count * v->block_size;
                 continue;
             }
         }

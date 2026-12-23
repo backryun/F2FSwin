@@ -12,6 +12,7 @@ param(
     [Parameter(ParameterSetName='ReadonlyLayout')][switch]$ReadonlyLayout,
     [Parameter(ParameterSetName='Readonly16')][ValidateSet('Plain','Packed','Conflict')][string]$Readonly16,
     [Parameter(ParameterSetName='PackedSsa')][switch]$PackedSsa,
+    [Parameter(ParameterSetName='PackedScattered')][switch]$PackedScattered,
     [Parameter(ParameterSetName='PlainSsa')][switch]$PlainSsa,
     [Parameter(ParameterSetName='Wide')][switch]$Wide,
     [Parameter(ParameterSetName='Combined')][switch]$Combined,
@@ -254,8 +255,11 @@ if ($Bulk) {
     $diskBytes = 270950400L
     $partitionBytes = 256MB
     $writeProbe = 'short.txt'
-} elseif ($PackedSsa -or $PlainSsa) {
-    if ($PlainSsa) {
+} elseif ($PackedSsa -or $PlainSsa -or $PackedScattered) {
+    if ($PackedScattered) {
+        $diskId = [guid]'0b4fe98d-4131-46e6-b7b5-76fb93e0c27e'
+        $partId = [guid]'95f0eaa1-cf9c-48c6-9dfb-a93454834094'
+    } elseif ($PlainSsa) {
         $diskId = [guid]'0efaabd5-99a5-4cc8-85e4-d9da7b8b4681'
         $partId = [guid]'59d70a73-6951-433c-9d7f-ab6effa163c6'
     } else {

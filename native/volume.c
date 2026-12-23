@@ -197,15 +197,18 @@ static int PrivateRuns(void *context, const F2_READ_RUN *runs, uint32_t count,
     F2_BLOCK_IO *io = &reader->Io;
     F2_TRANSFER *slots = reader->Transfers;
     if (count < 2 || count > F2_MAX_READ_RUNS) return F2_BAD;
+    /* Convert only at the storage boundary. A 16 KiB block address
+     * can exceed UINT32_MAX once expressed in 4 KiB transfer units. */
+    const ULONG units = reader->Fs.block_size / F2_BLOCK;
     ULONG skip = 0;
     for (ULONG i = 0; i < count; ++i) {
-        io->Status = PrepareTransfer(reader->Volume, io, FALSE, runs[i].first,
-                                     runs[i].count, skip, &slots[i]);
+        io->Status = PrepareTransfer(reader->Volume, io, FALSE, (uint64_t)runs[i].first * units,
+                                     runs[i].count * units, skip, &slots[i]);
         if (!NT_SUCCESS(io->Status)) {
             while (i) ReleaseTransfer(&slots[--i]);
             return io->Status == STATUS_INSUFFICIENT_RESOURCES ? F2_NO_MEMORY : F2_IO;
         }
-        skip += runs[i].count;
+        skip += runs[i].count * units;
     }
     ULONG sent = 0;
     while (sent < count && !(cancel && *cancel)) {
@@ -348,13 +351,13 @@ NTSTATUS F2ScanAllocation(F2_VCB *v, const F2_NODE *node, uint64_t offset, uint6
 BOOLEAN F2TryPrivateRead(F2_VCB *v, const F2_NODE *node, uint64_t offset, PUCHAR out,
                          uint32_t length, uint32_t *done, PIRP irp, NTSTATUS *status)
 {
-    /* On 4 KiB volumes, a pair of full blocks already benefits from
-     * concurrent dispatch. Keep short files on the shared path. */
+    /* A pair of full blocks already benefits from concurrent dispatch.
+     * Keep short files on the shared path. */
     ULONG minimum = F2_DEFAULT_READ_BLOCKS * F2_BLOCK;
     if (node->size >= minimum) {
         minimum = 64u * 1024u;
-        if (v->Fs.block_size == F2_BLOCK && !v->Fs.recovery.count && !v->Fs.recovery.orphan_count)
-            minimum = 2u * F2_BLOCK + (ULONG)((0u - offset) & (F2_BLOCK - 1));
+        if (!v->Fs.recovery.count && !v->Fs.recovery.orphan_count)
+            minimum = 2u * v->Fs.block_size + (ULONG)((0u - offset) & (v->Fs.block_size - 1));
     }
     if (node->inline_data || node->verity || node->compression || node->cluster_pages ||
         node->unsupported || length < minimum || FlagOn(irp->Flags, IRP_PAGING_IO)) return FALSE;

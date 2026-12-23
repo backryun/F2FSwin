@@ -37,6 +37,34 @@ def external_hole(sample):
     return bytes(image)
 
 
+def scatter_packed(sample):
+    """Permute 16 KiB pages within each closed segment of packed-ssa."""
+    if hashlib.sha256(sample).hexdigest() != "467f529270419d0204e7afa279a108dcd25253817e8e0f66a65b592e15699753":
+        raise ValueError("Unexpected packed SSA source image")
+    size = 16384
+    inode = 6144 * size
+    if struct.unpack_from("<III", sample, inode + 348) != (0, 7680, 2048):
+        raise ValueError("Unexpected bulk.bin extent")
+    image = bytearray(sample)
+    image[inode + 348:inode + 360] = bytes(12)
+    for i in range(2048):
+        segment, slot = divmod(i, 512)
+        # An aligned 1 MiB window visits every eighth physical block.
+        dest = (slot % 64) * 8 + slot // 64
+        summary = 3584 * size + (7 + segment) * BLOCK
+        entry = summary + 7 * slot
+        pointer = inode + 360 + i * 4
+        if (struct.unpack_from("<IBH", sample, entry) != (4, 0, i) or
+                struct.unpack_from("<I", sample, pointer)[0] != 7680 + i):
+            raise ValueError("Unexpected bulk.bin block owner")
+        target = 7680 + segment * 512 + dest
+        struct.pack_into("<I", image, pointer, target)
+        image[summary + 7 * dest:summary + 7 * (dest + 1)] = sample[entry:entry + 7]
+        source = (7680 + i) * size
+        image[target * size:(target + 1) * size] = sample[source:source + size]
+    return bytes(image)
+
+
 def fragment(sample):
     # Logical pages 1024..3071 of folder/large.bin occupy four complete
     # closed segments. Interleave them one block at a time. The set of

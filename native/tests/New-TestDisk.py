@@ -331,6 +331,16 @@ PACKED_SSA = DiskLayout(
     UUID("f6a4eebe-28f0-4304-a22a-c483e31a4a8a"),
     GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
 )
+PACKED_SCATTERED = DiskLayout(
+    "packed-scattered",
+    Fixture(PACKED_SSA.fixture.path,
+            "a656e4b7b9e475b38046848e370e60eeb0eba7785ffe4edab278a58ae14b2d28",
+            "F2FS Packed Scattered"),
+    UUID("0b4fe98d-4131-46e6-b7b5-76fb93e0c27e"),
+    UUID("95f0eaa1-cf9c-48c6-9dfb-a93454834094"),
+    UUID("3716f606-d1ad-4e4f-9ecb-4d3f6b837da8"),
+    GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
+)
 PLAIN_SSA = DiskLayout(
     "plain-ssa",
     Fixture(FIXTURES / "plain-ssa.img.gz",
@@ -670,10 +680,11 @@ def write_disk(path, layout=READ_ONLY):
                 disk.write(block)
                 remaining -= len(block)
             validate(not source.read(1), "fixture length")
-        if layout in (FRAGMENTED, EXTERNAL_HOLE):
+        if layout in (FRAGMENTED, EXTERNAL_HOLE, PACKED_SCATTERED):
             sys.path.insert(0, str(Path(__file__).resolve().parent))
-            from random_layout import external_hole, fragment
-            transform = fragment if layout == FRAGMENTED else external_hole
+            from random_layout import external_hole, fragment, scatter_packed
+            transform = {FRAGMENTED: fragment, EXTERNAL_HOLE: external_hole,
+                         PACKED_SCATTERED: scatter_packed}[layout]
             image = transform(read_at(disk, PARTITION_OFFSET, PARTITION_LENGTH))
             disk.seek(PARTITION_OFFSET)
             disk.write(image)
@@ -970,6 +981,8 @@ def main():
                          help="damaged final inode in a long fsync log")
     options.add_argument("--packed-ssa", dest="layout", action="store_const", const=PACKED_SSA,
                          help="Create a 256 MiB F2FS packed SSA test partition with 16 KiB blocks.")
+    options.add_argument("--packed-scattered", dest="layout", action="store_const", const=PACKED_SCATTERED,
+                         help="Scatter 32 MiB of bulk.bin on a 16 KiB packed SSA test partition.")
     options.add_argument("--plain-ssa", dest="layout", action="store_const", const=PLAIN_SSA,
                          help="Create a 256 MiB F2FS ordinary SSA test partition with 16 KiB blocks.")
     options.add_argument("--wide", dest="layout", action="store_const", const=WIDE,
@@ -1039,7 +1052,8 @@ def main():
         configure_geometry(256 * MIB, 63)
     elif layout in (CLAIMS16, DIRS16, FOLD16, EA16, NOIC16):
         configure_geometry(512 * MIB, 63)
-    elif layout in (PACKED_SSA, PLAIN_SSA, WIDE, COMBINED, COMBINED_CORRUPT, READONLY16, READONLY16_PACKED,
+    elif layout in (PACKED_SSA, PACKED_SCATTERED, PLAIN_SSA, WIDE, COMBINED, COMBINED_CORRUPT,
+                    READONLY16, READONLY16_PACKED,
                     READONLY16_CONFLICT, ORPHANS4, ORPHANS16, ORPHANS_CONFLICT, FSYNC4, FSYNC16, FSYNC_BAD,
                     CLAIMS4, CLAIMS_CONFLICT, DIRS4, DIRS_CONFLICT, FOLD4, FOLD_CONFLICT, EA4, EA_CONFLICT,
                     NOIC4, NOIC_CONFLICT):

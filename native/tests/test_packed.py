@@ -8,8 +8,9 @@ import struct
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from random_layout import scatter_packed
 from test_core import (
-    BAD, BLOCK_SIZE, FILE, FIXTURES, IO, OK, UNSUPPORTED, Image, bind, crc32, fixture,
+    BAD, BLOCK_SIZE, CANCELLED, FILE, FIXTURES, IO, NO_MEMORY, OK, READ_RUNS, UNSUPPORTED, Image, bind, crc32, fixture,
     opened, rewrite_super, u32, walk,
 )
 
@@ -40,6 +41,61 @@ def test_files(dll, data, packed=True):
             assert vol.read(node, 0, 9 * BLOCK) == (OK, b"".join(bytes([65+i]) * BLOCK for i in range(9)))
     print("PASS 16 KiB", label, "four hashes, segment transitions, batched and single reads.")
     return node
+
+
+def test_scattered(dll, data, node):
+    image = Image(scatter_packed(data), batch=True)
+    ratio = BLOCK // BLOCK_SIZE
+    groups = []
+    expected = b"".join(bytes([65 + i % 26]) * BLOCK for i in range(580))
+
+    @READ_RUNS
+    def read_runs(context, runs, count, cancel):
+        group = [tuple(runs[i]) for i in range(count)]
+        groups.append(group)
+        if failure:
+            return failure
+        total = sum(n for _, n in group)
+        if not 2 <= count <= 8 or total * ratio > limit:
+            return BAD
+        for start, n in reversed(group):
+            total -= n
+            if image.read_blocks(context, start * ratio, n * ratio, buffer + total * BLOCK):
+                return IO
+        return OK
+
+    with opened(dll, image) as vol:
+        # Check serial fallback including an incomplete first and last page.
+        assert vol.digest(node) == HASHES["bulk.bin"]
+        assert vol.read(node, 5, len(expected) - 13) == (OK, expected[5:-8])
+        buffer = dll.set_read_runs(vol.handle, read_runs)
+        assert buffer
+        failure = OK
+        for limit in (8, 32, 63, 256):
+            dll.set_read_limit(vol.handle, limit)
+            groups.clear()
+            assert vol.read(node, 0, 2 * BLOCK) == (OK, expected[:2 * BLOCK])
+            assert groups == [[(7680, 1), (7688, 1)]]
+            assert vol.read(node, 5, len(expected) - 13) == (OK, expected[5:-8])
+        for failure in (NO_MEMORY, IO, CANCELLED):
+            groups.clear()
+            actual = vol.read(node, 0, 64 * BLOCK)
+            assert len(groups) == 1
+            assert actual == ((OK, expected[:64 * BLOCK]) if failure == NO_MEMORY else (failure, b""))
+        failure = OK
+        image.failed.add(7688 * ratio + 3)
+        assert vol.read(node, 0, 2 * BLOCK) == (IO, b"")
+        image.failed.clear()
+        assert vol.digest(node) == HASHES["bulk.bin"]
+    # No part of a group may reach the device if the last owner is wrong.
+    groups.clear()
+    image.flip(3584 * BLOCK + 7 * BLOCK_SIZE + 7 * (63 * 8) + 4)
+    with opened(dll, image) as vol:
+        buffer = dll.set_read_runs(vol.handle, read_runs)
+        dll.set_read_limit(vol.handle, 256)
+        assert vol.read(node, 0, 64 * BLOCK) == (BAD, b"")
+        assert not groups
+    print("PASS scattered 16 KiB runs, transfer units, unaligned reads, bad owners, errors and retry.")
 
 
 def test_owners(dll, data, node, stride=BLOCK_SIZE):
@@ -159,6 +215,7 @@ def main():
     data = fixture("packed-ssa")
     assert hashlib.sha256(data).hexdigest() == "467f529270419d0204e7afa279a108dcd25253817e8e0f66a65b592e15699753"
     node = test_files(dll, data)
+    test_scattered(dll, data, node)
     test_owners(dll, data, node)
     test_compact(dll, data, node)
     test_geometry(dll, data, node)

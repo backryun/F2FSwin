@@ -43,8 +43,9 @@ typedef int (*F2_READ_BLOCK)(void *context, uint64_t block, uint8_t *out);
  * Fill the entire (possibly unaligned) output or return an error. Return
  * F2_BATCH_IO only if a smaller demand read may safely be retried. */
 typedef int (*F2_READ_BLOCKS)(void *context, uint64_t block, uint32_t count, uint8_t *out);
-/* Optional synchronous group of disjoint runs. Concatenate results in
- * read_buffer in array order. F2_NO_MEMORY declines the group before
+/* Both fields in each disjoint run are in filesystem blocks, unlike
+ * the 4 KiB units of read_blocks. Concatenate results in read_buffer
+ * in array order. F2_NO_MEMORY declines the group before
  * issuing I/O. Every other return must also leave no transfers pending. */
 typedef struct {
     uint32_t first, count;
