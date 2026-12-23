@@ -123,6 +123,37 @@ namespace F2FSwin
             public bool Hole { get { return !VolumeOffset.HasValue; } }
         }
 
+        static LinuxStat LayoutStat(SafeFileHandle file)
+        {
+            ReadLabel(file);
+            LinuxStat stat = ReadStat(file);
+            if ((stat.Mode & 0xf000) != 0x8000 || stat.EndOfFile < 0)
+                throw new IOException("Expected a regular F2FS file.");
+            return stat;
+        }
+
+        public static uint CountExtents(string path)
+        {
+            const uint retrievalPointerCount = 0x9042b;
+            using (var file = Open(path, 0x88))
+            {
+                LayoutStat(file);
+                byte[] result = new byte[4];
+                long start = 0;
+                uint used;
+                if (!DeviceIoControl(file, retrievalPointerCount, ref start, 8,
+                                     result, result.Length, out used, IntPtr.Zero))
+                {
+                    int error = Marshal.GetLastWin32Error();
+                    if (error == 38) return 0; // EOF for empty and resident files
+                    if (error == 50) throw new NotSupportedException("Layout unavailable for compressed or fs-verity files.");
+                    throw new Win32Exception(error);
+                }
+                if (used != 4) throw new IOException("Invalid extent count response.");
+                return BitConverter.ToUInt32(result, 0);
+            }
+        }
+
         // Keep the same handle for filesystem identity, geometry, EOF and
         // every continuation. Only a single response buffer is retained.
         public static IEnumerator<object> GetLayout(string path, bool extents)
@@ -131,10 +162,7 @@ namespace F2FSwin
             const int endOfFile = 38, moreData = 234;
             using (var file = Open(path, 0x88)) // FILE_READ_ATTRIBUTES | FILE_READ_EA
             {
-                ReadLabel(file);
-                LinuxStat stat = ReadStat(file);
-                if ((stat.Mode & 0xf000) != 0x8000 || stat.EndOfFile < 0)
-                    throw new IOException("Expected a regular F2FS file.");
+                LinuxStat stat = LayoutStat(file);
                 VolumeSize size;
                 IoStatus io;
                 uint bytes = (uint)Marshal.SizeOf(typeof(VolumeSize));

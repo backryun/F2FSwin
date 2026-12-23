@@ -20,6 +20,9 @@ $f = (& $mount -VMId $VMId -Letter $Clusters -Clusters).Root
 $files = @($a+'sparse.bin'; $a+'empty.txt'; $a+'tiny.txt'; $b+'folder\large.bin';
            $c+'folder\large.bin'; $d+'bulk.bin')
 $items = @($files | & $tool)
+$counts = @($files | & $tool -CountOnly)
+if (($counts.ExtentCount -join ',') -ne '3,0,0,3,2050,2046' -or
+    ($counts.Path -join '|') -ne ($files -join '|')) { throw 'Invalid extent counts.' }
 if ($items.Count -ne 6 -or $items[0].HoleBytes -ne (5GB - 4096) -or
     $items[0].DataRuns -ne 2 -or $items[0].HoleRuns -ne 1 -or $items[0].DataBlocks -ne 2 -or
     $items[1].Inline -or $items[1].Length -ne 0 -or !$items[2].Inline -or $items[2].DataRuns -or
@@ -50,4 +53,4 @@ foreach ($path in @($e+'sha256.bin'; $f+'lz4-8.cmp'; $b+'folder'; $env:SystemRoo
     }
 }
 $items | Format-Table Path,Length,BlockSize,DataRuns,HoleRuns,HoleBytes,Inline
-'PASS pipeline, inline, empty, sparse, partial tail, 4/16 KiB continuation and unsupported layouts.'
+'PASS pipeline, counts, inline, empty, sparse, partial tail, 4/16 KiB continuation and unsupported layouts.'

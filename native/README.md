@@ -722,8 +722,16 @@ no separate data blocks. The optional `-Extents` output gives byte
 offsets and lengths in file order, with a null volume offset for a hole.
 The helper reads at most 256 entries per request.
 
+Use `-CountOnly` for a single `ExtentCount` per path. This includes holes.
+The driver walks the same validated block map and returns a four-byte
+count through [FSCTL_GET_RETRIEVAL_POINTER_COUNT](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fscc/13ce4915-fc9c-4731-ab56-60224752e13e).
+The requested starting VCN selects its containing run and every run
+after it. The script starts at zero and reports zero for empty and
+inline files.
+
 ```powershell
 .\Get-F2FSwinLayout.ps1 -LiteralPath 'T:\folder\large.bin'
+.\Get-F2FSwinLayout.ps1 -LiteralPath 'T:\bulk.bin' -CountOnly
 Get-Item -LiteralPath 'R:\sparse.bin' | .\Get-F2FSwinLayout.ps1 -Extents |
     Format-Table FileOffset, Length, VolumeOffset, Hole
 ```

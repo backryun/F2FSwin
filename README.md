@@ -54,8 +54,9 @@ symbolic link's own metadata.
 
 To see how many runs of consecutive blocks a file occupies, use
 [Get-F2FSwinLayout.ps1](native/Get-F2FSwinLayout.ps1) with the same C#
-helper. Add `-Extents` for byte offsets and holes. This query supports
-plain files, including sparse files.
+helper. Add `-Extents` for byte offsets or `-CountOnly` for the total
+number of runs, including holes. These [layout queries](native/README.md#file-extents)
+support plain files, including sparse files.
 
 ```powershell
 .\native\Get-F2FSwinLayout.ps1 -LiteralPath 'T:\folder\large.bin'

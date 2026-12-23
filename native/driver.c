@@ -65,12 +65,13 @@ C_ASSERT(FIELD_OFFSET(RETRIEVAL_POINTERS_BUFFER, Extents) == 16);
 C_ASSERT(sizeof(((PRETRIEVAL_POINTERS_BUFFER)0)->Extents[0]) == sizeof(F2_EXTENT));
 C_ASSERT(FIELD_OFFSET(F2_EXTENT, lcn) == sizeof(LARGE_INTEGER));
 
-/* Both FSCTLs use METHOD_NEITHER. Snapshot the input once before mapping
+/* Allocation FSCTLs use METHOD_NEITHER. Snapshot the input before mapping
  * output (the two can overlap), and before taking the volume resource. */
 static NTSTATUS CaptureRange(PIRP irp, PIO_STACK_LOCATION sp, OUTPUT *out)
 {
     PVOID source = sp->Parameters.FileSystemControl.Type3InputBuffer;
-    BOOLEAN extents = sp->Parameters.FileSystemControl.FsControlCode == FSCTL_GET_RETRIEVAL_POINTERS;
+    ULONG code = sp->Parameters.FileSystemControl.FsControlCode;
+    BOOLEAN extents = code == FSCTL_GET_RETRIEVAL_POINTERS || code == FSCTL_GET_RETRIEVAL_POINTER_COUNT;
     ULONG bytes = extents ? sizeof(out->Vcn) : sizeof(out->Range);
     if (sp->Parameters.FileSystemControl.InputBufferLength < bytes)
         return STATUS_INVALID_PARAMETER;
@@ -87,7 +88,9 @@ static NTSTATUS CaptureRange(PIRP irp, PIO_STACK_LOCATION sp, OUTPUT *out)
     }
     out->Length = sp->Parameters.FileSystemControl.OutputBufferLength;
     if (extents) {
-        if (out->Length < sizeof(RETRIEVAL_POINTERS_BUFFER)) return STATUS_BUFFER_TOO_SMALL;
+        ULONG minimum = code == FSCTL_GET_RETRIEVAL_POINTER_COUNT ?
+                        sizeof(RETRIEVAL_POINTER_COUNT) : sizeof(RETRIEVAL_POINTERS_BUFFER);
+        if (out->Length < minimum) return STATUS_BUFFER_TOO_SMALL;
         return out->Vcn.StartingVcn.QuadPart < 0 ? STATUS_INVALID_PARAMETER : STATUS_SUCCESS;
     }
     LONGLONG start = out->Range.FileOffset.QuadPart, length = out->Range.Length.QuadPart;
@@ -124,7 +127,8 @@ static NTSTATUS MapOutput(PIRP irp, PIO_STACK_LOCATION sp, OUTPUT *out)
     case IRP_MJ_FILE_SYSTEM_CONTROL: {
         if ((sp->MinorFunction != IRP_MN_USER_FS_REQUEST && sp->MinorFunction != IRP_MN_KERNEL_CALL) ||
             (sp->Parameters.FileSystemControl.FsControlCode != FSCTL_QUERY_ALLOCATED_RANGES &&
-             sp->Parameters.FileSystemControl.FsControlCode != FSCTL_GET_RETRIEVAL_POINTERS))
+             sp->Parameters.FileSystemControl.FsControlCode != FSCTL_GET_RETRIEVAL_POINTERS &&
+             sp->Parameters.FileSystemControl.FsControlCode != FSCTL_GET_RETRIEVAL_POINTER_COUNT))
             return STATUS_SUCCESS;
         NTSTATUS status = CaptureRange(irp, sp, out);
         if (!NT_SUCCESS(status)) return status;
@@ -318,17 +322,25 @@ static NTSTATUS FileSystemControl(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCA
         if (NT_SUCCESS(status) || status == STATUS_BUFFER_OVERFLOW) *written = count * sizeof(F2_RANGE);
         return status;
     }
-    if (code == FSCTL_GET_RETRIEVAL_POINTERS) {
+    if (code == FSCTL_GET_RETRIEVAL_POINTERS || code == FSCTL_GET_RETRIEVAL_POINTER_COUNT) {
         if (!c || c->Volume || c->Fcb->Node.kind != F2_FILE) return STATUS_INVALID_PARAMETER;
+        BOOLEAN onlyCount = code == FSCTL_GET_RETRIEVAL_POINTER_COUNT;
         const ULONG header = FIELD_OFFSET(RETRIEVAL_POINTERS_BUFFER, Extents);
         uint64_t start = (uint64_t)out->Vcn.StartingVcn.QuadPart;
         uint32_t count = 0;
         NTSTATUS status = F2ScanAllocation(v, &c->Fcb->Node, 0, c->Fcb->Node.size,
-            (PUCHAR)out->Data + header, (out->Length - header) / sizeof(F2_EXTENT),
+            onlyCount ? NULL : (PUCHAR)out->Data + header,
+            onlyCount ? 0 : (out->Length - header) / sizeof(F2_EXTENT),
             &count, NULL, &start, irp);
         status = CheckReadResult(v, c, irp, sp, status);
         if (NT_SUCCESS(status) || status == STATUS_BUFFER_OVERFLOW) {
             if (!count) return STATUS_END_OF_FILE;
+            if (onlyCount) {
+                C_ASSERT(sizeof(RETRIEVAL_POINTER_COUNT) == sizeof(count));
+                RtlCopyMemory(out->Data, &count, sizeof(count));
+                *written = sizeof(count);
+                return STATUS_SUCCESS;
+            }
             /* Include zeroed alignment padding. The output can be unaligned. */
             RETRIEVAL_POINTERS_BUFFER result;
             RtlZeroMemory(&result, sizeof(result));

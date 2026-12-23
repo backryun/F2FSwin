@@ -2005,7 +2005,7 @@ int f2_extents(F2_VOLUME *v, const F2_NODE *node, uint64_t *start, void *out,
         node->compression || node->verity) return F2_UNSUPPORTED;
     uint64_t end = node->size / v->block_size + (node->size % v->block_size != 0);
     if (node->inline_data || *start >= end) return F2_OK;
-    if (!capacity) return F2_END;
+    if (!capacity && out) return F2_END;
     uint8_t version;
     int status = load_inode_page(v, node, &version);
     if (status != F2_OK) return status;
@@ -2027,7 +2027,7 @@ int f2_extents(F2_VOLUME *v, const F2_NODE *node, uint64_t *start, void *out,
         first = previous;
         base -= prefix;
     }
-    *start = base;
+    if (out) *start = base;
     uint32_t count = 0;
     for (;;) {
         if (cancel && *cancel) return F2_CANCELLED;
@@ -2042,10 +2042,13 @@ int f2_extents(F2_VOLUME *v, const F2_NODE *node, uint64_t *start, void *out,
             }
         }
         if (cancel && *cancel) return F2_CANCELLED;
-        F2_EXTENT run = {next < end ? next : end, first ? (int64_t)first : -1};
-        memcpy((uint8_t *)out + (size_t)count * sizeof(run), &run, sizeof(run));
+        if (count == UINT32_MAX) return F2_UNSUPPORTED;
+        if (out) {
+            F2_EXTENT run = {next < end ? next : end, first ? (int64_t)first : -1};
+            memcpy((uint8_t *)out + (size_t)count * sizeof(run), &run, sizeof(run));
+        }
         ++count;
-        if (next >= end || count == capacity) {
+        if (next >= end || (out && count == capacity)) {
             *used = count;
             return next >= end ? F2_OK : F2_END;
         }

@@ -63,14 +63,43 @@ namespace F2FSwinTests {
             } finally { Marshal.FreeHGlobal(raw); }
         }
 
+        static void Count(FileStream file, long start, int expected, int error = 0,
+                          uint size = 4, uint input = 8) {
+            IntPtr raw = Marshal.AllocHGlobal(10);
+            try {
+                IntPtr buffer = IntPtr.Add(raw, 1);
+                Marshal.WriteByte(raw, 0, 0xA5);
+                Marshal.WriteInt64(buffer, start);
+                Marshal.WriteByte(raw, 9, 0x5A);
+                uint used;
+                bool ok = DeviceIoControl(file.SafeFileHandle, 0x9042b, buffer, input,
+                                          buffer, size, out used, IntPtr.Zero);
+                int code = ok ? 0 : Marshal.GetLastWin32Error();
+                Require(error == code && used == (ok ? 4 : 0), "Count at VCN " + start +
+                        ", expected Win32 " + error + ", received " + code + " and " + used + " bytes.");
+                Require(Marshal.ReadInt64(buffer) == (ok ? expected : start), "Incorrect count or overwrite.");
+                Require(Marshal.ReadByte(raw) == 0xA5 && Marshal.ReadByte(raw, 9) == 0x5A,
+                        "Count buffer guard overwritten.");
+            } finally { Marshal.FreeHGlobal(raw); }
+        }
+
         public static void Check(string root, string kind) {
             if (kind == "Verity" || kind == "Clusters") {
-                using (var f = File.OpenRead(root + (kind == "Verity" ? "sha256.bin" : "lz4-8.cmp")))
+                using (var f = File.OpenRead(root + (kind == "Verity" ? "sha256.bin" : "lz4-8.cmp"))) {
                     Query(f, 0, 64, 50);
+                    Count(f, 0, 0, 50);
+                }
                 return;
             }
             if (kind == "Standard") {
                 using (var f = File.OpenRead(root + "sparse.bin")) {
+                    Count(f, 0, 3);
+                    Count(f, 1000, 2);
+                    Count(f, 1310720, 1);
+                    Count(f, 1310721, 0, 38);
+                    Count(f, -1, 0, 87);
+                    Count(f, 0, 0, 87, 4, 7);
+                    Count(f, 0, 0, 122, 3);
                     long[] all = Query(f, 0, 64);
                     Require(all[0] == 3 && all[1] == 0 && all[2] == 1 && all[3] == 5633 &&
                         all[4] == 1310720 && all[5] == -1 && all[6] == 1310721 && all[7] == 5635,
@@ -85,12 +114,17 @@ namespace F2FSwinTests {
                     Query(f, long.MaxValue, 32, 38);
                 }
                 foreach (string name in new[] { "tiny.txt", "empty.txt" })
-                    using (var f = File.OpenRead(root + name)) Query(f, 0, 32, 38);
+                    using (var f = File.OpenRead(root + name)) {
+                        Query(f, 0, 32, 38);
+                        Count(f, 0, 0, 38);
+                    }
                 return;
             }
             bool wide = kind == "PackedScattered";
             using (var f = File.OpenRead(root + (wide ? "bulk.bin" : @"folder\large.bin"))) {
                 if (kind == "Sample") {
+                    Count(f, 0, 3);
+                    Count(f, 2457, 2);
                     long[] all = Query(f, 0, 64);
                     Require(all[0] == 3 && all[1] == 0 && all[2] == 1024 && all[3] == 7168 &&
                         all[4] == 3072 && all[5] == 8704 && all[6] == 3328 && all[7] == 11776,
@@ -102,6 +136,7 @@ namespace F2FSwinTests {
                 // The last page of each shuffled segment is adjacent
                 // to the first page of the next shuffled segment.
                 int count = wide ? 2046 : 2050;
+                Count(f, 0, count);
                 long at = 0;
                 int total = 0;
                 while (total < count) {
@@ -130,4 +165,4 @@ namespace F2FSwinTests {
 '@
 }
 [F2FSwinTests.Extents]::Check($mount.Root, $kind)
-"PASS $kind retrieval pointers, read-only mount and write denial."
+"PASS $kind retrieval pointers, counts, read-only mount and write denial."

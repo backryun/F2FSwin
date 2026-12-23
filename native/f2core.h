@@ -206,7 +206,8 @@ typedef struct {
 int f2_ranges(F2_VOLUME *v, const F2_NODE *node, uint64_t offset, uint64_t length,
               void *out, uint32_t capacity, uint32_t *used, const volatile uint8_t *cancel);
 /* File and volume block numbers for plain file data. The first VCN is
- * rounded down to the run containing the input VCN. LCN -1 is a hole. */
+ * rounded down to the run containing the input VCN. LCN -1 is a hole.
+ * A NULL output requests only the remaining count, leaving start intact. */
 typedef struct {
     uint64_t next;
     int64_t lcn;

@@ -7,17 +7,20 @@ param(
     [string]$BulkManifest,
     [switch]$Ranges,
     [switch]$Extents,
+    [switch]$CountOnly,
     [ValidateRange(1,32)][int]$Attempts = 12,
     [ValidateRange(1,15)][int]$ReadTimeoutSeconds = 5,
     [ValidateRange(2,60)][int]$TrialSeconds = 20
 )
 Set-StrictMode -Version 2
 $ErrorActionPreference = 'Stop'
-if ($Ranges -and $Extents) { throw 'Select one allocation query per trial.' }
-if (($Ranges -or $Extents) -and !$BulkManifest) { throw 'Use -BulkManifest for allocation scans.' }
+if (($Ranges -and $Extents) -or ($CountOnly -and ($Ranges -or $Extents))) {
+    throw 'Select one allocation query per trial.'
+}
+if (($Ranges -or $Extents -or $CountOnly) -and !$BulkManifest) { throw 'Use -BulkManifest for allocation scans.' }
 if ($BulkManifest) {
     $manifest = Get-Content -LiteralPath $BulkManifest -Raw -Encoding UTF8 | ConvertFrom-Json
-    if ($Extents -and $manifest.partition_sha256 -cne
+    if (($Extents -or $CountOnly) -and $manifest.partition_sha256 -cne
         '6f6c78308bff4754f868ef3586b121c315c56ca04ba3cd89fc27a27bac98ee0e') {
         throw 'The physical layout trial requires the pinned --scattered bulk image.'
     }
@@ -153,7 +156,7 @@ namespace F2FSwinTests
                     long[] input = { 0, long.MaxValue };
                     attempt.EnteringRead = true;
                     bool read = code != 0 ?
-                        DeviceIoControl(file, code, input, code == 0x90073 ? 8u : 16u,
+                        DeviceIoControl(file, code, input, code == 0x940cf ? 16u : 8u,
                                         buffer, (uint)buffer.Length, out bytes, IntPtr.Zero) :
                         ReadFile(file, buffer, (uint)buffer.Length, out bytes, IntPtr.Zero);
                     attempt.ReadError = read ? 0 : Marshal.GetLastWin32Error();
@@ -267,9 +270,16 @@ namespace F2FSwinTests
         }
 
         public static Report Run(string path, long size, long offset, int length, string expected, int attempts,
-                                 int timeout, int trial, bool ranges, bool extents)
+                                 int timeout, int trial, bool ranges, bool extents, bool countOnly)
         {
-            uint code = extents ? 0x90073u : ranges ? 0x940cfu : 0u;
+            uint code = countOnly ? 0x9042bu : extents ? 0x90073u : ranges ? 0x940cfu : 0u;
+            if (countOnly)
+            {
+                offset = 0;
+                length = 4;
+                using (SHA256 sha = SHA256.Create())
+                    expected = BitConverter.ToString(sha.ComputeHash(BitConverter.GetBytes(32758))).Replace("-", "");
+            }
             if (extents)
             {
                 // Header and 32,758 on-disk runs, including the partial EOF block.
@@ -304,6 +314,8 @@ namespace F2FSwinTests
                 report.CancelCallsWithNoPendingIo += read.NoPendingIoCalls;
                 if (read.ReadError == ErrorOperationAborted)
                 {
+                    if (countOnly && read.BytesRead != 0)
+                        throw new IOException("Cancelled count returned partial data.");
                     ++report.AbortedReads;
                     if (read.CancellationAccepted)
                         ++report.AbortedAfterAcceptedCancel;
@@ -323,11 +335,14 @@ namespace F2FSwinTests
 }
 '@
 }
-$operation = if ($Ranges) { 'FSCTL_QUERY_ALLOCATED_RANGES' } elseif ($Extents) { 'FSCTL_GET_RETRIEVAL_POINTERS' } else { 'ReadFile' }
+$operation = if ($Ranges) { 'FSCTL_QUERY_ALLOCATED_RANGES' }
+             elseif ($Extents) { 'FSCTL_GET_RETRIEVAL_POINTERS' }
+             elseif ($CountOnly) { 'FSCTL_GET_RETRIEVAL_POINTER_COUNT' }
+             else { 'ReadFile' }
 "Cancellation trial on $path with $operation"
 $report = [F2FSwinTests.GuestCancelProbe]::Run(
     $path, $size, $offset, $length, $expected, $Attempts, $ReadTimeoutSeconds * 1000, $TrialSeconds * 1000,
-    [bool]$Ranges, [bool]$Extents)
+    [bool]$Ranges, [bool]$Extents, [bool]$CountOnly)
 $report | Format-List
 if ($report.AbortedAfterAcceptedCancel -eq 0) {
     throw "INCONCLUSIVE: no $operation returned ERROR_OPERATION_ABORTED after an accepted cancel request."

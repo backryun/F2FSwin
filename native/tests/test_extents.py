@@ -24,12 +24,24 @@ def extents(vol, node, start=0, *, capacity=8, rc=OK, cancel=None):
     return vcn.value, [struct.unpack_from("<Qq", raw, 1 + 16 * i) for i in range(used.value)]
 
 
+def count_runs(vol, node, start, expected, rc=OK, cancel=None):
+    used, vcn = c.c_uint32(0xffffffff), c.c_uint64(start)
+    result = vol.dll.f2_extents(vol.handle, c.byref(node), c.byref(vcn), None, 0,
+                                c.byref(used), c.byref(cancel) if cancel is not None else None)
+    assert (result, vcn.value, used.value) == (rc, start, expected)
+
+
 def physical_runs(dll):
     raw = fixture("sample")
     with opened(dll, Image(raw, batch=True)) as vol:
         node = vol.inode(249)
         vol.image.failed.update((7168, 8704, 11776))
         runs = [(1024, 7168), (3072, 8704), (3328, 11776)]
+        count_runs(vol, node, 0, 3)
+        count_runs(vol, node, 3071, 2)
+        count_runs(vol, node, 3072, 1)
+        count_runs(vol, node, 3328, 0)
+        count_runs(vol, node, 0, 0, CANCELLED, c.c_uint8(1))
         assert extents(vol, node, 0) == (0, runs)
         assert extents(vol, node, 3071, capacity=1, rc=END) == (1024, runs[1:2])
         assert extents(vol, node, 3072, capacity=1) == (3072, runs[2:])
@@ -47,11 +59,13 @@ def physical_runs(dll):
             assert base == at and rows == expected[i:i + 31]
             at = rows[-1][0]
         assert at == 3328
+        count_runs(vol, node, 0, len(expected))
     image = Image(raw)
     image.flip((3584 + 9) * B + 7 * 20 + 4)
     with opened(dll, image) as vol:
         node = vol.inode(249)
         for start in (0, 1044, 1124):
+            count_runs(vol, node, start, 0, BAD)
             assert not extents(vol, node, start, rc=BAD)[1]
     image = Image(raw)
     image.failed.add(8193)
@@ -71,6 +85,8 @@ def physical_runs(dll):
     with opened(dll, Image(raw, batch=True)) as vol:
         node = vol.inode(4)
         assert len(expected) == 2046
+        count_runs(vol, node, 0, len(expected))
+        count_runs(vol, node, 512, len(expected) - 511)
         assert extents(vol, node, capacity=2046) == (0, expected)
         assert extents(vol, node, 512, capacity=1, rc=END) == (511, [(513, 8191)])
         assert extents(vol, node, 0, capacity=4, rc=END) == (0, [(i + 1, 7680 + 8 * i) for i in range(4)])
@@ -87,12 +103,14 @@ def linux(dll):
         layout = [(1, 5633), (last, -1), (last + 1, 5635)]
         assert extents(vol, node) == (0, layout)
         for pos in (1, 1000, 1 << 20, last - 1):
+            count_runs(vol, node, pos, 2)
             assert extents(vol, node, pos, capacity=1, rc=END) == (1, layout[1:2])
         assert extents(vol, node, last) == (last, layout[2:])
         assert extents(vol, files["tiny.txt"]) == extents(vol, files["empty.txt"]) == (0, [])
     for stem, name in (("verity-7.3.8", "sparse.bin"), ("cluster-7.3.8", "lz4-8.cmp")):
         with opened(dll, Image(fixture(stem))) as vol:
             node = dict(walk(vol, vol.inode(3)))[name]
+            count_runs(vol, node, 0, 0, UNSUPPORTED)
             assert extents(vol, node, rc=UNSUPPORTED) == (0, [])
     print("PASS backward walks through 5 GiB holes, hidden, packed and resident data, no payload I/O.")
 
