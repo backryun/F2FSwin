@@ -1,22 +1,41 @@
 # SPDX-License-Identifier: GPL-3.0-only
-# Exercise the driver with canceled single-request reads of the dedicated sample fixture.
+# Exercise cancellation of a single ReadFile on the sample or bulk fixture.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][guid]$VMId,
     [string]$Letter = 'T',
+    [string]$BulkManifest,
     [ValidateRange(1,32)][int]$Attempts = 12,
     [ValidateRange(1,15)][int]$ReadTimeoutSeconds = 5,
     [ValidateRange(2,60)][int]$TrialSeconds = 20
 )
 Set-StrictMode -Version 2
 $ErrorActionPreference = 'Stop'
-$mount = & "$PSScriptRoot\Test-GuestMount.ps1" -VMId $VMId -Letter $Letter -Sample
-if ($mount.FileSystem -cne 'F2FS' -or $mount.Label -cne 'F2FS-RO' -or !$mount.PartitionReadOnly) {
-    throw 'Expected the read-only F2FS sample volume.'
+if ($BulkManifest) {
+    $manifest = Get-Content -LiteralPath $BulkManifest -Raw -Encoding UTF8 | ConvertFrom-Json
+    $file = $manifest.files.'bulk.bin'
+    $length = 1MB
+    $size = 4GB + 12345L
+    $offset = 4GB - $length
+    $expected = $file.chunks[4095]
+    if ($manifest.chunk_bytes -ne $length -or $file.size -ne $size -or
+        $file.chunks.Count -ne 4097 -or $expected -cnotmatch '^[a-f0-9]{64}$') {
+        throw 'Unexpected bulk manifest.'
+    }
+    $mount = & "$PSScriptRoot\Test-GuestMount.ps1" -VMId $VMId -Letter $Letter -Bulk
+    $label = 'F2FS-BULK'
+    $path = $mount.Root + 'bulk.bin'
+} else {
+    $mount = & "$PSScriptRoot\Test-GuestMount.ps1" -VMId $VMId -Letter $Letter -Sample
+    $label = 'F2FS-RO'
+    $path = $mount.Root + 'folder\large.bin'
+    $length = $size = 13MB
+    $offset = 0
+    $expected = '327ebca47b0cb611ada6dfcbcae6d404a8f42045c105bee023bb412e589eb291'
 }
-$path = $mount.Root + 'folder\large.bin'
-$length = 13MB
-$expected = '327ebca47b0cb611ada6dfcbcae6d404a8f42045c105bee023bb412e589eb291'
+if ($mount.FileSystem -cne 'F2FS' -or $mount.Label -cne $label -or !$mount.PartitionReadOnly) {
+    throw 'Expected a read-only F2FS test volume.'
+}
 if (-not ('F2FSwinTests.GuestCancelProbe' -as [type])) {
     Add-Type -TypeDefinition @'
 using System;
@@ -41,6 +60,8 @@ namespace F2FSwinTests
             IntPtr security, uint disposition, uint flags, IntPtr template);
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool GetFileSizeEx(SafeFileHandle file, out long size);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool SetFilePointerEx(SafeFileHandle file, long offset, out long position, uint origin);
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool ReadFile(SafeFileHandle file, [Out] byte[] buffer,
             uint length, out uint bytes, IntPtr overlapped);
@@ -87,7 +108,7 @@ namespace F2FSwinTests
             return (int)Math.Max(0, limit - clock.ElapsedMilliseconds);
         }
 
-        private static void Reader(string path, byte[] buffer, ReadAttempt attempt)
+        private static void Reader(string path, long expectedSize, long offset, byte[] buffer, ReadAttempt attempt)
         {
             try
             {
@@ -103,8 +124,11 @@ namespace F2FSwinTests
                     long size;
                     if (!GetFileSizeEx(file, out size))
                         throw new Win32Exception(Marshal.GetLastWin32Error(), "Getting the sample size failed.");
-                    if (size != buffer.Length)
+                    if (size != expectedSize || offset < 0 || offset > size - buffer.Length)
                         throw new IOException("Unexpected sample size " + size + ".");
+                    long position;
+                    if (!SetFilePointerEx(file, offset, out position, 0) || position != offset)
+                        throw new IOException("Cannot seek to cancellation range.");
 
                     attempt.ThreadId = GetCurrentThreadId();
                     attempt.Ready = true;
@@ -137,10 +161,10 @@ namespace F2FSwinTests
             }
         }
 
-        private static ReadAttempt ReadOnce(string path, byte[] buffer, bool cancel, int timeoutMilliseconds)
+        private static ReadAttempt ReadOnce(string path, long size, long offset, byte[] buffer, bool cancel, int timeoutMilliseconds)
         {
             ReadAttempt attempt = new ReadAttempt();
-            Thread worker = new Thread(() => Reader(path, buffer, attempt));
+            Thread worker = new Thread(() => Reader(path, size, offset, buffer, attempt));
             worker.IsBackground = true;
             Stopwatch clock = Stopwatch.StartNew();
             worker.Start();
@@ -225,17 +249,17 @@ namespace F2FSwinTests
             }
         }
 
-        public static Report Run(string path, int length, string expected, int attempts, int timeout, int trial)
+        public static Report Run(string path, long size, long offset, int length, string expected, int attempts, int timeout, int trial)
         {
             byte[] buffer = new byte[length];
             Report report = new Report();
             report.RequestedReads = attempts;
-            report.BeforeSha256 = CheckRead(ReadOnce(path, buffer, false, timeout), buffer, expected);
+            report.BeforeSha256 = CheckRead(ReadOnce(path, size, offset, buffer, false, timeout), buffer, expected);
             Stopwatch clock = Stopwatch.StartNew();
             for (int i = 0; i < attempts && RemainingMilliseconds(clock, trial) > 0; ++i)
             {
                 // An attempt already started can use the rest of its own timeout.
-                ReadAttempt read = ReadOnce(path, buffer, true, timeout);
+                ReadAttempt read = ReadOnce(path, size, offset, buffer, true, timeout);
                 ++report.IssuedReads;
                 if (read.CancellationAccepted)
                     ++report.AcceptedCancels;
@@ -255,7 +279,7 @@ namespace F2FSwinTests
                 }
             }
             report.TrialMilliseconds = clock.ElapsedMilliseconds;
-            report.AfterSha256 = CheckRead(ReadOnce(path, buffer, false, timeout), buffer, expected);
+            report.AfterSha256 = CheckRead(ReadOnce(path, size, offset, buffer, false, timeout), buffer, expected);
             return report;
         }
     }
@@ -264,7 +288,7 @@ namespace F2FSwinTests
 }
 "Cancellation trial on $path with a $length-byte ReadFile request"
 $report = [F2FSwinTests.GuestCancelProbe]::Run(
-    $path, $length, $expected, $Attempts, $ReadTimeoutSeconds * 1000, $TrialSeconds * 1000)
+    $path, $size, $offset, $length, $expected, $Attempts, $ReadTimeoutSeconds * 1000, $TrialSeconds * 1000)
 $report | Format-List
 if ($report.AbortedAfterAcceptedCancel -eq 0) {
     throw 'INCONCLUSIVE: no ReadFile returned ERROR_OPERATION_ABORTED after an accepted cancel request.'

@@ -27,6 +27,7 @@ FILE, DIR = 1, 2
 FIXTURES = Path(__file__).resolve().parents[2] / "tests" / "fixtures"
 READ_BLOCK = c.CFUNCTYPE(c.c_int, c.c_void_p, c.c_uint64, c.POINTER(c.c_uint8))
 READ_BLOCKS = c.CFUNCTYPE(c.c_int, c.c_void_p, c.c_uint64, c.c_uint32, c.POINTER(c.c_uint8))
+READ_RUNS = c.CFUNCTYPE(c.c_int, c.c_void_p, c.POINTER(c.c_uint32 * 2), c.c_uint32, c.POINTER(c.c_uint8))
 
 
 class Node(c.Structure):
@@ -72,6 +73,10 @@ def bind(dll):
     dll.workspace_bytes.restype = c.c_uint32
     dll.set_read_blocks.argtypes = [c.c_void_p, READ_BLOCKS]
     dll.set_read_blocks.restype = None
+    # test_bulk.py can also profile earlier drivers without this callback.
+    if hasattr(dll, "set_read_runs"):
+        dll.set_read_runs.argtypes = [c.c_void_p, READ_RUNS]
+        dll.set_read_runs.restype = c.c_void_p
     dll.set_read_limit.argtypes = [c.c_void_p, c.c_uint32]
     dll.set_read_limit.restype = None
     dll.delete_volume.argtypes = [c.c_void_p]
@@ -767,6 +772,78 @@ def test_batched_reads(dll, data, node, first_pointer):
         assert volume.read(node, 0, len(expected)) == (OK, expected)
         assert fragment.payload == [(first, 3), (first + 4, 4)]
     print("PASS reordered reads, bounds, gaps, holes, corrupt owner, I/O error, cancellation and retry.")
+
+    # Complete each physical group in reverse order. A later group reuses
+    # the very same bytes. No group may consume gaps or span a hole.
+    groups = []
+
+    @READ_RUNS
+    def read_runs(context, runs, count, cancel):
+        group = [tuple(runs[i]) for i in range(count)]
+        groups.append(group)
+        total = sum(n for _, n in group)
+        if not 2 <= count <= 8 or not count <= total <= limit:
+            return BAD
+        if len(groups) == fail_at:
+            return failure
+        for start, n in reversed(group):
+            total -= n
+            for j in range(n):
+                if fragment.read_block(context, start + j, transfer + (total + j) * BLOCK_SIZE):
+                    return IO
+        if cancel and fragment.cancel:
+            cancel[0] = 1
+        return OK
+
+    order = list(range(0, 256, 2))
+    random.Random(771).shuffle(order)
+    fragment, expected = reordered(order)
+    fragment.failed.update(range(first + 1, first + 256, 2))
+    limit = 128
+    with opened(dll, fragment) as volume:
+        transfer = dll.set_read_runs(volume.handle, read_runs)
+        assert transfer
+        dll.set_read_limit(volume.handle, limit)
+        for fail_at, failure in ((0, OK), (2, IO), (16, CANCELLED), (3, NO_MEMORY)):
+            groups.clear()
+            fragment.payload.clear()
+            rc, result = volume.read(node, 0, len(expected))
+            assert len(groups) == (fail_at or 16)
+            if failure in (IO, CANCELLED):
+                assert (rc, result) == (failure, b"")
+                assert len(fragment.payload) == (fail_at - 1) * 8
+            else:
+                assert (rc, result) == (OK, expected)
+                assert sorted(fragment.payload) == [(first + i, 1) for i in range(0, 256, 2)]
+        fail_at = 0
+        groups.clear()
+        fragment.cancel = True
+        buffer = (c.c_uint8 * len(expected))()
+        result = dll.f2_read_cancellable(volume.handle, c.byref(node), 0, buffer, len(expected),
+                                         c.byref(done), c.byref(flag))
+        assert (result, done.value, len(groups)) == (CANCELLED, 0, 1)
+        flag.value = 0
+        fragment.cancel = False
+        assert volume.read(node, 0, len(expected)) == (OK, expected)
+    groups.clear()
+    fragment.flip(summary_entry(pages[order[-1]]) + 4)
+    with opened(dll, fragment) as volume:
+        transfer = dll.set_read_runs(volume.handle, read_runs)
+        dll.set_read_limit(volume.handle, limit)
+        assert volume.read(node, 0, len(expected)) == (BAD, b"")
+        assert not groups
+
+    order = (8, 0, 9, 1, 2, 5, 3, 12, 14, 11, 15)
+    fragment, expected = reordered(order)
+    fragment.mutate(first_pointer + 6 * 4, bytes(4))
+    fragment.failed.update(first + i for i in (3, 4, 6, 7, 10, 13))
+    with opened(dll, fragment) as volume:
+        transfer = dll.set_read_runs(volume.handle, read_runs)
+        expected = expected[:6 * BLOCK_SIZE] + bytes(BLOCK_SIZE) + expected[7 * BLOCK_SIZE:]
+        assert volume.read(node, 0, len(expected)) == (OK, expected)
+        assert groups == [[(first, 3), (first + 5, 1), (first + 8, 2)],
+                          [(first + 11, 2), (first + 14, 2)]]
+    print("PASS grouped runs: reverse completion, ownership, gaps, holes, decline, error, cancel and retry.")
 
     sparse = RecordingImage()
     sparse.mutate(first_pointer + 2 * 4, bytes(4))

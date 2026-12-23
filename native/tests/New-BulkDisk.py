@@ -68,7 +68,7 @@ def write_inputs(source):
     return files
 
 
-def interleave_tail(path):
+def interleave_tail(path, scattered):
     """Interleave four closed segments at a time in the 128 MiB below 4 GiB."""
     block = 4096
     # This transformation uses the exact NAT and SSA layout of the pinned
@@ -103,7 +103,11 @@ def interleave_tail(path):
                 summary = bytearray(summaries[lane])
                 payload = bytearray(512 * block)
                 for j in range(512):
-                    src, i = divmod(4 * j + lane, 512)
+                    # Divide each lane into eight stripes. A 1 MiB file
+                    # request takes one residue modulo eight in each lane,
+                    # so none of its 256 blocks share a physical edge.
+                    logical = (j % 8) * 64 + j // 8 if scattered else j
+                    src, i = divmod(4 * logical + lane, 512)
                     entry = summaries[src][7 * i:7 * i + 7]
                     nid, version, slot = struct.unpack("<IBH", entry)
                     ver, owner, addr = struct.unpack_from("<BII", nat, (nid - 910) * 9)
@@ -129,7 +133,7 @@ def interleave_tail(path):
         write(13312, inode)
 
 
-def prepare_image(distro, tool_dir, staging, fragmented):
+def prepare_image(distro, tool_dir, staging, fragmented, scattered):
     def wsl(*args, **kwargs):
         return subprocess.run(["wsl.exe", "--distribution", distro, "--exec", *args],
                               check=True, **kwargs)
@@ -156,8 +160,8 @@ def prepare_image(distro, tool_dir, staging, fragmented):
         wsl(tool("mkfs.f2fs"), "-t", "0", "-l", VOLUME_LABEL, "-U", str(FS_ID),
             "-r", "-T", "1700000000", "-O", features, linux_image)
         wsl(tool("sload.f2fs"), "-f", linux_work + "/source", "-T", "1700000000", linux_image)
-        if fragmented:
-            interleave_tail(work / "bulk.img")
+        if fragmented or scattered:
+            interleave_tail(work / "bulk.img", scattered)
         wsl(tool("fsck.f2fs"), "--dry-run", "-f", linux_image)
         print("Packing the verified partition into a fixed VHD", flush=True)
         return pack_image(work / "bulk.img", staging, files)
@@ -212,8 +216,11 @@ def main():
     parser.add_argument("--output-dir", required=True, type=Path)
     parser.add_argument("--distro", default="Ubuntu-26.04", help="WSL distribution to run f2fs-tools.")
     parser.add_argument("--wsl-tools", help="Absolute Linux directory containing extracted f2fs-tools.")
-    parser.add_argument("--fragmented", action="store_true",
+    layout = parser.add_mutually_exclusive_group()
+    layout.add_argument("--fragmented", action="store_true",
                         help="Interleave the last 128 MiB below 4 GiB on the pinned 1.17.0 layout.")
+    layout.add_argument("--scattered", action="store_true",
+                        help="Separate every block within each aligned MiB of the same 128 MiB window.")
     parser.add_argument("--verify-copy", type=Path, metavar="VHD",
                         help="Compare a detached copy with the original without mounting either.")
     args = parser.parse_args()
@@ -241,7 +248,7 @@ def main():
             parser.error("the VHD or manifest already exists")
         with tempfile.TemporaryDirectory(dir=output) as temp:
             staging = Path(temp)
-            manifest = prepare_image(args.distro, args.wsl_tools, staging, args.fragmented)
+            manifest = prepare_image(args.distro, args.wsl_tools, staging, args.fragmented, args.scattered)
             staged_manifest = staging / manifest_path.name
             staged_manifest.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
             staged_vhd = staging / vhd.name

@@ -120,7 +120,9 @@ def profile_window(dll, partition, manifest):
             node = files["bulk.bin"]
             assert node.size == SIZES["bulk.bin"]
             source.reset_counts()
-            source.fragmented = manifest["partition_sha256"] == (
+            scattered = manifest["partition_sha256"] == (
+                "6f6c78308bff4754f868ef3586b121c315c56ca04ba3cd89fc27a27bac98ee0e")
+            source.fragmented = scattered or manifest["partition_sha256"] == (
                 "7b09445b4aafd65af65025974bfbd38f733b33089529c4f2f0fda4233c05f0d5")
             source.regions = Counter()
             buf = (ctypes.c_uint8 * MIB)()
@@ -135,6 +137,8 @@ def profile_window(dll, partition, manifest):
                 assert hashlib.sha256(buf).hexdigest() == hashes[chunk], chunk
             assert (source.batched_blocks + source.payload_singles) * BLOCK_SIZE == 128 * MIB
             payload = source.payload_singles + source.batch_reads
+            if scattered:
+                assert source.payload_singles == 128 * MIB // BLOCK_SIZE and not source.batch_reads
             metadata = source.single_reads - source.payload_singles + source.summary_batches
             assert sum(source.regions.values()) == metadata
             print(f"PASS {kib} KiB, 128 MiB SHA-256, payload {payload}, "

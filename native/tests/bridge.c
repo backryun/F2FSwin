@@ -133,6 +133,12 @@ TEST_API void set_read_limit(F2_VOLUME *volume, uint32_t blocks)
     volume->read_limit = blocks;
 }
 
+TEST_API uint8_t *set_read_runs(F2_VOLUME *volume, F2_READ_RUNS callback)
+{
+    volume->read_runs = callback;
+    return volume->read_buffer;
+}
+
 TEST_API F2_VOLUME *new_volume(void)
 {
     return calloc(1, sizeof(TEST_VOLUME));

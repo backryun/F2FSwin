@@ -2092,6 +2092,9 @@ static int read_fragments(F2_VOLUME *v, const F2_NODE *node, uint8_t version,
         order[pos] = (uint8_t)i;
     }
 
+    /* Only the private readers can overlap disjoint transfers. A declined
+     * group falls back to serial I/O for the rest of this window. */
+    F2_READ_RUNS group = v->read_runs;
     for (uint32_t i = 0; i < n;) {
         if (cancel && *cancel) return F2_CANCELLED;
         uint32_t start = blocks[order[i]], run = 1;
@@ -2100,10 +2103,36 @@ static int read_fragments(F2_VOLUME *v, const F2_NODE *node, uint8_t version,
             if (order[i + run] != order[i] + run) scatter = 1;
             ++run;
         }
+        int filled = 0;
+        if (group && i + run < n) {
+            F2_READ_RUN runs[F2_MAX_READ_RUNS];
+            runs[0].first = start;
+            runs[0].count = run;
+            uint32_t end = i + run, used = 1;
+            while (end < n && used < F2_MAX_READ_RUNS) {
+                uint32_t base = end;
+                uint32_t address = blocks[order[end++]];
+                while (end < n && (uint64_t)address + (end - base) == blocks[order[end]])
+                    ++end;
+                runs[used].first = address;
+                runs[used++].count = end - base;
+            }
+            int rc = group(v->context, runs, used, cancel);
+            if (rc == F2_NO_MEMORY) {
+                group = NULL;
+            } else if (rc != F2_OK) {
+                return rc == F2_CANCELLED ? rc : F2_IO;
+            } else {
+                filled = scatter = 1;
+                run = end - i;
+            }
+        }
         uint8_t *dest = scatter ? v->read_buffer : out + order[i] * F2_BLOCK;
-        int rc = run == 1 ? v->read_block(v->context, start, dest) :
-                            v->read_blocks(v->context, start, run, dest);
-        if (rc != F2_OK) return F2_IO;
+        if (!filled) {
+            int rc = run == 1 ? v->read_block(v->context, start, dest) :
+                                v->read_blocks(v->context, start, run, dest);
+            if (rc != F2_OK) return F2_IO;
+        }
         if (scatter) {
             /* The next lower transfer may overwrite the entire buffer. */
             for (uint32_t j = 0; j < run; ++j) {

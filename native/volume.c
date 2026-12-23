@@ -59,40 +59,43 @@ static NTSTATUS BlockComplete(PDEVICE_OBJECT device, PIRP irp, PVOID context)
     return STATUS_MORE_PROCESSING_REQUIRED;
 }
 
-/* The caller exclusively owns io until completion. Target and Capacity
- * are constant for the life of the mount. */
-static int TransferBlocks(const F2_VCB *v, F2_BLOCK_IO *io, BOOLEAN verifying,
-                          uint64_t block, uint32_t count, uint8_t *out)
+typedef struct {
+    KEVENT Event;
+    PIRP Request;
+    PMDL Mdl;
+    ULONG Bytes;
+} F2_TRANSFER;
+
+/* Each outstanding IRP owns a different slice of the reader's buffer.
+ * Target and Capacity are constant for the life of the mount. */
+static NTSTATUS PrepareTransfer(const F2_VCB *v, F2_BLOCK_IO *io, BOOLEAN verifying,
+                                uint64_t block, uint32_t count, ULONG skip, F2_TRANSFER *t)
 {
     const ULONGLONG units = v->Capacity / F2_BLOCK;
-    if (!count || count > F2_MAX_READ_BLOCKS || block >= units || count > units - block) {
-        io->Status = STATUS_DISK_CORRUPT_ERROR;
-        return F2_IO;
-    }
-    if (count > io->BounceBlocks) {
-        io->Status = STATUS_DEVICE_NOT_READY;
-        return F2_IO;
-    }
+    if (!count || count > F2_MAX_READ_BLOCKS || block >= units || count > units - block)
+        return STATUS_DISK_CORRUPT_ERROR;
+    if (skip >= io->BounceBlocks || count > io->BounceBlocks - skip)
+        return STATUS_DEVICE_NOT_READY;
 
+    PUCHAR buffer = (PUCHAR)io->Bounce + skip * F2_BLOCK;
     const LONGLONG offset = (LONGLONG)block * F2_BLOCK;
     const ULONG bytes = count * F2_BLOCK;
     PDEVICE_OBJECT target = v->Target;
-    io->Status = STATUS_INSUFFICIENT_RESOURCES;
     PIRP request = IoAllocateIrp(target->StackSize, FALSE);
-    if (!request) return F2_IO;
+    if (!request) return STATUS_INSUFFICIENT_RESOURCES;
     PMDL mdl = NULL;
     if (FlagOn(target->Flags, DO_DIRECT_IO)) {
-        mdl = IoAllocateMdl(io->Bounce, bytes, FALSE, FALSE, request);
+        mdl = IoAllocateMdl(buffer, bytes, FALSE, FALSE, request);
         if (!mdl) {
             IoFreeIrp(request);
-            return F2_IO;
+            return STATUS_INSUFFICIENT_RESOURCES;
         }
         MmBuildMdlForNonPagedPool(mdl);
     } else if (FlagOn(target->Flags, DO_BUFFERED_IO)) {
-        request->AssociatedIrp.SystemBuffer = io->Bounce;
+        request->AssociatedIrp.SystemBuffer = buffer;
         request->Flags |= IRP_BUFFERED_IO;
     }
-    request->UserBuffer = io->Bounce;
+    request->UserBuffer = buffer;
     request->RequestorMode = KernelMode;
     request->Tail.Overlay.Thread = PsGetCurrentThread();
     request->Flags |= IRP_READ_OPERATION | IRP_NOCACHE;
@@ -101,27 +104,49 @@ static int TransferBlocks(const F2_VCB *v, F2_BLOCK_IO *io, BOOLEAN verifying,
     next->Parameters.Read.ByteOffset.QuadPart = offset;
     next->Parameters.Read.Length = bytes;
     if (verifying) next->Flags |= SL_OVERRIDE_VERIFY_VOLUME;
-    KEVENT event;
-    KeInitializeEvent(&event, NotificationEvent, FALSE);
-    IoSetCompletionRoutine(request, BlockComplete, &event, TRUE, TRUE, TRUE);
-    ++io->Requests;
-    (void)IoCallDriver(target, request);
-    KeWaitForSingleObject(&event, Executive, KernelMode, FALSE, NULL);
-    NTSTATUS status = request->IoStatus.Status;
-    if (NT_SUCCESS(status) && request->IoStatus.Information != bytes)
-        status = STATUS_DEVICE_DATA_ERROR;
-    if (mdl) {
-        request->MdlAddress = NULL;
-        IoFreeMdl(mdl);
+    t->Request = request;
+    t->Mdl = mdl;
+    t->Bytes = bytes;
+    KeInitializeEvent(&t->Event, NotificationEvent, FALSE);
+    IoSetCompletionRoutine(request, BlockComplete, &t->Event, TRUE, TRUE, TRUE);
+    return STATUS_SUCCESS;
+}
+
+static VOID ReleaseTransfer(F2_TRANSFER *t)
+{
+    if (t->Mdl) {
+        t->Request->MdlAddress = NULL;
+        IoFreeMdl(t->Mdl);
     }
-    IoFreeIrp(request);
+    IoFreeIrp(t->Request);
+}
+
+static NTSTATUS FinishTransfer(F2_TRANSFER *t)
+{
+    KeWaitForSingleObject(&t->Event, Executive, KernelMode, FALSE, NULL);
+    NTSTATUS status = t->Request->IoStatus.Status;
+    if (NT_SUCCESS(status) && t->Request->IoStatus.Information != t->Bytes)
+        status = STATUS_DEVICE_DATA_ERROR;
+    ReleaseTransfer(t);
+    return status;
+}
+
+static int TransferBlocks(const F2_VCB *v, F2_BLOCK_IO *io, BOOLEAN verifying,
+                          uint64_t block, uint32_t count, uint8_t *out)
+{
+    F2_TRANSFER transfer;
+    io->Status = PrepareTransfer(v, io, verifying, block, count, 0, &transfer);
+    if (!NT_SUCCESS(io->Status)) return F2_IO;
+    ++io->Requests;
+    (void)IoCallDriver(v->Target, transfer.Request);
+    NTSTATUS status = FinishTransfer(&transfer);
     io->Status = status;
     /* Only a local device error can be confined to a speculative page.
      * Preserve verification, media changes and cancellation for the caller. */
     if (count > 1 && (status == STATUS_DEVICE_DATA_ERROR || status == STATUS_CRC_ERROR ||
                       status == STATUS_IO_DEVICE_ERROR)) return F2_BATCH_IO;
     if (!NT_SUCCESS(status)) return F2_IO;
-    if (out != io->Bounce) RtlCopyMemory(out, io->Bounce, bytes);
+    if (out != io->Bounce) RtlCopyMemory(out, io->Bounce, transfer.Bytes);
     return F2_OK;
 }
 
@@ -144,6 +169,7 @@ typedef struct _F2_READER {
     UCHAR Pages[F2_CACHE_PAGES][F2_MAX_BLOCK];
     F2_VOLUME Fs;
     F2_BLOCK_IO Io;
+    F2_TRANSFER Transfers[F2_MAX_READ_RUNS];
     F2_NODE Node;
     const F2_VCB *Volume;
     volatile LONG Busy;
@@ -159,6 +185,41 @@ static int PrivateBlocks(void *context, uint64_t block, uint32_t count, uint8_t 
 static int PrivateBlock(void *context, uint64_t block, uint8_t *out)
 {
     return PrivateBlocks(context, block, 1, out);
+}
+
+/* All allocations precede the first submission. On a resource shortage
+ * the parser can still use a single request. Neither errors nor cancellation
+ * allow an outstanding transfer to outlive its reader's rundown pin. */
+static int PrivateRuns(void *context, const F2_READ_RUN *runs, uint32_t count,
+                       const volatile uint8_t *cancel)
+{
+    F2_READER *reader = context;
+    F2_BLOCK_IO *io = &reader->Io;
+    F2_TRANSFER *slots = reader->Transfers;
+    if (count < 2 || count > F2_MAX_READ_RUNS) return F2_BAD;
+    ULONG skip = 0;
+    for (ULONG i = 0; i < count; ++i) {
+        io->Status = PrepareTransfer(reader->Volume, io, FALSE, runs[i].first,
+                                     runs[i].count, skip, &slots[i]);
+        if (!NT_SUCCESS(io->Status)) {
+            while (i) ReleaseTransfer(&slots[--i]);
+            return io->Status == STATUS_INSUFFICIENT_RESOURCES ? F2_NO_MEMORY : F2_IO;
+        }
+        skip += runs[i].count;
+    }
+    ULONG sent = 0;
+    while (sent < count && !(cancel && *cancel)) {
+        ++io->Requests;
+        (void)IoCallDriver(reader->Volume->Target, slots[sent].Request);
+        ++sent;
+    }
+    for (ULONG i = sent; i < count; ++i) ReleaseTransfer(&slots[i]);
+    for (ULONG i = 0; i < sent; ++i) {
+        NTSTATUS status = FinishTransfer(&slots[i]);
+        if (!NT_SUCCESS(status) && NT_SUCCESS(io->Status)) io->Status = status;
+    }
+    if (sent != count || (cancel && *cancel)) return F2_CANCELLED;
+    return NT_SUCCESS(io->Status) ? F2_OK : F2_IO;
 }
 
 /* Only the slot owner can change the buffer. Grow in powers of two and
@@ -206,6 +267,7 @@ static F2_READER *ClaimReader(F2_VCB *v)
         fs->context = reader;
         fs->read_block = PrivateBlock;
         fs->read_blocks = PrivateBlocks;
+        fs->read_runs = reader->CanGrow ? PrivateRuns : NULL;
         fs->read_buffer = reader->Io.Bounce;
         fs->scratch = reader->Pages;
         fs->scratch_valid = 0;
@@ -242,8 +304,12 @@ VOID F2DrainReads(F2_VCB *v)
 BOOLEAN F2TryPrivateRead(F2_VCB *v, const F2_NODE *node, uint64_t offset, PUCHAR out,
                          uint32_t length, uint32_t *done, PIRP irp, NTSTATUS *status)
 {
+    /* A 64 KiB read can require sixteen independent transfers. Keep small
+     * files on the shared path when the caller uses a small buffer. */
+    const ULONG minimum = node->size >= F2_DEFAULT_READ_BLOCKS * F2_BLOCK ?
+                          64u * 1024u : F2_DEFAULT_READ_BLOCKS * F2_BLOCK;
     if (node->inline_data || node->verity || node->compression || node->cluster_pages ||
-        node->unsupported || length < F2_DEFAULT_READ_BLOCKS * F2_BLOCK ||
+        node->unsupported || length < minimum ||
         FlagOn(irp->Flags, IRP_PAGING_IO) || KeGetCurrentIrql() != PASSIVE_LEVEL ||
         !v->Fs.read_blocks || !ExAcquireRundownProtection(&v->Reads)) return FALSE;
     F2_READER *reader = ClaimReader(v);

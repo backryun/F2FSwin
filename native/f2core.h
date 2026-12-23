@@ -23,6 +23,7 @@
 #define F2_HASH_ERROR 9
 #define F2_DEFAULT_READ_BLOCKS 32u
 #define F2_MAX_READ_BLOCKS 256u
+#define F2_MAX_READ_RUNS 8u
 #define F2_MAX_CLUSTER_PAGES 256u
 #define F2_MAX_CLUSTER_BYTES (F2_MAX_CLUSTER_PAGES * F2_MAX_BLOCK)
 #define F2_XATTR_MAX (2u * F2_MAX_BLOCK)
@@ -42,6 +43,14 @@ typedef int (*F2_READ_BLOCK)(void *context, uint64_t block, uint8_t *out);
  * Fill the entire (possibly unaligned) output or return an error. Return
  * F2_BATCH_IO only if a smaller demand read may safely be retried. */
 typedef int (*F2_READ_BLOCKS)(void *context, uint64_t block, uint32_t count, uint8_t *out);
+/* Optional synchronous group of disjoint runs. Concatenate results in
+ * read_buffer in array order. F2_NO_MEMORY declines the group before
+ * issuing I/O. Every other return must also leave no transfers pending. */
+typedef struct {
+    uint32_t first, count;
+} F2_READ_RUN;
+typedef int (*F2_READ_RUNS)(void *context, const F2_READ_RUN *runs, uint32_t count,
+                            const volatile uint8_t *cancel);
 /* Two independent buffers share one per-volume budget. A reservation
  * stays valid until the next reservation of the same slot or detach.
  * Outside verity the second slot can retain a previous 4 KiB-volume
@@ -137,6 +146,7 @@ typedef struct {
     /* Optional private transfer buffer, at least read_limit units. Its
      * contents expire at the next lower read. Never aliases caller output. */
     uint8_t *read_buffer;
+    F2_READ_RUNS read_runs;
     F2_HASH hash;
     uint32_t *orphans; /* Sorted inode numbers, separate from reusable workspace. */
     F2_LOG_NODE *log; /* One allocation with five trailing arrays of log indices. */

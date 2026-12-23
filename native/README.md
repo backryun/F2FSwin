@@ -529,8 +529,9 @@ This path requires at least four full blocks available in the window.
 Compressed files, fs-verity, replay and orphan records use their existing
 read paths.
 
-An ordinary file read of at least 128 KiB can run while another thread
-lists a directory or reads another file on the same volume. At
+For files at least 128 KiB long, ordinary reads of 64 KiB or more can
+run while another thread lists a directory or reads another file on
+the same volume. For shorter files the request threshold is 128 KiB. At
 `PASSIVE_LEVEL` the driver claims one of eight private readers under
 the volume lock and releases the lock for the block reads. Each reader
 has its own inode snapshot, parser cache, I/O status and transfer buffer.
@@ -543,6 +544,15 @@ old buffer usable. The other six readers stay at 128 KiB. This adds up
 to 1.75 MiB of retained nonpaged storage per volume over the original
 eight-reader budget of about 2.5 MiB. During growth the old and new
 buffers briefly coexist.
+
+These first two readers can each submit up to eight disjoint runs
+before waiting. Each run has a separate IRP, completion event and slice
+of the existing transfer buffer. The driver prepares the whole group
+before submission. If it cannot allocate an IRP or MDL, it releases the
+group and reads the remaining runs serially. It waits for every submitted
+request even on cancellation, a short transfer or an I/O error. Only
+complete groups are copied back in file order. The other six readers
+issue one run at a time.
 
 Small requests, inline data, paging I/O, compressed files and fs-verity
 use the original locked path. It also handles requests when all readers
@@ -688,8 +698,11 @@ To interleave that window across groups of four segments, pass
 `--fragmented` to [New-BulkDisk.py](tests/New-BulkDisk.py) with
 f2fs-tools 1.17.0. The generator checks the entire source image against
 the pinned layout before changing the temporary image. Use separate
-output directories and attach only one copy at a time, since both
-layouts share the same disk and partition identifiers.
+output directories and attach only one copy at a time, since the
+layouts share the same disk and partition identifiers. Use `--scattered`
+to place the 256 blocks of each aligned MiB in separate runs. The
+[cancellation test](tests/Test-GuestCancel.ps1) accepts `-BulkManifest`
+with the path to `bulk.json` to target the last full MiB below 4 GiB.
 The [random read test](tests/Test-GuestRandom.ps1) compares the same
 4–64 KiB seeks in a contiguous extent and a copy interleaved across
 four segments. The [parser test](tests/test_random.py) checks the data
