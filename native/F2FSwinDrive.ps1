@@ -2,6 +2,8 @@
 [CmdletBinding(DefaultParameterSetName = 'Connect')]
 param(
     [Parameter(Mandatory, ParameterSetName = 'List')][switch]$List,
+    [Parameter(Mandatory, ParameterSetName = 'Info')][switch]$Info,
+    [Parameter(Mandatory, ParameterSetName = 'Info')]
     [Parameter(Mandatory, ParameterSetName = 'Connect')][guid]$PartitionId,
     [Parameter(Mandatory, ParameterSetName = 'Connect')][ValidatePattern('^[a-zA-Z]$')][string]$Letter,
     [Parameter(ParameterSetName = 'Connect')][scriptblock]$Action
@@ -40,17 +42,33 @@ if ([guid]$p.GptType -ne [F2FSwin.Drive]::LinuxData -or $p.IsBoot -or $p.IsSyste
     throw 'Select an online Linux filesystem data partition.'
 }
 if ((Get-Service -Name F2FSwin).Status -ne 'Running') { throw 'Start the F2FSwin driver first.' }
-if (!$Action) {
+if (!$Info -and !$Action) {
     $principal = [Security.Principal.WindowsPrincipal]::new($identity)
     if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
         Write-Warning 'Explorer may not see this elevated drive. Use a normal PowerShell window for Explorer.'
     }
     if ([Console]::IsInputRedirected) { throw 'Use an interactive console or supply -Action.' }
 }
-$Letter = $Letter.ToUpperInvariant()
-$path = $Letter + ':\'
 $drive = [F2FSwin.Drive]::new($p.DiskNumber, $p.PartitionNumber, $PartitionId, $p.Offset, $p.Size)
 try {
+    if ($Info) {
+        [pscustomobject]@{
+            Disk = $p.DiskNumber
+            Partition = $p.PartitionNumber
+            PartitionId = $PartitionId
+            Size = $p.Size
+            FileSystem = 'F2FS'
+            Label = $drive.Label
+            ReadOnly = $true
+            Dirty = $drive.Dirty
+        }
+        return
+    }
+    if ($drive.Dirty) {
+        Write-Warning 'Pending F2FS recovery. This view is read-only. Use Linux to recover a separate copy.'
+    }
+    $Letter = $Letter.ToUpperInvariant()
+    $path = $Letter + ':\'
     $drive.Connect([char]$Letter)
     if ($Action) {
         & $Action $path

@@ -14,7 +14,8 @@ namespace F2FSwin
         public static readonly Guid LinuxData = new Guid("0fc63daf-8483-4772-8e79-3d69d8477de4");
         const string GlobalRoot = @"\\?\GLOBALROOT";
         const uint RawTarget = 1, RemoveDefinition = 2, ExactMatch = 4;
-        const uint ReadOnlyVolume = 0x80000, PartitionInfoEx = 0x70048;
+        const uint ReadOnlyVolume = 0x80000, PartitionInfoEx = 0x70048, IsVolumeDirty = 0x90078;
+        const uint Traverse = 0x20;
         readonly SafeFileHandle root;
         readonly string device;
         readonly Guid id;
@@ -22,6 +23,7 @@ namespace F2FSwin
         readonly ulong offset, length;
         string mapped;
         public string Label { get; private set; }
+        public bool Dirty { get; private set; }
 
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         static extern SafeFileHandle CreateFile(string path, uint access, uint share, IntPtr security,
@@ -41,10 +43,10 @@ namespace F2FSwin
         [DllImport("kernel32.dll", SetLastError = true)]
         static extern uint GetLogicalDrives();
 
-        static SafeFileHandle Open(string path)
+        static SafeFileHandle Open(string path, uint access = 0)
         {
-            // Query only, share read/write/delete, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS.
-            var handle = CreateFile(path, 0, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero);
+            // Share read/write/delete, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS.
+            var handle = CreateFile(path, access, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero);
             if (handle.IsInvalid) throw new Win32Exception();
             return handle;
         }
@@ -81,20 +83,30 @@ namespace F2FSwin
             return new Guid(bytes);
         }
 
-        void CheckPartition()
+        void CheckPartition(bool readState)
         {
             // PARTITION_INFORMATION_EX, GPT union at byte 32.
             var info = new byte[144];
             uint size;
-            using (var raw = Open(GlobalRoot + device))
+            // Zero-access volume opens can bypass the filesystem. FILE_TRAVERSE
+            // routes the FSCTL through it without requesting sector reads.
+            using (var raw = Open(GlobalRoot + device, readState ? Traverse : 0))
             {
                 if (!DeviceIoControl(raw, PartitionInfoEx, IntPtr.Zero, 0, info, info.Length,
                                      out size, IntPtr.Zero)) throw new Win32Exception();
+                if (size != info.Length || BitConverter.ToUInt32(info, 0) != 1 ||
+                    BitConverter.ToUInt64(info, 8) != offset || BitConverter.ToUInt64(info, 16) != length ||
+                    BitConverter.ToUInt32(info, 24) != number || GuidAt(info, 32) != LinuxData || GuidAt(info, 48) != id)
+                    throw new IOException("The opened device does not match the selected GPT partition.");
+                if (readState)
+                {
+                    var flags = new byte[4];
+                    if (!DeviceIoControl(raw, IsVolumeDirty, IntPtr.Zero, 0, flags, flags.Length,
+                                         out size, IntPtr.Zero)) throw new Win32Exception();
+                    if (size != flags.Length) throw new IOException("Incomplete volume state.");
+                    Dirty = (BitConverter.ToUInt32(flags, 0) & 1) != 0;
+                }
             }
-            if (size != info.Length || BitConverter.ToUInt32(info, 0) != 1 ||
-                BitConverter.ToUInt64(info, 8) != offset || BitConverter.ToUInt64(info, 16) != length ||
-                BitConverter.ToUInt32(info, 24) != number || GuidAt(info, 32) != LinuxData || GuidAt(info, 48) != id)
-                throw new IOException("The opened device does not match the selected GPT partition.");
         }
 
         public Drive(uint disk, uint partition, Guid partitionId, ulong start, ulong size)
@@ -110,7 +122,7 @@ namespace F2FSwin
             {
                 device = RootDevice(root);
                 Label = ReadLabel(root);
-                CheckPartition();
+                CheckPartition(true);
             }
             catch
             {
@@ -156,7 +168,7 @@ namespace F2FSwin
         {
             if (mapped == null || Target(mapped) != device)
                 throw new IOException("Drive letter mapping changed.");
-            CheckPartition();
+            CheckPartition(false);
         }
 
         public void Dispose()

@@ -24,7 +24,7 @@ LAYOUT = disk.DiskLayout("linux-gpt", disk.LINUX_738,
 PARTS = [(EXT_ID, 1, 16, "Control"), (LAYOUT.partition_id, 17, 128, "Data")]
 
 
-def check(path):
+def check(path, fixture):
     disk.validate(path.stat().st_size == disk.DISK_LENGTH + 512, "VHD size")
     with path.open("rb") as f:
         disk.validate(disk.read_at(f, 450, 1) == b"\xee", "protective MBR")
@@ -40,13 +40,13 @@ def check(path):
         digest = hashlib.sha256()
         for _ in range(128):
             digest.update(f.read(disk.MIB))
-        disk.validate(digest.hexdigest() == LAYOUT.fixture.sha256, "Linux 7.3.8 partition")
+        disk.validate(digest.hexdigest() == fixture.sha256, "Linux 7.3.8 partition")
         disk.validate(disk.read_at(f, disk.DISK_LENGTH, 512) == disk.vhd_footer(LAYOUT), "VHD footer")
         f.seek(0)
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
-def create(path, distro):
+def create(path, distro, fixture):
     def linux(*args, **kwargs):
         return subprocess.run(["wsl.exe", "-d", distro, "--exec", *args], check=True, **kwargs)
 
@@ -65,7 +65,7 @@ def create(path, distro):
         with control.open("xb") as f:
             f.truncate(16 * disk.MIB)
         linux("mkfs.ext4", "-q", "-E", "nodiscard", base + "/control.ext4")
-        with raw.open("r+b") as f, control.open("rb") as ext, gzip.open(LAYOUT.fixture.path, "rb") as src:
+        with raw.open("r+b") as f, control.open("rb") as ext, gzip.open(fixture.path, "rb") as src:
             f.seek(disk.MIB)
             shutil.copyfileobj(ext, f)
             shutil.copyfileobj(src, f)
@@ -74,7 +74,7 @@ def create(path, distro):
             linux("blkid", "-p", "-O", str(start * disk.MIB), "-S", str(size * disk.MIB), raw_linux)
         with raw.open("ab") as f:
             f.write(disk.vhd_footer(LAYOUT))
-        digest = check(raw)
+        digest = check(raw, fixture)
         path.hardlink_to(raw)
         return digest
 
@@ -84,20 +84,24 @@ def main():
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--distro", default="Ubuntu-26.04")
     parser.add_argument("--verify-copy", type=Path)
+    parser.add_argument("--recovery", action="store_true", help="Use the crash image in the same partition layout.")
     args = parser.parse_args()
     target = args.output_dir.resolve()
     target.mkdir(parents=True, exist_ok=True)
-    vhd = target / "linux-gpt.vhd"
-    manifest = target / "linux-gpt.sha256"
+    fixture = disk.RECOVERY.fixture if args.recovery else LAYOUT.fixture
+    stem = "linux-gpt-recovery" if args.recovery else "linux-gpt"
+    vhd = target / (stem + ".vhd")
+    manifest = target / (stem + ".sha256")
     if args.verify_copy:
         digest = manifest.read_text(encoding="ascii").strip()
-        disk.validate(not args.verify_copy.samefile(vhd) and check(vhd) == digest == check(args.verify_copy),
+        disk.validate(not args.verify_copy.samefile(vhd) and
+                      check(vhd, fixture) == digest == check(args.verify_copy, fixture),
                       "detached VHD SHA-256")
         print("PASS Linux GPT, ext4, F2FS, VHD footer and SHA-256", digest)
     else:
         if vhd.exists() or manifest.exists():
             parser.error("Output already exists")
-        digest = create(vhd, args.distro)
+        digest = create(vhd, args.distro, fixture)
         with manifest.open("x", encoding="ascii") as f:
             f.write(digest + "\n")
         print("Linux GPT VHD", disk.DISK_LENGTH, digest)

@@ -2,6 +2,12 @@
 
 시험 결과의 SHA-256과 수치는 각 절에 명시된 당시 빌드를 기준으로 한다.
 
+## 드라이브 문자 없이 Linux 파티션 조회 · 2026년 12월 23일
+
+[New-LinuxGptDisk.py](New-LinuxGptDisk.py)의 기본 디스크와 `--recovery` 디스크를 한 번에 하나씩 연결했다. 두 디스크는 식별자가 같고 ext4 파티션 뒤에 F2FS 파티션이 있다. 각각 [Test-GuestLinuxGpt.ps1](Test-GuestLinuxGpt.ps1)의 기본 모드와 `-Recovery`를 실행했다.
+
+일반 PowerShell에서 `-Info`는 정상 표본에 `Dirty=False`, 강제 종료 표본에 `Dirty=True`를 반환했다. 두 경우 모두 ext4 조회는 오류 1005로 거부했고 접근 경로는 생기지 않았다. 정상 표본에서 문자 충돌과 예외 처리, 파일 7개와 희소 구간 3개, NTFS 복사와 쓰기 거부를 확인했다. 강제 종료 표본은 일반 권한과 관리자 권한 모두 연결 시 경고를 한 번 출력했고 `added.txt`의 SHA-256이 일치했다. 작업 종료 시 문자가 해제됐다. 두 사본 모두 쓰기 0건, 분리 후 VHD 전체 SHA-256이 원본과 일치했다.
+
 ## 읽기 전용 볼륨의 종료 상태 · 2026년 12월 23일
 
 Windows 11 게스트에서 `f2fswin.sys`에만 Driver Verifier 표준 검사를 켜고 [Test-GuestDirty.ps1](Test-GuestDirty.ps1)을 실행했다. `FSCTL_IS_VOLUME_DIRTY`의 반환값은 기본 Linux 7.3.8 디스크에서 0, [생성기](New-TestDisk.py)의 `--recovery`와 `--remount` 사본에서 각각 1이었다. `--remount`는 마지막 체크포인트가 정상 종료를 표시하지만 이후의 로그가 남아 있는 경우다.

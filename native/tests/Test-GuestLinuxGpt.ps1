@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Stage the two F2FSwinDrive files, Test-GuestRead.ps1 and the manifest next to this script.
 [CmdletBinding()]
-param([Parameter(Mandatory)][guid]$VMId, [ValidatePattern('^[D-Z]$')][string]$Letter = 'T')
+param([Parameter(Mandatory)][guid]$VMId, [ValidatePattern('^[D-Z]$')][string]$Letter = 'T',
+      [switch]$Recovery)
 
 Set-StrictMode -Version 2
 $ErrorActionPreference = 'Stop'
@@ -36,6 +37,39 @@ function Assert-Free {
 
 Assert-Layout
 Assert-Free
+$status = & $tool -PartitionId $f2fs -Info
+$expectedLabel = if ($Recovery) { 'F2FS-RECOVER' } else { 'F2FS-MODERN' }
+if ($status.FileSystem -cne 'F2FS' -or $status.Label -cne $expectedLabel -or !$status.ReadOnly -or
+    $status.PartitionId -ne $f2fs -or $status.Size -ne 128MB -or $status.Dirty -isnot [bool] -or
+    $status.Dirty -ne [bool]$Recovery) { throw 'Wrong F2FS volume status.' }
+Assert-Free
+Assert-Layout
+"PASS $expectedLabel dirty=$($status.Dirty) without a drive letter"
+try {
+    & $tool -PartitionId $ext4 -Info
+    throw 'Unexpected F2FS status for ext4.'
+} catch {
+    $errorBase = $_.Exception.GetBaseException()
+    if ($errorBase -isnot [ComponentModel.Win32Exception] -or $errorBase.NativeErrorCode -ne 1005) { throw }
+}
+Assert-Free
+if ($Recovery) {
+    $warnings = @()
+    & $tool -PartitionId $f2fs -Letter $Letter -WarningVariable warnings -Action {
+        param($root)
+        if ($root -cne $mountPath -or (Get-FileHash -LiteralPath ($root + 'added.txt')).Hash -ne
+            'd0b82bce79938360464158c1f74beb9087d1130322fafdc1d07dfb648ae33f25') {
+            throw 'Wrong recovered file.'
+        }
+    }
+    if (@($warnings).Count -ne 1 -or "$warnings" -notlike 'Pending F2FS recovery*') {
+        throw 'Missing recovery warning.'
+    }
+    Assert-Free
+    Assert-Layout
+    'PASS recovery warning, recovered file and drive cleanup'
+    return
+}
 try {
     & $tool -PartitionId $ext4 -Letter $Letter -Action { throw 'The ext4 control was exposed.' }
     throw 'Expected the ext4 control to fail.'

@@ -81,12 +81,16 @@ PowerShell** window in the same session as Explorer. Keep
 ```powershell
 .\native\F2FSwinDrive.ps1 -List
 $id = Read-Host 'PartitionId of the F2FS partition'
+.\native\F2FSwinDrive.ps1 -PartitionId $id -Info
 .\native\F2FSwinDrive.ps1 -PartitionId $id -Letter T
 ```
 
 The list includes all Linux filesystem data partitions, including ext4.
-Use the GPT partition ID of your trusted F2FS copy. The helper checks the
-selected volume and opens Explorer on a free letter. Close your files and
+Use the GPT partition ID of your trusted F2FS copy. `-Info` opens only
+that partition and reports its label and recovery state without assigning
+a drive letter. If `Dirty` is true, the disk still needs Linux recovery.
+
+`-Letter T` opens Explorer on a free letter. Close your files and
 press **Enter** in PowerShell to release it. This [temporary mapping](native/README.md#linux-gpt-partitions)
 leaves the GPT unchanged.
 

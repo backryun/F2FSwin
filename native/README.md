@@ -30,7 +30,13 @@ not work. Disconnect duplicate copies before selecting a cloned partition.
 The [Win32 helper](F2FSwinDrive.cs) opens the partition root, checks for
 read-only F2FS and resolves the [NT device name](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getfinalpathnamebyhandlew).
 It checks the partition type, ID, number, offset and length on that device.
-It then assigns a free letter with [DefineDosDeviceW](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-definedosdevicew)
+Use `-Info` with a partition ID to inspect this volume without assigning
+a letter. `Size` is the partition length in bytes. `Dirty` comes from the
+[mounted view](#read-only-recovery). The query opens the volume with
+`FILE_TRAVERSE` and requests no data reads or writes on the raw volume.
+
+With `-Letter` the helper warns about pending recovery before it
+assigns a free letter with [DefineDosDeviceW](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-definedosdevicew)
 and checks the root again through the letter. The assignment is local to
 the caller's logon session. Explorer may not see an elevated session's drive.
 
