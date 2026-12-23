@@ -479,7 +479,7 @@ static NTSTATUS SetSpelling(UNICODE_STRING *path, ULONG start, ULONG end, const 
     return STATUS_SUCCESS;
 }
 
-NTSTATUS F2Resolve(F2_VCB *v, PIO_STACK_LOCATION sp, F2_CCB *c, F2_NODE *node)
+NTSTATUS F2Resolve(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp, F2_CCB *c, F2_NODE *node)
 {
     PFILE_OBJECT file = sp->FileObject;
     PFILE_OBJECT relative = file->RelatedFileObject;
@@ -497,7 +497,7 @@ NTSTATUS F2Resolve(F2_VCB *v, PIO_STACK_LOCATION sp, F2_CCB *c, F2_NODE *node)
             return STATUS_FILE_CLOSED;
     }
     if (FlagOn(sp->Parameters.Create.Options, FILE_OPEN_BY_FILE_ID))
-        return F2OpenId(v, &supplied, c, node);
+        return F2OpenId(v, irp, &supplied, c, node);
 
     /* FileStreamInformation advertises one unnamed data stream. Strip its
      * explicit type before resolving the file so aliases share one FCB.

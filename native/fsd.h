@@ -94,7 +94,8 @@ typedef struct _F2_VCB {
     BOOLEAN Retiring;
     struct { PVOID Provider, Hash; } Sha[2]; /* Serialized by Gate. */
     F2_SCRATCH *Scratch;
-    struct _F2_WALK *LinkIndex;
+    struct _F2_LINK_INDEX *LinkIndex;
+    ULONG LinkEpoch; /* Changes whenever verification or detach drops the index. */
     struct _F2_NAMES *Names;
     struct _F2_INODE_ROW *Inodes[F2_INODE_BUCKETS];
     PUCHAR InlinePages[F2_INLINE_PAGES];
@@ -113,15 +114,38 @@ BOOLEAN F2TryPrivateRead(F2_VCB *v, const F2_NODE *node, uint64_t offset, PUCHAR
 NTSTATUS F2ScanAllocation(F2_VCB *v, const F2_NODE *node, uint64_t offset, uint64_t length,
                           void *out, uint32_t capacity, uint32_t *count, uint64_t *storage,
                           uint64_t *vcn, PIRP irp);
+/* Give a reader or a walk parser state of its own. Only the immutable
+ * recovery arrays are borrowed, never the mount's scratch, decoded data,
+ * hash provider or workspace. Discard the copy when the volume is verified. */
+static __inline VOID F2CopyParser(F2_VOLUME *fs, const F2_VOLUME *mount, uint8_t (*scratch)[F2_MAX_BLOCK])
+{
+    *fs = *mount;
+    fs->scratch = scratch;
+    fs->scratch_valid = 0;
+    fs->mapped_nodes = 0;
+    fs->last_data = 0;
+    fs->summary_next = 0;
+    fs->decoded = NULL;
+    fs->previous = NULL;
+    fs->reserve = NULL;
+    fs->decode_zstd = NULL;
+    fs->hash = NULL;
+}
+/* Call between two steps of a walk over the volume, with zero in *since at
+ * first. This fails if the request was cancelled. After F2_GATE_SLICE it
+ * lets waiting requests run and repeats the dispatch checks. When *released
+ * is set, reload everything that was read from the VCB. */
+#define F2_GATE_SLICE 10000u /* 1 ms */
+NTSTATUS F2YieldGate(F2_VCB *v, const F2_CCB *c, PIRP irp, ULONGLONG *since, BOOLEAN *released);
 VOID F2Trace(F2_VCB *v, PCWSTR action, F2_CCB *c, ULONG detail);
 NTSTATUS F2Mount(PDRIVER_OBJECT driver, PIO_STACK_LOCATION stack);
 NTSTATUS F2GetSectors(PDEVICE_OBJECT target, PFILE_FS_SECTOR_SIZE_INFORMATION result);
 NTSTATUS F2Verify(F2_VCB *v, PVPB vpb);
 VOID F2Detach(F2_VCB *v);
 VOID F2ScheduleRetirement(F2_VCB *v);
-NTSTATUS F2Open(F2_VCB *v, PIO_STACK_LOCATION stack);
-NTSTATUS F2Resolve(F2_VCB *v, PIO_STACK_LOCATION sp, F2_CCB *c, F2_NODE *node);
-NTSTATUS F2OpenId(F2_VCB *v, PCUNICODE_STRING id, F2_CCB *c, F2_NODE *node);
+NTSTATUS F2Open(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION stack);
+NTSTATUS F2Resolve(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp, F2_CCB *c, F2_NODE *node);
+NTSTATUS F2OpenId(F2_VCB *v, PIRP irp, PCUNICODE_STRING id, F2_CCB *c, F2_NODE *node);
 NTSTATUS F2OpenListedId(F2_VCB *v, ULONG ino, F2_CCB *c, F2_NODE *node);
 VOID F2IndexParent(F2_VCB *v, const F2_CCB *parent);
 VOID F2DropLinkIndex(F2_VCB *v);
@@ -134,7 +158,8 @@ BOOLEAN F2EmptyEa(F2_VCB *v, const F2_NODE *node);
 const F2_DIRECT *F2ListedBlocks(F2_VCB *v, const F2_NODE *node, ULONG irpFlags, ULONG fileFlags);
 BOOLEAN F2TryInlineRead(F2_VCB *v, const F2_NODE *node, uint64_t offset, PUCHAR out,
                         uint32_t length, uint32_t *done, ULONG irpFlags, ULONG fileFlags);
-NTSTATUS F2QueryLinks(F2_VCB *v, const F2_CCB *ccb, BOOLEAN full, PVOID buffer, ULONG size, PULONG_PTR written);
+NTSTATUS F2QueryLinks(F2_VCB *v, PIRP irp, const F2_CCB *ccb, BOOLEAN full, PVOID buffer, ULONG size,
+                      PULONG_PTR written);
 NTSTATUS F2LinkDirectory(F2_VCB *v, const F2_CCB *parent, const F2_NODE *link, BOOLEAN *directory);
 NTSTATUS F2NameKey(const F2_VCB *v, PCUNICODE_STRING name, F2_NAME_KEY *key);
 BOOLEAN F2MatchesKey(const F2_NAME_KEY *key, PCUNICODE_STRING name);
@@ -154,7 +179,7 @@ ULONG F2EncodeName(PCUNICODE_STRING name, PUCHAR raw);
 NTSTATUS F2EaSize(F2_VCB *v, const F2_NODE *node, PULONG size);
 NTSTATUS F2QueryEa(F2_VCB *v, F2_CCB *ccb, UCHAR flags, ULONG index,
                    PFILE_GET_EA_INFORMATION list, ULONG listSize, PVOID buffer, ULONG size, PULONG_PTR written);
-NTSTATUS F2QueryFile(F2_VCB *v, F2_CCB *ccb, PFILE_OBJECT file, FILE_INFORMATION_CLASS type,
+NTSTATUS F2QueryFile(F2_VCB *v, PIRP irp, F2_CCB *ccb, PFILE_OBJECT file, FILE_INFORMATION_CLASS type,
                      PVOID buffer, ULONG size, PULONG_PTR written);
 NTSTATUS F2QueryVolume(F2_VCB *v, FS_INFORMATION_CLASS type, PVOID buffer, ULONG size,
                        PULONG_PTR written);

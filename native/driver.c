@@ -627,7 +627,7 @@ static NTSTATUS VolumeRequest(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp,
     if (op == IRP_MJ_CREATE) {
         if (!file || !sp->Parameters.Create.SecurityContext) return STATUS_INVALID_PARAMETER;
         ULONG before = v->Io.Requests;
-        NTSTATUS status = F2Open(v, sp);
+        NTSTATUS status = F2Open(v, irp, sp);
         if (NT_SUCCESS(status)) {
             *written = FILE_OPENED;
             F2Trace(v, L"open", file->FsContext2, IoGetRequestorProcessId(irp));
@@ -673,7 +673,7 @@ static NTSTATUS VolumeRequest(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp,
             *written = sizeof(*info);
             return STATUS_SUCCESS;
         }
-        NTSTATUS status = F2QueryFile(v, c, file, sp->Parameters.QueryFile.FileInformationClass,
+        NTSTATUS status = F2QueryFile(v, irp, c, file, sp->Parameters.QueryFile.FileInformationClass,
                                       out->Data, out->Length, written);
         if (c->Fcb->Node.kind == F2_FILE && c->Fcb->Node.inline_data)
             TraceInline(v, c, irp, sp, L"info", before, status);

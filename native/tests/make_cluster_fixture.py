@@ -121,7 +121,7 @@ def write_commands(check, formats):
     return "\n".join(commands) + "\n" + check + f"$bb echo '{MARK_WRITE}'\n$bb poweroff -f\n"
 
 
-def run_vm(runtime, work, image_name, overlay, log_path, marker, read_only=False):
+def run_vm(runtime, work, image_name, overlay, log_path, marker, read_only=False, timeout=180):
     qemu = runtime / "qemu"
     drive = f"file={image_name},format=raw,if=virtio"
     if read_only:
@@ -134,7 +134,7 @@ def run_vm(runtime, work, image_name, overlay, log_path, marker, read_only=False
         "-append", "console=ttyS0 rdinit=/init panic=1 loglevel=4", "-drive", drive,
     ]
     with log_path.open("xb") as log:
-        subprocess.run(options, cwd=work, stdout=log, stderr=subprocess.STDOUT, timeout=180, check=True)
+        subprocess.run(options, cwd=work, stdout=log, stderr=subprocess.STDOUT, timeout=timeout, check=True)
     log = log_path.read_bytes().replace(b"\r", b"").decode("utf-8", errors="replace")
     if marker not in log.splitlines():
         raise RuntimeError(f"QEMU did not reach {marker}. See {log_path}.")

@@ -1035,6 +1035,8 @@ def main():
                          help="Create a Linux 7.3.8 disk with names that Windows cannot represent.")
     options.add_argument("--many", type=Path, metavar="WORKDIR",
                          help="Pack the optional large directory from make_lookup_fixture.py --many.")
+    options.add_argument("--walk", type=Path, metavar="WORKDIR",
+                         help="Pack the optional 688,196 names from make_lookup_fixture.py --walk.")
     options.add_argument("--small", type=Path, metavar="WORKDIR",
                          help="Pack the optional NTFS copy source from make_lookup_fixture.py --small.")
     options.add_argument("--links", dest="layout", action="store_const", const=LINKS_READ_ONLY,
@@ -1058,9 +1060,9 @@ def main():
     parser.set_defaults(layout=READ_ONLY)
     args = parser.parse_args()
     layout = args.layout
-    if args.many or args.small:
-        work = (args.many or args.small).resolve()
-        stem = "many-7.3.8" if args.many else "small-7.3.8"
+    if args.many or args.small or args.walk:
+        work = (args.many or args.small or args.walk).resolve()
+        stem = "many-7.3.8" if args.many else "small-7.3.8" if args.small else "walk-7.3.8"
         digest = (work / f"{stem}.sha256").read_text(encoding="ascii").strip()
         if len(digest) != 64 or any(ch not in "0123456789abcdef" for ch in digest):
             parser.error("invalid directory fixture SHA-256")
@@ -1073,6 +1075,15 @@ def main():
             GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
         )
         configure_geometry(128 * MIB, 17)
+    elif args.walk:
+        layout = DiskLayout(
+            stem, Fixture(work / f"{stem}.img.gz", digest, "F2FS Walk"),
+            UUID("2853ae00-e39a-4750-acc5-6d0be5dd4cb9"),
+            UUID("eee6c663-a387-4ef4-8263-161ae7415c92"),
+            UUID("535fa365-382c-4088-ba21-e8f05750e1e1"),
+            GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
+        )
+        configure_geometry(256 * MIB, 63)
     elif args.many:
         layout = DiskLayout(
             stem, Fixture(work / f"{stem}.img.gz", digest, "F2FS Many"),

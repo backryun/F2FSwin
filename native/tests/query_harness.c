@@ -131,6 +131,15 @@ int f2_lookup_exact(F2_VOLUME *v, const F2_NODE *dir, const uint8_t *name, uint3
     return probeResult;
 }
 
+/* A damaged tree. The root and every directory of the ladder contain two
+ * names for the next one, so only skipping known directories ends it. */
+#define LADDER 100u
+#define LADDER_BASE 40000000u
+static BOOLEAN ladder;
+/* Synthetic entries: make every nth an empty directory, or give all of them
+ * the longest name and one inode number. */
+static ULONG syntheticDirs, syntheticIno;
+
 int f2_next(F2_VOLUME *v, const F2_NODE *dir, uint64_t *cursor, F2_ENTRY *out)
 {
     UNREFERENCED_PARAMETER(v);
@@ -138,11 +147,29 @@ int f2_next(F2_VOLUME *v, const F2_NODE *dir, uint64_t *cursor, F2_ENTRY *out)
     ++nextCalls;
     if (failNext && !--failNext) return F2_IO;
     out->type = 0;
+    if (ladder) {
+        ULONG next = dir->ino == LINK_ROOT ? LADDER_BASE : dir->ino + 1;
+        if (*cursor == 2 || next == LADDER_BASE + LADDER) return F2_END;
+        out->ino = next;
+        out->length = 1;
+        out->name[0] = (UCHAR)('a' + *cursor);
+        out->type = F2_DENTRY_DIRECTORY;
+        ++*cursor;
+        return F2_OK;
+    }
     if (syntheticCount) {
-        if (*cursor >= syntheticCount) return F2_END;
+        if (*cursor >= syntheticCount || (syntheticDirs && dir->ino != LINK_ROOT)) return F2_END;
+        if (syntheticIno) {
+            out->ino = syntheticIno;
+            out->length = F2_NAME_MAX;
+            memset(out->name, 'x', F2_NAME_MAX);
+            out->type = F2_DENTRY_REGULAR;
+            ++*cursor;
+            return F2_OK;
+        }
         out->ino = (ULONG)*cursor + 1000;
         out->length = (USHORT)sprintf_s((char *)out->name, sizeof(out->name), "n%08lu", out->ino);
-        out->type = syntheticType;
+        out->type = syntheticDirs && !(out->ino % syntheticDirs) ? F2_DENTRY_DIRECTORY : syntheticType;
         ++*cursor;
         return F2_OK;
     }
@@ -198,8 +225,13 @@ int f2_inode(F2_VOLUME *v, uint32_t ino, F2_NODE *out)
     if (corruptIno && ino == corruptIno) return F2_BAD;
     memset(out, 0, sizeof(*out));
     out->ino = ino;
+    if (ladder) {
+        out->kind = F2_DIR;
+        out->links = 2;
+        return F2_OK;
+    }
     if (syntheticCount && ino >= 1000 && ino - 1000 < syntheticCount) {
-        out->kind = F2_FILE;
+        out->kind = syntheticDirs && !(ino % syntheticDirs) ? F2_DIR : F2_FILE;
         out->links = 1;
         return F2_OK;
     }
@@ -333,6 +365,24 @@ static F2_CCB ccb;
 static DEVICE_OBJECT disk;
 static FILE_OBJECT file;
 static IO_STACK_LOCATION irp;
+static IRP request;
+
+/* Stand in for the dispatch code. The callback plays other requests that
+ * run while a walk has released Gate. */
+static ULONG yieldAt, cancelAt;
+static NTSTATUS yieldStatus;
+static void (*meanwhile)(void);
+
+NTSTATUS F2YieldGate(F2_VCB *v, const F2_CCB *c, PIRP packet, ULONGLONG *since, BOOLEAN *released)
+{
+    Check(v == &volume && c && packet == &request && since);
+    *released = FALSE;
+    if (cancelAt && !--cancelAt) return STATUS_CANCELLED;
+    if (!yieldAt || --yieldAt) return STATUS_SUCCESS;
+    *released = TRUE;
+    if (meanwhile) meanwhile();
+    return yieldStatus;
+}
 static DECLSPEC_ALIGN(8) unsigned char output[4096];
 static ULONG_PTR written;
 
@@ -712,12 +762,12 @@ static void LinuxStat(void)
     fcb.Node.mode = 0106751;
     fcb.Node.uid = 0x80000001;
     fcb.Node.gid = 0xfeed1234;
-    Check(F2QueryFile(&volume, &ccb, &file, FileStatInformation, &stat, sizeof(stat), &written)
+    Check(F2QueryFile(&volume, &request, &ccb, &file, FileStatInformation, &stat, sizeof(stat), &written)
           == STATUS_SUCCESS && written == sizeof(stat));
     memset(output, 0xa5, sizeof(output));
-    Check(F2QueryFile(&volume, &ccb, &file, FileStatLxInformation, output, sizeof(*lx) - 1, &written)
+    Check(F2QueryFile(&volume, &request, &ccb, &file, FileStatLxInformation, output, sizeof(*lx) - 1, &written)
           == STATUS_INFO_LENGTH_MISMATCH && !written && output[0] == 0xa5);
-    Check(F2QueryFile(&volume, &ccb, &file, FileStatLxInformation, output, sizeof(*lx), &written)
+    Check(F2QueryFile(&volume, &request, &ccb, &file, FileStatLxInformation, output, sizeof(*lx), &written)
           == STATUS_SUCCESS && written == sizeof(*lx) && output[sizeof(*lx)] == 0xa5);
     Check(!memcmp(lx, &stat, sizeof(stat)) && lx->LxFlags == 7 && lx->LxUid == 0x80000001 &&
           lx->LxGid == 0xfeed1234 && lx->LxMode == 0106751 && !lx->LxDeviceIdMajor && !lx->LxDeviceIdMinor);
@@ -725,19 +775,19 @@ static void LinuxStat(void)
     fcb.Node.mode = 0041755;
     for (UCHAR fold = 0; fold < 2; ++fold) {
         fcb.Node.casefold = fold;
-        Check(F2QueryFile(&volume, &ccb, &file, FileStatLxInformation, output, sizeof(*lx), &written)
+        Check(F2QueryFile(&volume, &request, &ccb, &file, FileStatLxInformation, output, sizeof(*lx), &written)
               == STATUS_SUCCESS && lx->LxFlags == (fold ? 7u : 23u) && lx->LxMode == 0041755);
     }
     fcb.Node.casefold = 0;
     fcb.Node.kind = F2_SYMLINK;
     fcb.Node.mode = 0120777;
     ccb.LinkDirectory = TRUE;
-    Check(F2QueryFile(&volume, &ccb, &file, FileStatLxInformation, output, sizeof(*lx), &written)
+    Check(F2QueryFile(&volume, &request, &ccb, &file, FileStatLxInformation, output, sizeof(*lx), &written)
           == STATUS_SUCCESS && lx->LxFlags == 7 && lx->LxMode == 0120777 &&
           lx->ReparseTag == IO_REPARSE_TAG_SYMLINK);
     ccb.LinkDirectory = FALSE;
     ccb.Volume = TRUE;
-    Check(F2QueryFile(&volume, &ccb, &file, FileStatLxInformation, output, sizeof(*lx), &written)
+    Check(F2QueryFile(&volume, &request, &ccb, &file, FileStatLxInformation, output, sizeof(*lx), &written)
           == STATUS_SUCCESS && !lx->LxFlags && !lx->LxMode && !lx->LxUid && !lx->LxGid);
     ccb.Volume = FALSE;
     fcb.Node.kind = F2_FILE;
@@ -768,7 +818,7 @@ static void Attributes(void)
     volume.Fs.bytes = 128 * 1024 * 1024;
     volume.Fs.block_size = 4096;
 
-    Check(F2QueryFile(&volume, &ccb, &file, FileAllInformation, output, sizeof(output), &written) == STATUS_SUCCESS);
+    Check(F2QueryFile(&volume, &request, &ccb, &file, FileAllInformation, output, sizeof(output), &written) == STATUS_SUCCESS);
     CheckName(path.Buffer, all->NameInformation.FileName, all->NameInformation.FileNameLength);
     Check(all->InternalInformation.IndexNumber.QuadPart == 57 &&
           all->BasicInformation.FileAttributes == FILE_ATTRIBUTE_READONLY &&
@@ -784,27 +834,27 @@ static void Attributes(void)
           all->ModeInformation.Mode == FILE_SYNCHRONOUS_IO_NONALERT);
     FILE_STREAM_INFORMATION *stream = (FILE_STREAM_INFORMATION *)output;
     limit = FIELD_OFFSET(FILE_STREAM_INFORMATION, StreamName);
-    Check(F2QueryFile(&volume, &ccb, &file, FileStreamInformation, output, limit - 1, &written)
+    Check(F2QueryFile(&volume, &request, &ccb, &file, FileStreamInformation, output, limit - 1, &written)
           == STATUS_INFO_LENGTH_MISMATCH && !written);
-    Check(F2QueryFile(&volume, &ccb, &file, FileStreamInformation, output, limit + 3, &written)
+    Check(F2QueryFile(&volume, &request, &ccb, &file, FileStreamInformation, output, limit + 3, &written)
           == STATUS_BUFFER_OVERFLOW && written == limit + sizeof(WCHAR));
-    Check(F2QueryFile(&volume, &ccb, &file, FileStreamInformation, output, sizeof(output), &written)
+    Check(F2QueryFile(&volume, &request, &ccb, &file, FileStreamInformation, output, sizeof(output), &written)
           == STATUS_SUCCESS && !stream->NextEntryOffset && written == limit + stream->StreamNameLength);
     CheckName(L"::$DATA", stream->StreamName, stream->StreamNameLength);
     Check(stream->StreamSize.QuadPart == (LONGLONG)fcb.Node.size &&
           stream->StreamAllocationSize.QuadPart == (LONGLONG)fcb.Node.size - 100 + 4096);
     fcb.Node.kind = F2_DIR;
-    Check(F2QueryFile(&volume, &ccb, &file, FileStreamInformation, output, sizeof(output), &written)
+    Check(F2QueryFile(&volume, &request, &ccb, &file, FileStreamInformation, output, sizeof(output), &written)
           == STATUS_SUCCESS && !written);
     fcb.Node.kind = F2_SYMLINK;
-    Check(F2QueryFile(&volume, &ccb, &file, FileStreamInformation, output, sizeof(output), &written)
+    Check(F2QueryFile(&volume, &request, &ccb, &file, FileStreamInformation, output, sizeof(output), &written)
           == STATUS_SUCCESS && !written);
     fcb.Node.kind = F2_FILE;
     limit = FIELD_OFFSET(FILE_ALL_INFORMATION, NameInformation.FileName) + 6;
-    Check(F2QueryFile(&volume, &ccb, &file, FileAllInformation, output, limit, &written) == STATUS_BUFFER_OVERFLOW);
+    Check(F2QueryFile(&volume, &request, &ccb, &file, FileAllInformation, output, limit, &written) == STATUS_BUFFER_OVERFLOW);
     Check(written == limit - 2 && all->NameInformation.FileNameLength == path.Length); /* no split surrogate */
 
-    Check(F2QueryFile(&volume, &ccb, &file, FileStatBasicInformation, output, sizeof(output), &written) ==
+    Check(F2QueryFile(&volume, &request, &ccb, &file, FileStatBasicInformation, output, sizeof(output), &written) ==
           STATUS_SUCCESS);
     PFILE_STAT_BASIC_INFORMATION basic = (PFILE_STAT_BASIC_INFORMATION)output;
     ULONG ino;
@@ -817,7 +867,7 @@ static void Attributes(void)
     Check(((PFILE_FS_VOLUME_INFORMATION)output)->VolumeCreationTime.QuadPart == 116444736001234567LL);
     puts("PASS 100 ns file, directory, stat and volume times from 1601 through 9999.");
     fcb.Node.sparse = 1;
-    Check(F2QueryFile(&volume, &ccb, &file, FileAttributeTagInformation, output, sizeof(output), &written) ==
+    Check(F2QueryFile(&volume, &request, &ccb, &file, FileAttributeTagInformation, output, sizeof(output), &written) ==
           STATUS_SUCCESS);
     Check(((PFILE_ATTRIBUTE_TAG_INFORMATION)output)->FileAttributes ==
           (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_SPARSE_FILE));
@@ -840,7 +890,7 @@ static void Attributes(void)
     Check(F2QueryVolume(&volume, FileFsSizeInformation, output, sizeof(output), &written) == STATUS_SUCCESS);
     Check(size->BytesPerSector == 4096 && size->SectorsPerAllocationUnit == 4 &&
           size->TotalAllocationUnits.QuadPart == 8192);
-    Check(F2QueryFile(&volume, &ccb, &file, FileStandardInformation, output, sizeof(output), &written) ==
+    Check(F2QueryFile(&volume, &request, &ccb, &file, FileStandardInformation, output, sizeof(output), &written) ==
           STATUS_SUCCESS);
     Check(((PFILE_STANDARD_INFORMATION)output)->AllocationSize.QuadPart ==
           (LONGLONG)fcb.Node.size - 100 + 16384);
@@ -858,7 +908,7 @@ static NTSTATUS ResolvePath(PCWSTR path, PFILE_OBJECT relative, UCHAR flags, ULO
     stack.Flags = flags;
     stack.Parameters.Create.Options = options;
     RtlZeroMemory(link, sizeof(*link));
-    return F2Resolve(&volume, &stack, link, node);
+    return F2Resolve(&volume, &request, &stack, link, node);
 }
 
 static void ReleasePath(F2_CCB *link)
@@ -906,7 +956,7 @@ static void Reparse(PCWSTR name, PCWSTR target, PCWSTR substitute, BOOLEAN direc
     F2_FCB link = {0};
     link.Node = node;
     resolved.Fcb = &link;
-    Check(F2QueryFile(&volume, &resolved, &file, FileAttributeTagInformation, output, sizeof(output),
+    Check(F2QueryFile(&volume, &request, &resolved, &file, FileAttributeTagInformation, output, sizeof(output),
         &written) == STATUS_SUCCESS);
     const FILE_ATTRIBUTE_TAG_INFORMATION *attr = (const FILE_ATTRIBUTE_TAG_INFORMATION *)output;
     ULONG expectedAttrs = FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_REPARSE_POINT;
@@ -964,7 +1014,7 @@ static void HardLinks(void)
     PFILE_LINKS_INFORMATION info = (PFILE_LINKS_INFORMATION)output;
     for (ULONG size = 1; size <= 129; ++size) {
         memset(output, 0xAA, sizeof(output));
-        NTSTATUS status = F2QueryFile(&volume, &link, &file, FileHardLinkInformation, output, size, &written);
+        NTSTATUS status = F2QueryFile(&volume, &request, &link, &file, FileHardLinkInformation, output, size, &written);
         if (size < 8) {
             Check(status == STATUS_INFO_LENGTH_MISMATCH && !written);
             continue;
@@ -982,17 +1032,17 @@ static void HardLinks(void)
         }
         Check(output[written] == 0xAA);
     }
-    Check(F2QueryFile(&volume, &link, &file, FileHardLinkFullIdInformation, output, 136, &written) == STATUS_SUCCESS);
+    Check(F2QueryFile(&volume, &request, &link, &file, FileHardLinkFullIdInformation, output, 136, &written) == STATUS_SUCCESS);
     Check(info->BytesNeeded == 136 && info->EntriesReturned == 3 && written == 136);
     PFILE_LINK_ENTRY_FULL_ID_INFORMATION last = (PFILE_LINK_ENTRY_FULL_ID_INFORMATION)(output + 96);
     ULONG id[4] = {LINK_SUB};
     Check(!memcmp(id, &last->ParentFileId, sizeof(id)) && !last->NextEntryOffset);
     CheckName(L"Hard.bin", last->FileName, last->FileNameLength * sizeof(WCHAR));
     target.Node.links++;
-    Check(F2QueryFile(&volume, &link, &file, FileHardLinkInformation, output, 128, &written) ==
+    Check(F2QueryFile(&volume, &request, &link, &file, FileHardLinkInformation, output, 128, &written) ==
           STATUS_FILE_CORRUPT_ERROR && !written);
     Check(f2_inode(&volume.Fs, FOLD_STREET, &target.Node) == F2_OK);
-    Check(F2QueryFile(&volume, &link, &file, FileHardLinkInformation, output, 128, &written) == STATUS_SUCCESS);
+    Check(F2QueryFile(&volume, &request, &link, &file, FileHardLinkInformation, output, 128, &written) == STATUS_SUCCESS);
     Check(info->EntriesReturned == 1 && info->Entry.ParentFileId == FOLD_DIR);
     CheckName(L"Stra\u00DFe.txt", info->Entry.FileName, info->Entry.FileNameLength * sizeof(WCHAR));
     FILE_OBJECT object = {0};
@@ -1003,42 +1053,229 @@ static void HardLinks(void)
     stack.Parameters.Create.Options = FILE_OPEN_BY_FILE_ID;
     object.FileName.Buffer = (PWCHAR)id;
     object.FileName.Length = object.FileName.MaximumLength = sizeof(id);
-    Check(F2Resolve(&volume, &stack, &resolved, &node) == STATUS_SUCCESS && node.ino == LINK_SUB);
+    Check(F2Resolve(&volume, &request, &stack, &resolved, &node) == STATUS_SUCCESS && node.ino == LINK_SUB);
     CheckName(L"\\Sub", resolved.Name.Buffer, resolved.Name.Length);
     ReleasePath(&resolved);
     RtlZeroMemory(&resolved, sizeof(resolved));
     id[3] = 1;
-    Check(F2Resolve(&volume, &stack, &resolved, &node) == STATUS_INVALID_PARAMETER);
+    Check(F2Resolve(&volume, &request, &stack, &resolved, &node) == STATUS_INVALID_PARAMETER);
     object.FileName.Length = 8;
     id[0] = LINK_ROOT;
-    Check(F2Resolve(&volume, &stack, &resolved, &node) == STATUS_SUCCESS && node.ino == LINK_ROOT);
+    Check(F2Resolve(&volume, &request, &stack, &resolved, &node) == STATUS_SUCCESS && node.ino == LINK_ROOT);
     CheckName(L"\\", resolved.Name.Buffer, resolved.Name.Length);
     ReleasePath(&resolved);
     RtlZeroMemory(&resolved, sizeof(resolved));
     id[0] = LINK_CHILD;
-    F2DropLinkIndex(&volume);
-    for (ULONG i = 1; i <= 3; ++i) {
+    /* The index, its first page, the directory map and the path. */
+    for (ULONG i = 1; i <= 4; ++i) {
+        F2DropLinkIndex(&volume);
         failAllocation = i;
-        NTSTATUS status = F2Resolve(&volume, &stack, &resolved, &node);
+        NTSTATUS status = F2Resolve(&volume, &request, &stack, &resolved, &node);
+        Check(!failAllocation);
         if (i == 2) {
-            Check(status == STATUS_SUCCESS && node.ino == LINK_CHILD);
+            /* The request went on alone and left an empty, usable index. */
+            Check(status == STATUS_SUCCESS && node.ino == LINK_CHILD && volume.LinkIndex);
             ReleasePath(&resolved);
             RtlZeroMemory(&resolved, sizeof(resolved));
-        } else Check(status == STATUS_INSUFFICIENT_RESOURCES);
-        Check(!volume.LinkIndex);
+        } else Check(status == STATUS_INSUFFICIENT_RESOURCES && !volume.LinkIndex);
     }
-    Check(F2Resolve(&volume, &stack, &resolved, &node) == STATUS_SUCCESS && node.ino == LINK_CHILD);
+    Check(F2Resolve(&volume, &request, &stack, &resolved, &node) == STATUS_SUCCESS && node.ino == LINK_CHILD);
     CheckName(L"\\Sub\\Nested\\Child", resolved.Name.Buffer, resolved.Name.Length);
     ReleasePath(&resolved);
     RtlZeroMemory(&resolved, sizeof(resolved));
     id[0] = 20;
-    Check(F2Resolve(&volume, &stack, &resolved, &node) == STATUS_NOT_SUPPORTED);
+    Check(F2Resolve(&volume, &request, &stack, &resolved, &node) == STATUS_NOT_SUPPORTED);
     id[0] = 10000;
-    Check(F2Resolve(&volume, &stack, &resolved, &node) == STATUS_OBJECT_NAME_NOT_FOUND);
+    Check(F2Resolve(&volume, &request, &stack, &resolved, &node) == STATUS_OBJECT_NAME_NOT_FOUND);
     object.FileName.Length = 6;
-    Check(F2Resolve(&volume, &stack, &resolved, &node) == STATUS_INVALID_PARAMETER);
+    Check(F2Resolve(&volume, &request, &stack, &resolved, &node) == STATUS_INVALID_PARAMETER);
     F2DropLinkIndex(&volume);
     puts("PASS hard link records, parent IDs, short buffers, Unicode, open by ID and allocation failures.");
+}
+
+static UCHAR baseline[128];
+
+static NTSTATUS OpenIno(ULONG ino)
+{
+    ULONG id[2] = {ino};
+    UNICODE_STRING binary = {sizeof(id), sizeof(id), (PWCHAR)id};
+    F2_CCB handle = {0};
+    F2_NODE node;
+    NTSTATUS status = F2OpenId(&volume, &request, &binary, &handle, &node);
+    if (status == STATUS_SUCCESS) {
+        Check(node.ino == ino);
+        ReleasePath(&handle);
+    } else Check(!handle.Name.Buffer);
+    return status;
+}
+
+static NTSTATUS Links(ULONG ino, ULONG count, PUCHAR buffer)
+{
+    F2_FCB target = {0};
+    F2_CCB handle = {0};
+    handle.Fcb = &target;
+    Check(f2_inode(&volume.Fs, ino, &target.Node) == F2_OK);
+    target.Node.links = count;
+    memset(buffer, 0xAA, sizeof(baseline));
+    return F2QueryLinks(&volume, &request, &handle, FALSE, buffer, sizeof(baseline), &written);
+}
+
+/* Look for something else, walk to the end, or replace the index. */
+static void OtherLinks(void)
+{
+    UCHAR found[sizeof(baseline)];
+    Check(Links(LINK_DATA, 3, found) == STATUS_SUCCESS && !memcmp(found, baseline, sizeof(found)));
+}
+static void OtherMiss(void) { Check(OpenIno(10000) == STATUS_OBJECT_NAME_NOT_FOUND); }
+static void OtherFailure(void)
+{
+    failNext = 1;
+    NTSTATUS status = OpenIno(10000);
+    Check(failNext ? status == STATUS_OBJECT_NAME_NOT_FOUND : status == STATUS_IO_DEVICE_ERROR);
+    failNext = 0;
+}
+static void OtherVerify(void) { F2DropLinkIndex(&volume); }
+static void OtherRestart(void)
+{
+    F2DropLinkIndex(&volume);
+    OtherLinks();
+}
+
+static void SharedWalks(void)
+{
+    void (*const others[])(void) = {NULL, OtherLinks, OtherMiss, OtherFailure, OtherVerify, OtherRestart};
+    UCHAR found[sizeof(baseline)];
+    ULONG calls = nextCalls;
+    Check(Links(LINK_DATA, 3, baseline) == STATUS_SUCCESS && written == sizeof(baseline));
+    Check(OpenIno(10000) == STATUS_OBJECT_NAME_NOT_FOUND);
+    ULONG whole = nextCalls - calls;
+    F2DropLinkIndex(&volume);
+
+    /* One step per request. Cancellation must neither lose nor repeat one. */
+    calls = nextCalls;
+    ULONG cancelled = 0;
+    for (;;) {
+        cancelAt = 2;
+        NTSTATUS status = OpenIno(10000);
+        if (status == STATUS_OBJECT_NAME_NOT_FOUND) break;
+        Check(status == STATUS_CANCELLED && volume.LinkIndex && nextCalls == calls + ++cancelled);
+    }
+    Check(cancelled == whole - 1 && nextCalls == calls + whole);
+    cancelAt = 0;
+    Check(Links(LINK_DATA, 3, found) == STATUS_SUCCESS && !memcmp(found, baseline, sizeof(found)));
+    Check(nextCalls == calls + whole);
+
+    for (ULONG i = 0; i < RTL_NUMBER_OF(others); ++i) {
+        for (ULONG query = 0; query < 3; ++query) {
+            for (ULONG at = 1;; ++at) {
+                F2DropLinkIndex(&volume);
+                yieldAt = at;
+                meanwhile = others[i];
+                if (query == 0)
+                    Check(Links(LINK_DATA, 3, found) == STATUS_SUCCESS && !memcmp(found, baseline, sizeof(found)));
+                else
+                    Check(OpenIno(query == 1 ? LINK_CHILD : 10000) ==
+                          (query == 1 ? STATUS_SUCCESS : STATUS_OBJECT_NAME_NOT_FOUND));
+                if (yieldAt) break;
+            }
+            Check(query != 2 || yieldAt == 1);
+            yieldAt = 0;
+        }
+    }
+    F2DropLinkIndex(&volume);
+    Check(!allocations);
+
+    /* The volume went away while Gate was free. */
+    yieldAt = 5;
+    meanwhile = OtherVerify;
+    yieldStatus = STATUS_VOLUME_DISMOUNTED;
+    Check(OpenIno(10000) == STATUS_VOLUME_DISMOUNTED && !volume.LinkIndex && !allocations);
+    yieldStatus = STATUS_SUCCESS;
+    meanwhile = NULL;
+
+    ladder = TRUE;
+    calls = nextCalls;
+    Check(OpenIno(LADDER_BASE + LADDER) == STATUS_OBJECT_NAME_NOT_FOUND && nextCalls - calls <= 3 * (LADDER + 1));
+    Check(OpenIno(LADDER_BASE + LADDER - 1) == STATUS_SUCCESS);
+    Check(Links(LADDER_BASE + 50, 2, found) == STATUS_SUCCESS);
+    Check(((PFILE_LINKS_INFORMATION)found)->Entry.ParentFileId == LADDER_BASE + 49);
+    ladder = FALSE;
+    F2DropLinkIndex(&volume);
+    Check(!allocations);
+    puts("PASS cancelled walks resume, concurrent requests share one index, repeated directories end.");
+}
+
+/* More names than the index can hold, including a directory in every inode
+ * range, so that a private walk has to copy the map. */
+static void LargeWalks(void)
+{
+    UCHAR found[sizeof(baseline)];
+    const ULONG count = 1000000, last = 1000 + count - 1;
+    syntheticCount = count;
+    syntheticDirs = 5000;
+    ULONG whole = count + count / syntheticDirs + 1;
+    ULONG calls = nextCalls;
+    Check(OpenIno(last) == STATUS_SUCCESS && volume.LinkIndex);
+    Check(nextCalls - calls <= whole);
+    SIZE_T kept = allocations;
+    calls = nextCalls;
+    Check(OpenIno(last + 1) == STATUS_OBJECT_NAME_NOT_FOUND && allocations == kept);
+    ULONG tail = nextCalls - calls;
+    Check(tail > 150000 && tail < 170000);
+
+    calls = nextCalls;
+    Check(OpenIno(1000) == STATUS_SUCCESS && OpenIno(800000) == STATUS_SUCCESS && nextCalls == calls);
+    Check(Links(800001, 1, found) == STATUS_SUCCESS && nextCalls == calls);
+    Check(Links(last, 1, found) == STATUS_SUCCESS && written == 48 && allocations == kept);
+    Check(((PFILE_LINKS_INFORMATION)found)->Entry.ParentFileId == LINK_ROOT);
+    CheckName(L"n01000999", ((PFILE_LINKS_INFORMATION)found)->Entry.FileName, 18);
+
+    /* A plain release costs nothing. A verification starts over. */
+    calls = nextCalls;
+    yieldAt = 50000;
+    Check(OpenIno(last + 1) == STATUS_OBJECT_NAME_NOT_FOUND && !yieldAt && nextCalls - calls == tail);
+    calls = nextCalls;
+    yieldAt = 50000;
+    meanwhile = OtherVerify;
+    Check(OpenIno(last + 1) == STATUS_OBJECT_NAME_NOT_FOUND && nextCalls - calls == whole + 49999);
+    meanwhile = NULL;
+    Check(allocations == kept);
+
+    calls = nextCalls;
+    cancelAt = 50000;
+    Check(OpenIno(last) == STATUS_CANCELLED && nextCalls - calls == 49999);
+    failNext = 50000;
+    Check(OpenIno(last) == STATUS_IO_DEVICE_ERROR);
+    ULONG ranges = 0;
+    for (;; ++ranges) {
+        failAllocation = ranges + 1;
+        NTSTATUS status = OpenIno(last + 1);
+        if (failAllocation) break;
+        Check(status == STATUS_INSUFFICIENT_RESOURCES && allocations == kept);
+    }
+    failAllocation = 0;
+    Check(ranges > 30 && allocations == kept && volume.LinkIndex); /* walk, copied map, new map */
+    calls = nextCalls;
+    Check(OpenIno(800000) == STATUS_SUCCESS && nextCalls == calls);
+    F2DropLinkIndex(&volume);
+
+    /* The 32-bit size of the answer must not wrap. */
+    syntheticDirs = 0;
+    syntheticIno = 500;
+    syntheticCount = MAXULONG;
+    F2_FCB target = {0};
+    F2_CCB handle = {0};
+    handle.Fcb = &target;
+    target.Node.ino = syntheticIno;
+    target.Node.kind = F2_FILE;
+    target.Node.links = MAXULONG;
+    calls = nextCalls;
+    Check(F2QueryLinks(&volume, &request, &handle, FALSE, found, sizeof(found), &written) == STATUS_NOT_SUPPORTED);
+    Check(nextCalls - calls == (MAXULONG - 8) / 536 + 1);
+    F2DropLinkIndex(&volume);
+    syntheticIno = syntheticCount = 0;
+    Check(!allocations);
+    puts("PASS walks past the index budget, their cancellation, failures, restart and size overflow.");
 }
 
 static void Indexes(void)
@@ -1050,44 +1287,37 @@ static void Indexes(void)
     F2_CCB resolved = {0};
     ULONG id[2] = {LINK_SUB};
     UNICODE_STRING binary = {sizeof(id), sizeof(id), (PWCHAR)id};
-    Check(F2OpenId(&volume, &binary, &resolved, &node) == STATUS_SUCCESS && node.ino == LINK_SUB);
+    Check(F2OpenId(&volume, &request, &binary, &resolved, &node) == STATUS_SUCCESS && node.ino == LINK_SUB);
     ReleasePath(&resolved);
     Check(f2_inode(&volume.Fs, LINK_DATA, &node) == F2_OK);
     target.Node = node;
-    Check(F2QueryLinks(&volume, &link, FALSE, output, 128, &written) == STATUS_SUCCESS && written == 128);
+    Check(F2QueryLinks(&volume, &request, &link, FALSE, output, 128, &written) == STATUS_SUCCESS && written == 128);
     ULONG calls = nextCalls;
-    Check(F2QueryLinks(&volume, &link, FALSE, output, 128, &written) == STATUS_SUCCESS && nextCalls == calls);
+    Check(F2QueryLinks(&volume, &request, &link, FALSE, output, 128, &written) == STATUS_SUCCESS && nextCalls == calls);
     id[0] = LINK_DATA;
-    Check(F2OpenId(&volume, &binary, &resolved, &node) == STATUS_SUCCESS && nextCalls == calls);
+    Check(F2OpenId(&volume, &request, &binary, &resolved, &node) == STATUS_SUCCESS && nextCalls == calls);
     CheckName(L"\\Data.bin", resolved.Name.Buffer, resolved.Name.Length);
     ReleasePath(&resolved);
     id[0] = LINK_CHILD;
     failNext = 1;
-    Check(F2OpenId(&volume, &binary, &resolved, &node) == STATUS_IO_DEVICE_ERROR && !volume.LinkIndex);
-    Check(F2OpenId(&volume, &binary, &resolved, &node) == STATUS_SUCCESS);
+    Check(F2OpenId(&volume, &request, &binary, &resolved, &node) == STATUS_IO_DEVICE_ERROR && !volume.LinkIndex);
+    Check(F2OpenId(&volume, &request, &binary, &resolved, &node) == STATUS_SUCCESS);
     ReleasePath(&resolved);
     F2DropLinkIndex(&volume);
 
     syntheticCount = 70000;
     id[0] = 70999;
-    Check(F2OpenId(&volume, &binary, &resolved, &node) == STATUS_SUCCESS && node.ino == id[0]);
+    Check(F2OpenId(&volume, &request, &binary, &resolved, &node) == STATUS_SUCCESS && node.ino == id[0]);
     CheckName(L"\\n00070999", resolved.Name.Buffer, resolved.Name.Length);
     ReleasePath(&resolved);
     calls = nextCalls;
     id[0] -= 4096;
-    Check(F2OpenId(&volume, &binary, &resolved, &node) == STATUS_SUCCESS && nextCalls == calls);
+    Check(F2OpenId(&volume, &request, &binary, &resolved, &node) == STATUS_SUCCESS && nextCalls == calls);
     CheckName(L"\\n00066903", resolved.Name.Buffer, resolved.Name.Length);
     ReleasePath(&resolved);
     target.Node = node;
-    Check(F2QueryLinks(&volume, &link, FALSE, output, 128, &written) == STATUS_SUCCESS && nextCalls == calls);
+    Check(F2QueryLinks(&volume, &request, &link, FALSE, output, 128, &written) == STATUS_SUCCESS && nextCalls == calls);
     F2DropLinkIndex(&volume);
-    syntheticCount = 262145;
-    id[0] = 263143;
-    Check(F2OpenId(&volume, &binary, &resolved, &node) == STATUS_SUCCESS && node.ino == id[0]);
-    ReleasePath(&resolved);
-    Check(!volume.LinkIndex && !allocations); /* The 8 MiB page budget ran out. */
-    id[0]++;
-    Check(F2OpenId(&volume, &binary, &resolved, &node) == STATUS_NOT_SUPPORTED && !volume.LinkIndex);
     syntheticCount = 0;
     Check(!allocations);
 
@@ -1469,7 +1699,7 @@ static void SingleLinks(void)
     ULONG calls = nextCalls;
     for (ULONG size = 8; size <= 41; ++size) {
         memset(output, 0xaa, sizeof(output));
-        NTSTATUS status = F2QueryFile(&volume, &handle, &file, FileHardLinkInformation,
+        NTSTATUS status = F2QueryFile(&volume, &request, &handle, &file, FileHardLinkInformation,
                                       output, size, &written);
         PFILE_LINKS_INFORMATION info = (PFILE_LINKS_INFORMATION)output;
         Check(status == (size < 40 ? STATUS_BUFFER_OVERFLOW : STATUS_SUCCESS));
@@ -1480,7 +1710,7 @@ static void SingleLinks(void)
             CheckName(L"Child", info->Entry.FileName, info->Entry.FileNameLength * sizeof(WCHAR));
         }
     }
-    Check(F2QueryFile(&volume, &handle, &file, FileHardLinkFullIdInformation, output,
+    Check(F2QueryFile(&volume, &request, &handle, &file, FileHardLinkFullIdInformation, output,
                       sizeof(output), &written) == STATUS_SUCCESS);
     PFILE_LINKS_FULL_ID_INFORMATION full = (PFILE_LINKS_FULL_ID_INFORMATION)output;
     ULONG id[4] = {LINK_NESTED};
@@ -1492,7 +1722,7 @@ static void SingleLinks(void)
     Check(ResolvePath(L"\\dangling", NULL, 0, FILE_OPEN_REPARSE_POINT, &handle, node) == STATUS_SUCCESS);
     handle.Fcb = &target;
     Check(handle.ParentIno == LINK_ROOT);
-    Check(F2QueryLinks(&volume, &handle, FALSE, output, sizeof(output), &written) == STATUS_SUCCESS);
+    Check(F2QueryLinks(&volume, &request, &handle, FALSE, output, sizeof(output), &written) == STATUS_SUCCESS);
     PFILE_LINKS_INFORMATION link = (PFILE_LINKS_INFORMATION)output;
     Check(link->EntriesReturned == 1 && link->Entry.ParentFileId == LINK_ROOT && !volume.LinkIndex);
     CheckName(L"dangling", link->Entry.FileName, link->Entry.FileNameLength * sizeof(WCHAR));
@@ -1551,7 +1781,7 @@ static void OddNames(void)
         OddPath(L"\\odd\xF03F\\con.txt", NULL, 0, STATUS_OBJECT_NAME_NOT_FOUND);
         ULONG id[4] = {ODD_CHILD};
         UNICODE_STRING binary = {sizeof(id), sizeof(id), (PWCHAR)id};
-        Check(F2OpenId(&volume, &binary, &resolved, &node) == STATUS_SUCCESS && node.ino == ODD_CHILD);
+        Check(F2OpenId(&volume, &request, &binary, &resolved, &node) == STATUS_SUCCESS && node.ino == ODD_CHILD);
         CheckName(L"\\odd\xF03F\\end\xF02E\\x\xF02Ay", resolved.Name.Buffer, resolved.Name.Length);
         ReleasePath(&resolved);
         RtlZeroMemory(&resolved, sizeof(resolved));
@@ -1613,13 +1843,13 @@ static void SiblingOpens(void)
     Check(inodeCalls == beforeReads);
     Check(F2OpenListedId(&volume, 40, &resolved, &node) == STATUS_NOT_FOUND);
     failAllocation = 1;
-    Check(F2OpenId(&volume, &binary, &resolved, &node) == STATUS_INSUFFICIENT_RESOURCES);
+    Check(F2OpenId(&volume, &request, &binary, &resolved, &node) == STATUS_INSUFFICIENT_RESOURCES);
     failInode = 1;
-    Check(F2OpenId(&volume, &binary, &resolved, &node) == STATUS_IO_DEVICE_ERROR);
+    Check(F2OpenId(&volume, &request, &binary, &resolved, &node) == STATUS_IO_DEVICE_ERROR);
     for (USHORT size = 8; size <= 16; size += 8) {
         binary.Length = size;
         RtlZeroMemory(&resolved, sizeof(resolved));
-        Check(F2OpenId(&volume, &binary, &resolved, &node) == STATUS_SUCCESS);
+        Check(F2OpenId(&volume, &request, &binary, &resolved, &node) == STATUS_SUCCESS);
         Check(node.ino == LINK_CHILD && resolved.ParentIno == LINK_NESTED);
         CheckName(L"\\Sub\\Nested\\Child", resolved.Name.Buffer, resolved.Name.Length);
         ReleasePath(&resolved);
@@ -1679,6 +1909,8 @@ static void Paths(void)
     volume.Vpb = &testVpb;
     HardLinks();
     SingleLinks();
+    SharedWalks();
+    LargeWalks();
     Indexes();
     CorruptListing();
     LargeListing();
@@ -1814,7 +2046,7 @@ static void Casefold(void)
 
     Check(f2_inode(&volume.Fs, FOLD_DIR, &fcb.Node) == F2_OK);
     Handle();
-    Check(F2QueryFile(&volume, &ccb, &file, FileCaseSensitiveInformation, output,
+    Check(F2QueryFile(&volume, &request, &ccb, &file, FileCaseSensitiveInformation, output,
                       sizeof(output), &written) == STATUS_SUCCESS);
     Check(written == sizeof(FILE_CASE_SENSITIVE_INFORMATION) &&
           ((PFILE_CASE_SENSITIVE_INFORMATION)output)->Flags == 0);
@@ -1838,7 +2070,7 @@ static void Casefold(void)
 
     Check(f2_inode(&volume.Fs, LINK_SUB, &fcb.Node) == F2_OK);
     Handle();
-    Check(F2QueryFile(&volume, &ccb, &file, FileCaseSensitiveInformation, output,
+    Check(F2QueryFile(&volume, &request, &ccb, &file, FileCaseSensitiveInformation, output,
                       sizeof(output), &written) == STATUS_SUCCESS);
     Check(written == sizeof(FILE_CASE_SENSITIVE_INFORMATION) &&
           ((PFILE_CASE_SENSITIVE_INFORMATION)output)->Flags == FILE_CS_FLAG_CASE_SENSITIVE_DIR);
@@ -1895,9 +2127,9 @@ static void ExtendedAttributes(void)
     Check(EaQuery(0, 0, NULL, 0, 200) == STATUS_ACCESS_DENIED && !written);
     ccb.Access |= FILE_READ_EA;
     /* 19, 17 and 34 bytes, with a 4-byte-aligned size reported for each. */
-    Check(F2QueryFile(&volume, &ccb, &file, FileEaInformation, output, sizeof(output), &written) == STATUS_SUCCESS);
+    Check(F2QueryFile(&volume, &request, &ccb, &file, FileEaInformation, output, sizeof(output), &written) == STATUS_SUCCESS);
     Check(((PFILE_EA_INFORMATION)output)->EaSize == 76);
-    Check(F2QueryFile(&volume, &ccb, &file, FileAllInformation, output, sizeof(output), &written) == STATUS_SUCCESS);
+    Check(F2QueryFile(&volume, &request, &ccb, &file, FileAllInformation, output, sizeof(output), &written) == STATUS_SUCCESS);
     Check(((PFILE_ALL_INFORMATION)output)->EaInformation.EaSize == 76);
     Check(EaQuery(0, 0, NULL, 0, 18) == STATUS_BUFFER_TOO_SMALL && !written && !ccb.EaCursor);
     Check(EaQuery(0, 0, NULL, 0, 19) == STATUS_BUFFER_OVERFLOW && ccb.EaCursor == 1);
@@ -1957,7 +2189,7 @@ static void ExtendedAttributes(void)
     EaError = F2_BAD;
     Check(EaQuery(0, 0, NULL, 0, 100) == STATUS_FILE_CORRUPT_ERROR && !written);
     EaError = F2_IO;
-    Check(F2QueryFile(&volume, &ccb, &file, FileAllInformation, output, sizeof(output), &written) ==
+    Check(F2QueryFile(&volume, &request, &ccb, &file, FileAllInformation, output, sizeof(output), &written) ==
           STATUS_IO_DEVICE_ERROR && !written);
     fcb.Node.kind = F2_DIR;
     fcb.Node.xattr_words = 0;

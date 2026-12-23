@@ -494,13 +494,21 @@ without following symbolic links. Opening a regular file with multiple
 links by ID selects the first reachable name.
 The first query records names and parent directories in an inode index.
 Later queries reuse those entries and resume the walk if more names are
-needed. The driver checks the inode again before opening it. The walk
-stops at 262,144 entries or 128 directory levels including the root.
-The index uses at most 8 MiB of name storage plus the walk state and
-bucket table. When storage runs out, the driver finishes the current
-walk without caching and drops the incomplete index. Both indexes are
-released on media verification and dismount. The first walk of a large
-tree can still delay other volume operations.
+needed. The driver checks the inode again before opening it.
+The index holds up to 32 MiB of names in paged pool, or roughly 500,000
+names of 20 characters. Once it is full, requests for later names walk
+the rest of the tree on their own, every time they are made. There is no
+limit on the number of entries. The walk skips anything below 128
+directory levels including the root. It enters each directory only once,
+so directory loops on a damaged volume cannot keep it running. Both
+indexes are released on media verification and dismount.
+
+A walk gives way to waiting requests about once per millisecond. It has
+its own parser cache, so the two sides do not evict each other's pages.
+Afterwards the driver checks the handle, volume and lock again. An open by
+ID that was still walking fails if the volume has been locked meanwhile.
+Cancelling the request or ending the process stops the walk at the next
+entry. The names found so far stay in the index for the next request.
 If the walk cannot account for all links, the query fails. A short output
 buffer reports the required size and contains only complete records.
 

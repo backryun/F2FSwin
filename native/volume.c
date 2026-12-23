@@ -263,25 +263,13 @@ static F2_READER *ClaimReader(F2_VCB *v)
         reader->Volume = v;
         reader->CanGrow = i < F2_LARGE_READERS;
         reader->Io.BounceBlocks = F2_DEFAULT_READ_BLOCKS;
-        /* Only the immutable recovery arrays are borrowed. Never use the
-         * mount's scratch, decoded data, hash provider or workspace. */
         F2_VOLUME *fs = &reader->Fs;
-        *fs = v->Fs;
+        F2CopyParser(fs, &v->Fs, reader->Pages);
         fs->context = reader;
         fs->read_block = PrivateBlock;
         fs->read_blocks = PrivateBlocks;
         fs->read_runs = reader->CanGrow ? PrivateRuns : NULL;
         fs->read_buffer = reader->Io.Bounce;
-        fs->scratch = reader->Pages;
-        fs->scratch_valid = 0;
-        fs->mapped_nodes = 0;
-        fs->last_data = 0;
-        fs->summary_next = 0;
-        fs->decoded = NULL;
-        fs->previous = NULL;
-        fs->reserve = NULL;
-        fs->decode_zstd = NULL;
-        fs->hash = NULL;
         v->Readers[i] = reader;
         return reader;
     }
@@ -735,6 +723,29 @@ NTSTATUS F2Verify(F2_VCB *v, PVPB vpb)
     ExFreePoolWithTag(check, F2_TAG);
     if (status == STATUS_WRONG_VOLUME) F2Detach(v);
     return status;
+}
+
+NTSTATUS F2YieldGate(F2_VCB *v, const F2_CCB *c, PIRP irp, ULONGLONG *since, BOOLEAN *released)
+{
+    *released = FALSE;
+    /* Ending a process does not cancel an IRP that its thread is still
+     * working on in this driver. */
+    if (irp->Cancel || PsIsThreadTerminating(PsGetCurrentThread())) return STATUS_CANCELLED;
+    ULONG64 counter;
+    if (!*since) *since = KeQueryInterruptTimePrecise(&counter);
+    if (!ExGetExclusiveWaiterCount(&v->Gate) ||
+        KeQueryInterruptTimePrecise(&counter) - *since < F2_GATE_SLICE) return STATUS_SUCCESS;
+    *released = TRUE;
+    ExReleaseResourceLite(&v->Gate);
+    ExAcquireResourceExclusiveLite(&v->Gate, TRUE);
+    *since = KeQueryInterruptTimePrecise(&counter);
+    if (v->Dismounted || v->DismountPending || v->Removing) return STATUS_VOLUME_DISMOUNTED;
+    /* FileObjects does not count a pending CREATE. Never let one finish on
+     * a volume that was locked, or is about to be, in the meantime. */
+    if (v->LockOwner || v->Purging) return STATUS_ACCESS_DENIED;
+    if (c->Cleaned) return STATUS_FILE_CLOSED;
+    if (irp->Cancel) return STATUS_CANCELLED;
+    return FlagOn(v->Vpb->RealDevice->Flags, DO_VERIFY_VOLUME) ? F2Verify(v, v->Vpb) : STATUS_SUCCESS;
 }
 
 VOID F2Unlock(F2_VCB *v)

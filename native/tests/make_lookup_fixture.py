@@ -100,6 +100,55 @@ echo LOOKUP-VERIFIED
 $bb poweroff -f
 """
 
+# 64 trees of 512 directories with 20 names each. Only the first tree has
+# file inodes of its own, the others are hard links to them. The last
+# directory is reached at the end of a walk from the root.
+WRITE_WALK = r"""
+/usr/sbin/mkfs.f2fs -f -t 0 -l F2FS-WALK -O extra_attr,inode_checksum,sb_checksum /dev/vda
+$bb mount -t f2fs -o rw,inline_data,inline_dentry /dev/vda /mnt/f2fs
+cd /mnt/f2fs
+echo shared > shared.bin
+$bb mkdir base
+i=10000
+while test "$i" -lt 20240; do
+    dir=base/part-$((1000+(i-10000)/20))
+    test "$((i%20))" -ne 0 || $bb mkdir "$dir"
+    echo "$i" >"$dir/document-$i.txt"
+    i=$((i+1))
+done
+copy=101
+while test "$copy" -lt 164; do
+    $bb cp -al base "copy-$copy"
+    copy=$((copy+1))
+done
+$bb mkdir last
+$bb ln shared.bin last/alias.bin
+echo only > last/only.txt
+cd /
+$bb umount /mnt/f2fs
+$bb sync
+echo LOOKUP-WRITTEN
+$bb poweroff -f
+"""
+VERIFY_WALK = r"""
+$bb mount -t f2fs -o ro,norecovery /dev/vda /mnt/f2fs
+cd /mnt/f2fs
+test "$($bb find . -mindepth 1 | $bb wc -l)" -eq 688196
+test "$($bb find . -type d | $bb wc -l)" -eq 32834
+test "$($bb find . -name 'document-*.txt' -links 64 | $bb wc -l)" -eq 655360
+test "$($bb stat -c '%h %i' shared.bin)" = "2 $($bb stat -c '%i' last/alias.bin)"
+for i in 10000 14321 20239; do
+    name=part-$((1000+(i-10000)/20))/document-$i.txt
+    test "$($bb cat "base/$name")" = "$i"
+    test "$($bb stat -c '%i' "base/$name")" = "$($bb stat -c '%i' "copy-163/$name")"
+done
+$bb stat -c 'name=%n size=%s inode=%i links=%h' shared.bin last/only.txt base/part-1000/document-10000.txt
+cd /
+$bb umount /mnt/f2fs
+echo LOOKUP-VERIFIED
+$bb poweroff -f
+"""
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -109,9 +158,10 @@ def main():
     cases = parser.add_mutually_exclusive_group()
     cases.add_argument("--many", action="store_true", help="Build the optional 24,580-entry benchmark image.")
     cases.add_argument("--small", action="store_true", help="Build 4,096 small files for the NTFS copy test.")
+    cases.add_argument("--walk", action="store_true", help="Build 688,196 names for the volume walk tests.")
     args = parser.parse_args()
     count = 24576 if args.many else 8192
-    length = 2 * IMAGE_BYTES if args.many else IMAGE_BYTES
+    length = 2 * IMAGE_BYTES if args.many or args.walk else IMAGE_BYTES
     stem = "many-7.3.8" if args.many else STEM
     setup = SETUP.replace("262144", str(length // 512))
     write = WRITE.replace("@END@", str(10000 + count))
@@ -129,15 +179,19 @@ def main():
         inputs, manifest = small_files()
         checks["small.sha256"] = (stat.S_IFREG | 0o644, manifest)
         (work / "small.sha256").write_bytes(manifest)
+    if args.walk:
+        stem, write, verify = "walk-7.3.8", WRITE_WALK, VERIFY_WALK
+    timeout = 1800 if args.walk else 180
     initramfs(work / "write.gz", files | tool_files(args.tools.resolve(strict=True)) | inputs, setup + write)
     initramfs(work / "verify.gz", files | checks, setup + verify)
     image = work / f"{stem}.img"
     with image.open("xb") as output:
         output.truncate(length)
-    run_vm(runtime, work, image.name, "write.gz", work / "write.log", "LOOKUP-WRITTEN")
+    run_vm(runtime, work, image.name, "write.gz", work / "write.log", "LOOKUP-WRITTEN", timeout=timeout)
     with image.open("rb") as f:
         digest = hashlib.file_digest(f, "sha256").hexdigest()
-    run_vm(runtime, work, image.name, "verify.gz", work / "verify.log", "LOOKUP-VERIFIED", read_only=True)
+    run_vm(runtime, work, image.name, "verify.gz", work / "verify.log", "LOOKUP-VERIFIED",
+           read_only=True, timeout=timeout)
     with image.open("rb") as f:
         if hashlib.file_digest(f, "sha256").hexdigest() != digest:
             raise ValueError("Read-only verification changed the image")
@@ -145,10 +199,12 @@ def main():
     with image.open("rb") as source, archive.open("xb") as output:
         with gzip.GzipFile(filename="", mode="wb", fileobj=output, mtime=0) as stream:
             shutil.copyfileobj(source, stream)
-    if args.many or args.small:
+    if args.many or args.small or args.walk:
         (work / f"{stem}.sha256").write_text(digest + "\n", encoding="ascii")
     if args.small:
         print("PASS Linux 7.3.8, 4,096 small files verified against SHA-256")
+    elif args.walk:
+        print("PASS Linux 7.3.8, 688,196 names, 32,834 directories and files with 64 links")
     else:
         print(f"PASS Linux 7.3.8, {count:,} numbered files, case variants, Unicode and three hard links")
     print(digest, image.name)

@@ -265,7 +265,7 @@ StandardInfo(FILE_STANDARD_INFORMATION *info, const F2_CCB *ccb, const F2_NODE *
 }
 
 NTSTATUS
-F2QueryFile(F2_VCB *v, F2_CCB *ccb, PFILE_OBJECT file, FILE_INFORMATION_CLASS type,
+F2QueryFile(F2_VCB *v, PIRP irp, F2_CCB *ccb, PFILE_OBJECT file, FILE_INFORMATION_CLASS type,
             PVOID buffer, ULONG size, PULONG_PTR written)
 {
     static const UNICODE_STRING dataStream = RTL_CONSTANT_STRING(L"::$DATA");
@@ -356,7 +356,7 @@ F2QueryFile(F2_VCB *v, F2_CCB *ccb, PFILE_OBJECT file, FILE_INFORMATION_CLASS ty
     case FileHardLinkInformation:
     case FileHardLinkFullIdInformation:
         if (ccb->Volume) return STATUS_INVALID_PARAMETER;
-        return F2QueryLinks(v, ccb, type == FileHardLinkFullIdInformation, buffer, size, written);
+        return F2QueryLinks(v, irp, ccb, type == FileHardLinkFullIdInformation, buffer, size, written);
     case FileNameInformation:
     case FileNormalizedNameInformation: {
         F2_TAIL(FILE_NAME_INFORMATION, out, FileName);

@@ -32,6 +32,7 @@ param(
     [Parameter(ParameterSetName='Lookup')][switch]$Lookup,
     [Parameter(ParameterSetName='Names')][switch]$Names,
     [Parameter(ParameterSetName='Many')][switch]$Many,
+    [Parameter(ParameterSetName='Walk')][switch]$Walk,
     [Parameter(ParameterSetName='Small')][switch]$Small,
     [Parameter(ParameterSetName='LargeNat')][switch]$LargeNat,
     [Parameter(ParameterSetName='Sectors')][ValidateRange(1,6)][int]$SectorCase,
@@ -301,6 +302,12 @@ if ($Bulk) {
     $diskId = [guid]'6245aab3-26d7-4ce4-986a-d710243f0875'
     $partId = [guid]'ddef4d0c-954c-42ac-8f59-69a70a3241f0'
     $writeProbe = 'small\item-0000.bin'
+} elseif ($Walk) {
+    $diskId = [guid]'2853ae00-e39a-4750-acc5-6d0be5dd4cb9'
+    $partId = [guid]'eee6c663-a387-4ef4-8263-161ae7415c92'
+    $diskBytes = 270950400L
+    $partitionBytes = 256MB
+    $writeProbe = 'shared.bin'
 } elseif ($Many) {
     $diskId = [guid]'2621854e-4b38-41ab-a851-0b26de98de26'
     $partId = [guid]'ed6208b6-8e87-4448-a511-bb507dc66de2'

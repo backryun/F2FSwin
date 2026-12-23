@@ -184,7 +184,7 @@ PSECTION_OBJECT_POINTERS F2ReleaseFile(F2_VCB *v, PFILE_OBJECT file, PEPROCESS p
     return NULL;
 }
 
-NTSTATUS F2Open(F2_VCB *v, PIO_STACK_LOCATION sp)
+NTSTATUS F2Open(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp)
 {
     PFILE_OBJECT file = sp->FileObject;
     ULONG opt = sp->Parameters.Create.Options;
@@ -206,7 +206,7 @@ NTSTATUS F2Open(F2_VCB *v, PIO_STACK_LOCATION sp)
     F2_CCB *c = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*c), F2_TAG);
     if (!c) return STATUS_INSUFFICIENT_RESOURCES;
     F2_NODE node;
-    NTSTATUS status = F2Resolve(v, sp, c, &node);
+    NTSTATUS status = F2Resolve(v, irp, sp, c, &node);
     if (status == STATUS_OBJECT_NAME_NOT_FOUND && disposition == FILE_OPEN_IF)
         status = STATUS_MEDIA_WRITE_PROTECTED;
     if (NT_SUCCESS(status) && (node.kind == F2_DIR || c->LinkDirectory) && FlagOn(opt, FILE_NON_DIRECTORY_FILE))
