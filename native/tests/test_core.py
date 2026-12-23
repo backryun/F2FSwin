@@ -881,6 +881,26 @@ def test_batched_reads(dll, data, node, first_pointer):
         flag.value = 0
         fragment.cancel = False
         assert volume.read(node, 0, len(expected)) == (OK, expected)
+        for pages_in_read in (1, 2, 3, 4, 8):
+            size = pages_in_read * BLOCK_SIZE
+            groups.clear()
+            fragment.payload.clear()
+            assert volume.read(node, 0, size) == (OK, expected[:size])
+            runs = [(first + i, 1) for i in sorted(order[:pages_in_read])]
+            assert sorted(fragment.payload) == runs
+            assert groups == ([runs] if pages_in_read > 1 else [])
+        for failure in (NO_MEMORY, IO, CANCELLED):
+            groups.clear()
+            fail_at = 1
+            result = volume.read(node, 0, 2 * BLOCK_SIZE)
+            assert len(groups) == 1
+            assert result == ((OK, expected[:2 * BLOCK_SIZE]) if failure == NO_MEMORY else (failure, b""))
+        fail_at = 0
+        groups.clear()
+        assert volume.read(node, 1, 2 * BLOCK_SIZE) == (OK, expected[1:1 + 2 * BLOCK_SIZE])
+        assert not groups
+        assert volume.read(node, 1, 3 * BLOCK_SIZE - 1) == (OK, expected[1:3 * BLOCK_SIZE])
+        assert groups == [[(first + i, 1) for i in sorted(order[1:3])]]
     groups.clear()
     fragment.flip(summary_entry(pages[order[-1]]) + 4)
     with opened(dll, fragment) as volume:

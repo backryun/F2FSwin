@@ -591,13 +591,16 @@ reordering it copies pages from the reader's existing transfer buffer
 to their file offsets before issuing the next read. The window contains
 at most 256 whole 4 KiB blocks and stops at a hole, the transfer limit
 or the end of the request. It never reads across an unrequested gap.
-This path requires at least four full blocks available in the window.
+Readers that can submit disjoint runs can start with two full blocks.
+Serial readers require four full blocks before considering reordering.
 Compressed files, fs-verity, replay and orphan records use their existing
 read paths.
 
-For files at least 128 KiB long, ordinary reads of 64 KiB or more can
-run while another thread lists a directory or reads another file on
-the same volume. For shorter files the request threshold is 128 KiB. At
+On 4 KiB volumes without replay or orphan records, an ordinary read
+covering two full blocks of a file at least 128 KiB long can run while
+another thread lists a directory or reads another file on the same
+volume. Other volumes use a 64 KiB request threshold for these files.
+For shorter files the request threshold is 128 KiB. At
 `PASSIVE_LEVEL` the driver claims one of eight private readers under
 the volume lock and releases the lock for the block reads. Each reader
 has its own inode snapshot, parser cache, I/O status and transfer buffer.

@@ -2285,7 +2285,9 @@ int f2_read_listed(F2_VOLUME *v, const F2_NODE *node, uint64_t offset, uint8_t *
                     break;
                 ++count;
             }
-            if (count < limit && next && limit >= 4 && v->read_buffer &&
+            /* A private reader can overlap even two disjoint pages. Keep
+             * the serial reorder threshold for readers without a queue. */
+            if (count < limit && next && (limit >= 4 || v->read_runs) && v->read_buffer &&
                 v->block_size == F2_BLOCK && !direct && !node->cluster_pages &&
                 !node->compression && !v->recovery.count && !v->recovery.orphan_count) {
                 status = read_fragments(v, node, inode_version, cached, page, block,

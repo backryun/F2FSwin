@@ -348,10 +348,14 @@ NTSTATUS F2ScanAllocation(F2_VCB *v, const F2_NODE *node, uint64_t offset, uint6
 BOOLEAN F2TryPrivateRead(F2_VCB *v, const F2_NODE *node, uint64_t offset, PUCHAR out,
                          uint32_t length, uint32_t *done, PIRP irp, NTSTATUS *status)
 {
-    /* A 64 KiB read can require sixteen independent transfers. Keep small
-     * files on the shared path when the caller uses a small buffer. */
-    const ULONG minimum = node->size >= F2_DEFAULT_READ_BLOCKS * F2_BLOCK ?
-                          64u * 1024u : F2_DEFAULT_READ_BLOCKS * F2_BLOCK;
+    /* On 4 KiB volumes, a pair of full blocks already benefits from
+     * concurrent dispatch. Keep short files on the shared path. */
+    ULONG minimum = F2_DEFAULT_READ_BLOCKS * F2_BLOCK;
+    if (node->size >= minimum) {
+        minimum = 64u * 1024u;
+        if (v->Fs.block_size == F2_BLOCK && !v->Fs.recovery.count && !v->Fs.recovery.orphan_count)
+            minimum = 2u * F2_BLOCK + (ULONG)((0u - offset) & (F2_BLOCK - 1));
+    }
     if (node->inline_data || node->verity || node->compression || node->cluster_pages ||
         node->unsupported || length < minimum || FlagOn(irp->Flags, IRP_PAGING_IO)) return FALSE;
     F2_READER *reader = BeginPrivateRead(v, node);
