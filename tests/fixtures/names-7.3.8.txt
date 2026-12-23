@@ -1,0 +1,40 @@
+SPDX-License-Identifier: GPL-3.0-only
+
+names-7.3.8.img.gz
+
+Linux 7.3.8-0-virt created this synthetic 128 MiB image in a disposable
+QEMU guest. The volume label is F2FS-NAMES. It has 4 KiB filesystem
+blocks, inode and superblock checksums, inline data and Unicode 12.1
+casefold support. A second boot mounted it read-only with norecovery,
+compared every file and link target, and counted the entries of each
+directory. The image hash did not change.
+
+  odd (inode 4, inline entries)
+      29 files and the directory "sub:dir.", which holds "in?ner". The
+      names contain characters that Windows forbids, control characters,
+      a final dot or space, DOS device names, EUC-KR bytes, a truncated
+      UTF-8 sequence, U+F03A itself and 255 colons.
+  many (inode 5, hashed blocks)
+      "2026-12-23 12:N.log" for N from 0 through 1999, and "hard?link",
+      a second name for "odd/12:30:00.log".
+  folded (inode 6, hashed blocks, casefold)
+      "Straße 12:N?.log" for N from 0 through 599, and four more names.
+      Linux opened each numbered file as "STRASSE 12:N?.LOG".
+  to-colon, to-dir, back:link and win-path
+      Symbolic links to "odd/12:30:00.log", "odd/sub:dir./",
+      "/odd/sub:dir./in?ner" and "C:\Windows\win.ini".
+
+Files in odd and the four other files in folded hold their own name and
+a newline. "in?ner" holds "inner" and each numbered file holds N, both
+followed by a newline. make_name_fixture.py lists every name.
+
+Reproduce with native/tests/make_name_fixture.py using the same
+--runtime and --tools as make_link_fixture.py and a new --workdir.
+Alpine no longer serves the 7.3.8 kernel package. This image used the
+vmlinuz-virt with the SHA-256 recorded in links-7.3.8.txt and modules
+from an initramfs saved by an earlier fixture run. A new filesystem UUID
+and timestamps change the image digest on each run.
+
+SHA-256 of the published image
+5ae15085883ea088683fe4672d9b9b9d7aebe963efe7b16488a3f5e074b22758  names-7.3.8.img
+644e35074d1867fed32514825d62f66cb2f7bbbc375a11305e913b7bec10bdf2  names-7.3.8.img.gz

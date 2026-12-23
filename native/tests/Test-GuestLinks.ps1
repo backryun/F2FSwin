@@ -365,12 +365,12 @@ namespace F2FSwinTests
             uint missing = RtlNtStatusToDosError(unchecked((int)0xC0000034));
             uint pathMissing = RtlNtStatusToDosError(unchecked((int)0xC000003A));
             uint denied = RtlNtStatusToDosError(unchecked((int)0xC0000022));
-            uint badName = RtlNtStatusToDosError(unchecked((int)0xC0000033));
             uint loop = RtlNtStatusToDosError(unchecked((int)0xC0000280));
             Rejected(root + "dangling", ReadAccess, missing, pathMissing);
             Rejected(root + "badcase", ReadAccess, missing, pathMissing);
             Rejected(root + "escape", ReadAccess, denied);
-            Rejected(root + "winpath", ReadAccess, badName);
+            // C:\outside is one Linux name, not a Windows path.
+            Rejected(root + "winpath", ReadAccess, missing);
             Rejected(root + "loop1", ReadAccess, loop);
             Rejected(root + "loop2", ReadAccess, loop);
 

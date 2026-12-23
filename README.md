@@ -69,8 +69,10 @@ bytes after decompression. Use a trusted image. The driver cannot
 authenticate the source of the root hash. Files with built-in signatures
 and encrypted files remain unsupported.
 
-Directory listings may omit names that
-Windows cannot represent. The [F2FS feature table](docs/linux-7.3.8/features.md)
+Linux allows characters such as `:` and `?` in file names. F2FSwin shows
+them as [substitute characters](native/README.md#names-that-windows-cannot-use)
+so that Windows programs can list, open and copy these files. The
+[F2FS feature table](docs/linux-7.3.8/features.md)
 documents how the driver handles individual flags (in Korean).
 
 ## Build

@@ -38,6 +38,37 @@ ReservedName(PCWCH name, ULONG chars)
     return FALSE;
 }
 
+static BOOLEAN Forbidden(ULONG c)
+{
+    return c < 0x20 || c == L'\\' || c == L':' || c == L'<' || c == L'>' ||
+           c == L'"' || c == L'|' || c == L'?' || c == L'*';
+}
+
+/* Represent each byte Windows cannot show as U+F000 plus its value. This
+ * covers forbidden characters, invalid UTF-8 and any substitutes already
+ * on disk, so two different names never look alike. The result has at most
+ * one WCHAR per input byte. */
+static ULONG Substitute(const F2_ENTRY *entry, PWCHAR out)
+{
+    ULONG chars = 0;
+    for (ULONG i = 0; i < entry->length;) {
+        uint32_t cp = 0;
+        ULONG n = f2_decode_utf8(entry->name + i, entry->length - i, &cp);
+        if (!n || Forbidden(cp) || F2_IS_SUBSTITUTE(cp)) {
+            ULONG end = i + (n ? n : 1);
+            while (i < end) out[chars++] = (WCHAR)(F2_NAME_SUBSTITUTE + entry->name[i++]);
+            continue;
+        }
+        if (cp >= 0x10000) {
+            out[chars++] = (WCHAR)(0xD800 + ((cp - 0x10000) >> 10));
+            cp = 0xDC00 + ((cp - 0x10000) & 0x3FF);
+        }
+        out[chars++] = (WCHAR)cp;
+        i += n;
+    }
+    return chars;
+}
+
 NTSTATUS
 F2DecodeName(const F2_ENTRY *entry, UNICODE_STRING *name)
 {
@@ -45,28 +76,52 @@ F2DecodeName(const F2_ENTRY *entry, UNICODE_STRING *name)
     ULONG chars;
 
     name->Length = 0;
-    if (entry->length == 0 || entry->length > F2_NAME_MAX || name->Buffer == NULL)
+    if (entry->length == 0 || entry->length > F2_NAME_MAX || name->Buffer == NULL ||
+        name->MaximumLength < F2_NAME_MAX * sizeof(WCHAR))
         return STATUS_OBJECT_NAME_INVALID;
+    /* The parser returns none of these. They are not names on Linux either. */
+    if ((entry->length == 1 && entry->name[0] == '.') ||
+        (entry->length == 2 && entry->name[0] == '.' && entry->name[1] == '.'))
+        return STATUS_OBJECT_NAME_INVALID;
+    for (ULONG i = 0; i < entry->length; ++i)
+        if (!entry->name[i] || entry->name[i] == '/') return STATUS_OBJECT_NAME_INVALID;
 
     /* STATUS_SOME_NOT_MAPPED is success by NT_SUCCESS but substitutes U+FFFD. */
-    if (RtlUTF8ToUnicodeN(name->Buffer, name->MaximumLength, &bytes,
-                          (PCCH)entry->name, entry->length) != STATUS_SUCCESS ||
-        bytes == 0 || bytes > F2_NAME_MAX * sizeof(WCHAR))
-        return STATUS_OBJECT_NAME_INVALID;
-
+    BOOLEAN plain = RtlUTF8ToUnicodeN(name->Buffer, name->MaximumLength, &bytes,
+                                      (PCCH)entry->name, entry->length) == STATUS_SUCCESS;
     chars = bytes / sizeof(WCHAR);
-    for (ULONG i = 0; i < chars; ++i) {
-        WCHAR c = name->Buffer[i];
-        if (c < 0x20 || c == L'/' || c == L'\\' || c == L':' || c == L'<' ||
-            c == L'>' || c == L'"' || c == L'|' || c == L'?' || c == L'*')
-            return STATUS_OBJECT_NAME_INVALID;
-    }
-    if (name->Buffer[chars - 1] == L'.' || name->Buffer[chars - 1] == L' ' ||
-        ReservedName(name->Buffer, chars))
-        return STATUS_OBJECT_NAME_INVALID;
+    for (ULONG i = 0; plain && i < chars; ++i)
+        plain = !Forbidden(name->Buffer[i]) && !F2_IS_SUBSTITUTE(name->Buffer[i]);
+    if (!plain) chars = Substitute(entry, name->Buffer);
 
-    name->Length = (USHORT)bytes;
+    /* Win32 strips a final dot or space. The third character of a device
+     * name is always an ASCII letter. Replacing it is enough. */
+    if (name->Buffer[chars - 1] == L'.' || name->Buffer[chars - 1] == L' ')
+        name->Buffer[chars - 1] += F2_NAME_SUBSTITUTE;
+    if (ReservedName(name->Buffer, chars))
+        name->Buffer[2] += F2_NAME_SUBSTITUTE;
+
+    name->Length = (USHORT)(chars * sizeof(WCHAR));
     return STATUS_SUCCESS;
+}
+
+ULONG F2EncodeName(PCUNICODE_STRING name, PUCHAR raw)
+{
+    ULONG units = name->Length / sizeof(WCHAR), used = 0;
+    for (ULONG i = 0; i < units;) {
+        if (F2_IS_SUBSTITUTE(name->Buffer[i])) {
+            if (used == F2_NAME_MAX) return 0;
+            raw[used++] = (UCHAR)name->Buffer[i++];
+            continue;
+        }
+        ULONG start = i, bytes = 0;
+        while (i < units && !F2_IS_SUBSTITUTE(name->Buffer[i])) ++i;
+        if (used == F2_NAME_MAX ||
+            RtlUnicodeToUTF8N((PCHAR)raw + used, F2_NAME_MAX - used, &bytes, name->Buffer + start,
+                              (i - start) * sizeof(WCHAR)) != STATUS_SUCCESS) return 0;
+        used += bytes;
+    }
+    return used;
 }
 
 static LARGE_INTEGER

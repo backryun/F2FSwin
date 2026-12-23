@@ -143,7 +143,14 @@ PSECTION_OBJECT_POINTERS F2ReleaseFile(F2_VCB *v, PFILE_OBJECT file, PEPROCESS p
 VOID F2DropLocks(F2_VCB *v);
 VOID F2PurgeIdleStreams(F2_VCB *v, ULONG allowedOpens);
 VOID F2Unlock(F2_VCB *v);
-NTSTATUS F2DecodeName(const F2_ENTRY *entry, UNICODE_STRING *name); /* caller supplies buffer */
+/* The caller supplies room for F2_NAME_MAX characters. Names that Windows
+ * cannot use contain substitutes, which F2EncodeName turns back into the
+ * bytes on disk. It writes up to F2_NAME_MAX bytes and returns zero if the
+ * name does not fit or is not valid UTF-16. */
+#define F2_NAME_SUBSTITUTE 0xF000u
+#define F2_IS_SUBSTITUTE(c) ((c) > F2_NAME_SUBSTITUTE && (c) <= F2_NAME_SUBSTITUTE + 0xFFu)
+NTSTATUS F2DecodeName(const F2_ENTRY *entry, UNICODE_STRING *name);
+ULONG F2EncodeName(PCUNICODE_STRING name, PUCHAR raw);
 NTSTATUS F2EaSize(F2_VCB *v, const F2_NODE *node, PULONG size);
 NTSTATUS F2QueryEa(F2_VCB *v, F2_CCB *ccb, UCHAR flags, ULONG index,
                    PFILE_GET_EA_INFORMATION list, ULONG listSize, PVOID buffer, ULONG size, PULONG_PTR written);

@@ -620,6 +620,16 @@ LOOKUP = DiskLayout(
     UUID("54069119-ade2-49dd-9130-0034773b0176"),
     GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
 )
+NAMES = DiskLayout(
+    "names-7.3.8",
+    Fixture(FIXTURES / "names-7.3.8.img.gz",
+            "5ae15085883ea088683fe4672d9b9b9d7aebe963efe7b16488a3f5e074b22758",
+            "F2FS Names"),
+    UUID("8f8d4628-57cc-45a2-a343-6c18ac4cf212"),
+    UUID("3dd445dd-314e-490b-84b4-c64f13c9a917"),
+    UUID("c184ba37-aae5-40c4-bd03-482c018f4967"),
+    GPT_READ_ONLY | GPT_NO_DRIVE_LETTER,
+)
 LINKS_READ_ONLY = DiskLayout(
     "links-7.3.8",
     Fixture(FIXTURES / "links-7.3.8.img.gz",
@@ -1021,6 +1031,8 @@ def main():
                          help="Create a separate disk with a conflicting recovery block claim.")
     options.add_argument("--lookup", dest="layout", action="store_const", const=LOOKUP,
                          help="Create a large Linux 7.3.8 directory with three aliases.")
+    options.add_argument("--names", dest="layout", action="store_const", const=NAMES,
+                         help="Create a Linux 7.3.8 disk with names that Windows cannot represent.")
     options.add_argument("--many", type=Path, metavar="WORKDIR",
                          help="Pack the optional large directory from make_lookup_fixture.py --many.")
     options.add_argument("--small", type=Path, metavar="WORKDIR",

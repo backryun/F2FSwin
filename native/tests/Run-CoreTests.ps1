@@ -47,6 +47,7 @@ $tests = @(
     'test_combined.py'
     'test_links.py'
     'test_lookup.py'
+    'test_names.py'
     'test_inode_batch.py'
     'test_casefold.py'
     'test_xattr.py'

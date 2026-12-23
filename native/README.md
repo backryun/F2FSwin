@@ -408,6 +408,26 @@ under Windows case comparison. It rejects an ambiguous request such as
 Windows requests use exact spelling. Wildcard expressions keep Windows
 matching semantics. Encrypted directories remain unsupported.
 
+### Names that Windows cannot use
+
+The driver replaces each byte that Windows cannot accept with the
+character U+F000 plus the value of that byte. For example, `:` becomes
+U+F03A. WSL uses the same character when it stores a colon on a Windows
+drive. Explorer usually shows a blank because most fonts have no glyph
+for these characters. The driver replaces
+
+* the characters `\ : < > " | ? *` and U+0001 through U+001F
+* a dot or space at the end of a name, which Win32 would strip
+* the third letter of a device name, such as the `n` in `con.txt`
+* every byte of an invalid UTF-8 sequence, such as a name stored in CP949
+* every byte of a character that is already in the range U+F001 to U+F0FF
+
+The last rule keeps `a:b` distinct from a Linux name that already contains
+U+F03A. A name never exceeds 255 UTF-16 units. Programs can pass a listed
+name back to the driver, which converts it to the original bytes before a
+hash lookup or Unicode comparison. A copy on NTFS keeps the substitutes.
+The driver treats `:` itself in a requested path as stream syntax.
+
 ## Default data stream
 
 Windows can enumerate and reopen the [unnamed data stream](https://learn.microsoft.com/en-us/windows/win32/fileio/file-streams)
@@ -488,8 +508,10 @@ The driver reads symbolic links stored inline or in one data block. It
 resolves each target from the containing directory or, for an absolute
 target, the mounted F2FS root. Each component uses exact UTF-8 spelling
 in ordinary directories and Unicode lookup in `+F` directories.
-The driver rejects paths that climb above the root, Windows drive and UNC
-paths, and chains that require more than 40 links per open.
+The driver rejects paths that climb above the root, targets that start
+with `//`, and chains that require more than 40 links per open. A target
+such as `C:\Windows` is a single Linux name. It can only match an entry
+with that name on the same volume.
 
 Directory listings mark symbolic links as reparse points. Open the link
 itself with `FILE_OPEN_REPARSE_POINT`. For a resolved link,

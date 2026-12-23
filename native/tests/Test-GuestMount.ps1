@@ -30,6 +30,7 @@ param(
     [Parameter(ParameterSetName='ReplayConflict')][switch]$ReplayConflict,
     [Parameter(ParameterSetName='Links')][switch]$Links,
     [Parameter(ParameterSetName='Lookup')][switch]$Lookup,
+    [Parameter(ParameterSetName='Names')][switch]$Names,
     [Parameter(ParameterSetName='Many')][switch]$Many,
     [Parameter(ParameterSetName='Small')][switch]$Small,
     [Parameter(ParameterSetName='LargeNat')][switch]$LargeNat,
@@ -322,6 +323,10 @@ if ($Bulk) {
     $diskId = [guid]'6a0f6cea-7917-41bc-b2b6-6db3f67afb96'
     $partId = [guid]'e68bec5e-e86e-42c1-b17a-fbfd031aee0e'
     $writeProbe = 'hello.txt'
+} elseif ($Names) {
+    $diskId = [guid]'8f8d4628-57cc-45a2-a343-6c18ac4cf212'
+    $partId = [guid]'3dd445dd-314e-490b-84b4-c64f13c9a917'
+    $writeProbe = 'odd\plain.txt'
 } elseif ($InodeErrors) {
     $diskId = [guid]'4e8812ac-e566-4927-97f9-c684e1d0c188'
     $partId = [guid]'56b9f907-0d30-470f-b252-eca50da3d985'

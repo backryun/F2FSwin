@@ -2,6 +2,21 @@
 
 시험 결과의 SHA-256과 수치는 각 절에 명시된 당시 빌드를 기준으로 한다.
 
+## Windows에서 쓸 수 없는 이름 · 2026년 12월 23일
+
+`c8911a6`까지의 드라이버는 `:`나 `?`가 들어간 이름을 목록에서 뺐고, 폴더를 복사해도 빠진 파일을 알리지 않았다. 이제 [대체 문자](../README.md#names-that-windows-cannot-use)로 바꿔 보여 준다. 서명 전 `f2fswin.sys`의 SHA-256은 `16e19a014d152144ef7eceec1ada22fa820fbcb29743e089df351dc22d28a47f`이다. Windows 11 게스트에서 Driver Verifier 표준 검사와 함께 시험했다.
+
+[New-TestDisk.py](New-TestDisk.py)의 `--names`로 [Linux 7.3.8 표본](../../tests/fixtures/names-7.3.8.txt)을 연결하고 [Test-GuestNames.ps1](Test-GuestNames.ps1)을 실행했다.
+
+* 이름 30개가 모두 목록에 나왔고, 파일 29개와 하위 폴더 안의 파일 내용이 일치했다. 금지 문자, 제어 문자, 끝의 점과 공백, 장치 이름, 잘못된 UTF-8, 255자 이름을 포함한다.
+* 2,001개 항목이 있는 일반 디렉터리에서 2,000개, 604개 항목이 있는 `+F` 디렉터리에서 철자를 바꾼 600개를 열어 읽었다.
+* 심볼릭 링크 대상, 하드 링크 이름, 파일 ID로 다시 연 경로도 같은 대체 문자를 사용했다. 대상이 `C:\Windows\win.ini`인 링크는 게스트의 파일을 열지 않고 Win32 오류 2를 반환했다.
+* `robocopy`로 NTFS에 복사한 이름 28개와 내용이 일치했다. NTFS에서 같은 이름이 되는 `Case:a`와 `case:A`는 제외했다. 탐색기의 복사 기능으로 옮긴 `+F` 디렉터리의 파일 604개도 이름과 SHA-256이 일치했다.
+
+[Test-GuestLookup.ps1](Test-GuestLookup.ps1), [Test-GuestCasefold.ps1](Test-GuestCasefold.ps1), [Test-GuestLinks.ps1](Test-GuestLinks.ps1), [Test-GuestInodeErrors.ps1](Test-GuestInodeErrors.ps1)도 통과했다. 링크 표본의 `winpath`는 대상 `C:\outside`가 볼륨 안의 이름 하나로 처리되므로 오류가 123에서 2로 바뀌었다. 데이터 읽기 경로는 바꾸지 않아 대용량 읽기와 캐시 시험은 다시 실행하지 않았다.
+
+이번 부팅에서 시스템 이벤트 41·1001·6008과 스토리지 이벤트 7·11·15·51·129·153은 0건이었다. VHD 5개는 쓰기 0건이었고 분리 후 SHA-256이 원본과 일치했다.
+
 ## 손상된 inode가 있는 목록과 Fast I/O 테이블 · 2026년 12월 23일
 
 `b3cf3b7`에 두 가지 수정을 적용한 드라이버를 Windows 11 게스트에서 Driver Verifier 표준 검사와 함께 시험했다. [New-TestDisk.py](New-TestDisk.py)의 `--inode-errors`는 기본 표본에서 `crowded\entry-120.txt`와 `folder`의 링크 수를 0으로 바꾼다. 디렉터리 항목은 그대로 둔다.

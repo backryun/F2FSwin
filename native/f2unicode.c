@@ -142,27 +142,34 @@ int f2_fold_name(const uint16_t *name, uint32_t units, uint8_t *out)
     return finish(&key);
 }
 
+uint32_t f2_decode_utf8(const uint8_t *text, uint32_t bytes, uint32_t *cp)
+{
+    if (!bytes) return 0;
+    uint32_t c = text[0], n = 1;
+    if (c >= 0x80) {
+        if (c < 0xc2 || c > 0xf4) return 0;
+        n = c < 0xe0 ? 2u : c < 0xf0 ? 3u : 4u;
+        if (bytes < n) return 0;
+        c &= 0x7fu >> n;
+        for (uint32_t i = 1; i < n; ++i) {
+            if ((text[i] & 0xc0) != 0x80) return 0;
+            c = (c << 6) | (text[i] & 63u);
+        }
+        if (width(c) != n || (c >= 0xd800 && c <= 0xdfff) || c > 0x10ffff) return 0;
+    }
+    *cp = c;
+    return n;
+}
+
 int f2_fold_utf8(const uint8_t *name, uint32_t bytes, uint8_t *out)
 {
     if (!name || !out || !bytes || bytes > F2_KEY_BYTES) return -1;
     F2_KEY key = {0};
     key.data = out;
     for (uint32_t i = 0; i < bytes;) {
-        uint32_t cp = name[i++];
-        if (!cp) return -1;
-        if (cp >= 0x80) {
-            if (cp < 0xc2 || cp > 0xf4) return -1;
-            uint32_t n = cp < 0xe0 ? 2u : cp < 0xf0 ? 3u : 4u;
-            if (bytes - i < n - 1) return -1;
-            cp &= 0x7fu >> n;
-            for (uint32_t j = 1; j < n; ++j) {
-                uint8_t next = name[i++];
-                if ((next & 0xc0) != 0x80) return -1;
-                cp = (cp << 6) | (next & 63u);
-            }
-            if (width(cp) != n || (cp >= 0xd800 && cp <= 0xdfff) || cp > 0x10ffff)
-                return -1;
-        }
+        uint32_t cp, n = f2_decode_utf8(name + i, bytes - i, &cp);
+        if (!n || !cp) return -1;
+        i += n;
         if (key.length < F2_KEY_BYTES) expand(&key, cp);
     }
     return finish(&key);

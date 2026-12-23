@@ -1,9 +1,23 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 #include "fsd.h"
 
+/* Linux folds the name on disk. Undo any substitutes first. Without strict
+ * encoding it compares invalid UTF-8 byte for byte, as for an empty key. */
+static int FoldName(PCUNICODE_STRING name, uint8_t *key)
+{
+    ULONG units = name->Length / sizeof(WCHAR), i = 0;
+    while (i < units && !F2_IS_SUBSTITUTE(name->Buffer[i])) ++i;
+    if (i == units) return f2_fold_name(name->Buffer, units, key);
+    UCHAR raw[F2_NAME_MAX];
+    ULONG bytes = F2EncodeName(name, raw);
+    if (!bytes) return -1;
+    int length = f2_fold_utf8(raw, bytes, key);
+    return length < 0 ? 0 : length;
+}
+
 NTSTATUS F2NameKey(const F2_VCB *v, PCUNICODE_STRING name, F2_NAME_KEY *key)
 {
-    key->Length = f2_fold_name(name->Buffer, name->Length / sizeof(WCHAR), key->Bytes);
+    key->Length = FoldName(name, key->Bytes);
     if (key->Length < 0 || (!key->Length && (v->Fs.encoding_flags & F2_ENCODING_STRICT)))
         return STATUS_OBJECT_NAME_INVALID;
     return STATUS_SUCCESS;
@@ -13,7 +27,7 @@ BOOLEAN F2MatchesKey(const F2_NAME_KEY *key, PCUNICODE_STRING name)
 {
     if (key->Length <= 0) return FALSE;
     uint8_t bytes[F2_KEY_BYTES];
-    int length = f2_fold_name(name->Buffer, name->Length / sizeof(WCHAR), bytes);
+    int length = FoldName(name, bytes);
     return length == key->Length && RtlEqualMemory(bytes, key->Bytes, (SIZE_T)length);
 }
 
@@ -169,9 +183,8 @@ VOID F2IndexName(F2_VCB *v, const F2_NODE *dir, uint64_t cursor, uint64_t next,
 static int Probe(F2_VCB *v, F2_NODE *dir, PCUNICODE_STRING part, const F2_NAME_KEY *key, F2_ENTRY *entry)
 {
     UCHAR raw[F2_NAME_MAX];
-    ULONG bytes;
-    if (RtlUnicodeToUTF8N((PCHAR)raw, sizeof(raw), &bytes, part->Buffer, part->Length) != STATUS_SUCCESS ||
-        !bytes || bytes > sizeof(raw)) return F2_END;
+    ULONG bytes = F2EncodeName(part, raw);
+    if (!bytes) return F2_END;
     const UCHAR *hashName = key && key->Length > 0 ? key->Bytes : raw;
     ULONG hashBytes = key && key->Length > 0 ? (ULONG)key->Length : bytes;
     return f2_lookup_exact(&v->Fs, dir, raw, bytes, hashName, hashBytes, entry);

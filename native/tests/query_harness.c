@@ -7,6 +7,7 @@
 #define Check(c) do { if (!(c)) { fprintf(stderr, "line %d: %s\n", __LINE__, #c); exit(1); } } while (0)
 
 DECLSPEC_IMPORT BOOLEAN NTAPI RtlIsNameInUnUpcasedExpression(PUNICODE_STRING, PUNICODE_STRING, BOOLEAN, PWCH);
+DECLSPEC_IMPORT ULONG NTAPI RtlGetFullPathName_U(PCWSTR, ULONG, PWSTR, PWSTR *);
 static SIZE_T allocations;
 static ULONG failAllocation;
 
@@ -42,7 +43,9 @@ enum {
     LINK_ROOT = 3, LINK_SUB, LINK_NESTED, LINK_DATA, LINK_CHILD,
     FOLD_DIR = 60, FOLD_STREET, FOLD_CAFE, FOLD_SUBDIR, FOLD_DATA,
     FOLD_ABSOLUTE_LINK, FOLD_RELATIVE_LINK, PLAIN_STREET, PLAIN_FIRST, PLAIN_SECOND,
-    FOLD_EXPANDING_DIR, FOLD_EXPANDING_FILE
+    FOLD_EXPANDING_DIR, FOLD_EXPANDING_FILE,
+    ODD_DIR = 80, ODD_COLON, ODD_CHILD, ODD_LITERAL, ODD_DOT, ODD_DEVICE, ODD_BYTES, ODD_LINK,
+    ODD_FOLDED, ODD_FOLDED_BYTES
 };
 static BOOLEAN TestLinks;
 static ULONG corruptIno;
@@ -96,14 +99,28 @@ static const struct {
     {LINK_SUB, PLAIN_SECOND, F2_FILE, "README.txt", NULL},
     {FOLD_DIR, FOLD_EXPANDING_DIR, F2_DIR, "E\xCC\x81tage", NULL},
     {FOLD_EXPANDING_DIR, FOLD_EXPANDING_FILE, F2_FILE, "End.txt", NULL},
+    {LINK_ROOT, ODD_DIR, F2_DIR, "odd?", NULL},
+    {ODD_DIR, ODD_COLON, F2_FILE, "a:b", NULL},
+    {ODD_DIR, ODD_LITERAL, F2_FILE, "a\xEF\x80\xBA" "b", NULL}, /* U+F03A on disk */
+    {ODD_DIR, ODD_DOT, F2_DIR, "end.", NULL},
+    {ODD_DOT, ODD_CHILD, F2_FILE, "x*y", NULL},
+    {ODD_DIR, ODD_DEVICE, F2_FILE, "con.txt", NULL},
+    {ODD_DIR, ODD_BYTES, F2_FILE, "\xB0\xA1", NULL},
+    {ODD_DIR, ODD_LINK, F2_SYMLINK, "to|end", "end./x*y"},
+    {FOLD_DIR, ODD_FOLDED, F2_FILE, "CAF\xC3\x89: menu", NULL},
+    {FOLD_DIR, ODD_FOLDED_BYTES, F2_FILE, "RAW\xFF", NULL},
 };
+static UCHAR lastProbe[F2_NAME_MAX], lastKey[F2_NAME_MAX];
+static ULONG lastProbeLength, lastKeyLength;
 
 int f2_lookup_exact(F2_VOLUME *v, const F2_NODE *dir, const uint8_t *name, uint32_t length,
                     const uint8_t *key, uint32_t keyLength, F2_ENTRY *out)
 {
     UNREFERENCED_PARAMETER(v);
     ++probeCalls;
-    Check(length && keyLength);
+    Check(length && length <= F2_NAME_MAX && keyLength && keyLength <= F2_NAME_MAX);
+    memcpy(lastProbe, name, lastProbeLength = length);
+    memcpy(lastKey, key, lastKeyLength = keyLength);
     if (probeResult == F2_OK) {
         Check(dir->ino == LINK_ROOT && length == 8 && keyLength == length &&
               !memcmp(key, "Data.bin", length) && !memcmp(name, key, length));
@@ -350,18 +367,95 @@ static void CheckName(const WCHAR *text, const WCHAR *actual, ULONG bytes)
     Check(bytes == expected.Length && memcmp(actual, text, bytes) == 0);
 }
 
+static NTSTATUS Decode(const void *bytes, size_t length, UNICODE_STRING *name)
+{
+    static F2_ENTRY entry;
+    entry.length = (USHORT)length;
+    memcpy(entry.name, bytes, length);
+    return F2DecodeName(&entry, name);
+}
+
+/* The name must also survive Win32 path normalization and return to its bytes. */
+static void RoundTrip(const void *bytes, size_t length, UNICODE_STRING *name)
+{
+    static WCHAR path[F2_NAME_MAX + 4], full[F2_NAME_MAX + 8];
+    UCHAR raw[F2_NAME_MAX];
+    Check(Decode(bytes, length, name) == STATUS_SUCCESS && name->Length);
+    ULONG units = name->Length / sizeof(WCHAR);
+    Check(units <= F2_NAME_MAX);
+    Check(F2EncodeName(name, raw) == length && !memcmp(raw, bytes, length));
+    memcpy(path, L"Q:\\", 3 * sizeof(WCHAR));
+    memcpy(path + 3, name->Buffer, name->Length);
+    path[3 + units] = 0;
+    Check(RtlGetFullPathName_U(path, sizeof(full), full, NULL) == (3 + units) * sizeof(WCHAR) &&
+          !wcscmp(path, full));
+}
+
 static void Names(void)
 {
     F2_ENTRY entry = {0};
     WCHAR buffer[F2_NAME_MAX];
     UNICODE_STRING s = {0, sizeof(buffer), buffer};
-    const char *invalid[] = {".", "..", "con.txt", "COM\xC2\xB9.ext", "PRN .txt", "a:b",
-                             "x. ", "x/y", "x\\z", "\xED\xA0\x80", "\xC0\x80", "\xFF"};
-    for (ULONG i = 0; i < RTL_NUMBER_OF(invalid); ++i) {
-        entry.length = (USHORT)strlen(invalid[i]);
-        memcpy(entry.name, invalid[i], entry.length);
-        Check(F2DecodeName(&entry, &s) == STATUS_OBJECT_NAME_INVALID && s.Length == 0);
+    static const struct { const char *raw; PCWSTR name; } odd[] = {
+        {"a:b", L"a\xF03A" L"b"},
+        {"why?.txt", L"why\xF03F.txt"}, {"<|>\"*", L"\xF03C\xF07C\xF03E\xF022\xF02A"},
+        {"x\\z", L"x\xF05Cz"}, {"tab\there", L"tab\xF009here"},
+        {"end.", L"end\xF02E"}, {"end ", L"end\xF020"}, {"x. ", L"x.\xF020"}, {"...", L"..\xF02E"},
+        {" lead", L" lead"}, {".bashrc", L".bashrc"},
+        {"con.txt", L"co\xF06E.txt"}, {"COM\xC2\xB9.ext", L"CO\xF04D\u00B9.ext"},
+        {"PRN .txt", L"PR\xF04E .txt"}, {"nul", L"nu\xF06C"}, {"nul.", L"nul\xF02E"},
+        {"CONIN$", L"CO\xF04EIN$"}, {"aux:", L"aux\xF03A"}, {"console", L"console"}, {"com0", L"co\xF06D" L"0"}, {"com10", L"com10"},
+        {"\xFF", L"\xF0FF"}, {"\xED\xA0\x80", L"\xF0ED\xF0A0\xF080"}, {"\xC0\x80", L"\xF0C0\xF080"},
+        {"\xB0\xA1\xED\x95\x9C", L"\xF0B0\xF0A1\uD55C"}, {"\xF0\x9F\x99", L"\xF0F0\xF09F\xF099"},
+        {"?\xF0\x9F\x99\x82", L"\xF03F\xD83D\xDE42"},
+        {"a\xEF\x80\xBA" "b", L"a\xF0EF\xF080\xF0BA" L"b"}, /* U+F03A itself */
+        {"\xEF\x80\x80\xEF\x84\x80", L"\xF000\xF100"} /* outside the substitute range */
+    };
+    for (ULONG i = 0; i < RTL_NUMBER_OF(odd); ++i) {
+        RoundTrip(odd[i].raw, strlen(odd[i].raw), &s);
+        CheckName(odd[i].name, s.Buffer, s.Length);
     }
+    const struct { const char *raw; USHORT length; } invalid[] = {
+        {".", 1}, {"..", 2}, {"x/y", 3}, {"/", 1}, {"x\0y", 3}, {"", 0}
+    };
+    for (ULONG i = 0; i < RTL_NUMBER_OF(invalid); ++i)
+        Check(Decode(invalid[i].raw, invalid[i].length, &s) == STATUS_OBJECT_NAME_INVALID && !s.Length);
+    s.MaximumLength -= sizeof(WCHAR);
+    Check(Decode("a", 1, &s) == STATUS_OBJECT_NAME_INVALID);
+    s.MaximumLength += sizeof(WCHAR);
+
+    /* Every one- and two-byte name, then random longer ones up to the limit. */
+    UCHAR raw[F2_NAME_MAX + 1];
+    ULONG seed = 0x7381, tested = 0;
+    for (ULONG value = 1; value < 0x10000; ++value) {
+        raw[0] = (UCHAR)value;
+        raw[1] = (UCHAR)(value >> 8);
+        ULONG length = raw[1] ? 2u : 1u;
+        if (!raw[0] || raw[0] == '/' || raw[1] == '/' || (raw[0] == '.' && (length == 1 || raw[1] == '.')))
+            continue;
+        RoundTrip(raw, length, &s);
+        ++tested;
+    }
+    static const UCHAR alphabet[] = "ab. :?*COMcon1$\xEF\x80\xBA\xED\x95\x9C\xF0\x9F\x99\x82\xFF\x01";
+    for (ULONG i = 0; i < 200000; ++i) {
+        ULONG length = i % 16 ? 3 + RtlRandomEx(&seed) % 14 : F2_NAME_MAX;
+        for (ULONG j = 0; j < length; ++j) raw[j] = alphabet[RtlRandomEx(&seed) % (sizeof(alphabet) - 1)];
+        RoundTrip(raw, length, &s);
+        ++tested;
+    }
+    /* Windows names too long for a directory entry cannot exist on disk. */
+    for (ULONG i = 0; i < F2_NAME_MAX; ++i) buffer[i] = i < 85 ? 0xD55C : 0xF03A;
+    s.Length = 85 * sizeof(WCHAR);
+    Check(F2EncodeName(&s, raw) == 255);
+    s.Length += sizeof(WCHAR);
+    Check(!F2EncodeName(&s, raw));
+    buffer[0] = 0xD800;
+    s.Length = sizeof(WCHAR);
+    Check(!F2EncodeName(&s, raw));
+    s.Length = 0;
+    Check(!F2EncodeName(&s, raw));
+    printf("PASS %lu Linux names have distinct reversible Windows spellings that survive path normalization.\n", tested);
+
     entry.length = (USHORT)strlen(rows[3]);
     memcpy(entry.name, rows[3], entry.length);
     Check(F2DecodeName(&entry, &s) == STATUS_SUCCESS && s.Length == 7 * sizeof(WCHAR));
@@ -441,7 +535,7 @@ static void DirectoryFormats(void)
 
 static void Directory(void)
 {
-    const WCHAR *expected[] = {L"a.txt", L"\uD55C\uAE00.txt", L"e\xD83D\xDE42.txt", L"last.bin"};
+    const WCHAR *expected[] = {L"a.txt", L"bad\xF03A" L"ads", L"\uD55C\uAE00.txt", L"e\xD83D\xDE42.txt", L"last.bin"};
     UNICODE_STRING pattern = RTL_CONSTANT_STRING(L"*.TXT");
     UNICODE_STRING alt = RTL_CONSTANT_STRING(L"last.*");
     PFILE_ID_EXTD_BOTH_DIR_INFORMATION row;
@@ -454,7 +548,7 @@ static void Directory(void)
         ULONG ino = 0;
         memcpy(&ino, &row->FileId, sizeof(ino));
         CheckName(expected[i], row->FileName, row->FileNameLength);
-        Check(ino == 10 + i + (i != 0) && row->ShortNameLength == 0 &&
+        Check(ino == 10 + i && row->ShortNameLength == 0 &&
               row->EndOfFile.QuadPart == ino * 111 && row->FileAttributes == FILE_ATTRIBUTE_READONLY);
         if (i != RTL_NUMBER_OF(expected) - 1) {
             Check((row->NextEntryOffset & 7) == 0 && row->NextEntryOffset > row->FileNameLength);
@@ -1410,6 +1504,89 @@ static void SingleLinks(void)
     puts("PASS single-link parent IDs and short buffers without a namespace walk.");
 }
 
+/* Unlike CheckPath, this keeps the volume's name index between opens. */
+static void OddPath(PCWSTR path, PCWSTR name, ULONG ino, NTSTATUS expected)
+{
+    F2_CCB resolved;
+    F2_NODE node;
+    Check(ResolvePath(path, NULL, 0, 0, &resolved, &node) == expected);
+    if (NT_SUCCESS(expected)) {
+        CheckName(name, resolved.Name.Buffer, resolved.Name.Length);
+        Check(node.ino == ino);
+    }
+    ReleasePath(&resolved);
+}
+
+static void OddNames(void)
+{
+    static const PCWSTR expected[] = {
+        L"a\xF03A" L"b", L"a\xF0EF\xF080\xF0BA" L"b", L"end\xF02E", L"co\xF06E.txt", L"\xF0B0\xF0A1", L"to\xF07C" L"end"
+    };
+    static const ULONG inodes[] = {ODD_COLON, ODD_LITERAL, ODD_DOT, ODD_DEVICE, ODD_BYTES, ODD_LINK};
+    F2_CCB resolved = {0};
+    F2_NODE node;
+    F2DropNames(&volume);
+    for (int indexed = 0; indexed < 2; ++indexed) {
+        largeDir = indexed ? ODD_DIR : 0;
+        Check(f2_inode(&volume.Fs, ODD_DIR, &fcb.Node) == F2_OK);
+        Handle();
+        RtlInitUnicodeString(&ccb.Name, L"\\odd\xF03F");
+        for (ULONG i = 0; i < RTL_NUMBER_OF(expected); ++i) {
+            Check(RunQ(FileIdExtdDirectoryInformation, SL_RETURN_SINGLE_ENTRY, sizeof(output), NULL) == STATUS_SUCCESS);
+            PFILE_ID_EXTD_DIR_INFORMATION row = (PFILE_ID_EXTD_DIR_INFORMATION)output;
+            Check(*(const ULONG *)&row->FileId == inodes[i]);
+            CheckName(expected[i], row->FileName, row->FileNameLength);
+        }
+        Check(RunQ(FileIdExtdDirectoryInformation, 0, sizeof(output), NULL) == STATUS_NO_MORE_FILES);
+        Check((volume.Names != NULL) == (indexed != 0));
+        for (ULONG i = 0; i + 1 < RTL_NUMBER_OF(expected); ++i) {
+            WCHAR path[64];
+            swprintf_s(path, RTL_NUMBER_OF(path), L"\\odd\xF03F\\%s", expected[i]);
+            OddPath(path, path, inodes[i], STATUS_SUCCESS);
+        }
+        OddPath(L"\\ODD\xF03F\\A\xF03A" L"B", L"\\odd\xF03F\\a\xF03A" L"b", ODD_COLON, STATUS_SUCCESS);
+        OddPath(L"\\odd\xF03F\\to\xF07C" L"end", L"\\odd\xF03F\\end\xF02E\\x\xF02Ay", ODD_CHILD, STATUS_SUCCESS);
+        OddPath(L"\\odd\xF03F\\end.", NULL, 0, STATUS_OBJECT_NAME_NOT_FOUND);
+        OddPath(L"\\odd\xF03F\\a:b", NULL, 0, STATUS_OBJECT_NAME_INVALID);
+        OddPath(L"\\odd\xF03F\\con.txt", NULL, 0, STATUS_OBJECT_NAME_NOT_FOUND);
+        ULONG id[4] = {ODD_CHILD};
+        UNICODE_STRING binary = {sizeof(id), sizeof(id), (PWCHAR)id};
+        Check(F2OpenId(&volume, &binary, &resolved, &node) == STATUS_SUCCESS && node.ino == ODD_CHILD);
+        CheckName(L"\\odd\xF03F\\end\xF02E\\x\xF02Ay", resolved.Name.Buffer, resolved.Name.Length);
+        ReleasePath(&resolved);
+        RtlZeroMemory(&resolved, sizeof(resolved));
+        F2DropLinkIndex(&volume);
+    }
+    F2DropNames(&volume);
+    F2DropInodes(&volume);
+    Handle();
+
+    /* A direct lookup uses the bytes on disk and the key Linux hashed. */
+    static const struct { PCWSTR path; const char *raw, *key; ULONG ino; } probes[] = {
+        {L"\\odd\xF03F\\a\xF03A" L"b", "a:b", "a:b", ODD_COLON},
+        {L"\\odd\xF03F\\a\xF0EF\xF080\xF0BA" L"b", "a\xEF\x80\xBA" "b", "a\xEF\x80\xBA" "b", ODD_LITERAL},
+        {L"\\odd\xF03F\\\xF0B0\xF0A1", "\xB0\xA1", "\xB0\xA1", ODD_BYTES},
+        {L"\\Folded\\CAF\u00C9\xF03A menu", "CAF\xC3\x89: menu", "cafe\xCC\x81: menu", ODD_FOLDED},
+        {L"\\Folded\\RAW\xF0FF", "RAW\xFF", "RAW\xFF", ODD_FOLDED_BYTES},
+    };
+    for (ULONG i = 0; i < RTL_NUMBER_OF(probes); ++i) {
+        largeDir = i < 3 ? ODD_DIR : FOLD_DIR;
+        ULONG calls = probeCalls;
+        OddPath(probes[i].path, probes[i].path, probes[i].ino, STATUS_SUCCESS);
+        Check(probeCalls == calls + 1);
+        Check(lastProbeLength == strlen(probes[i].raw) && !memcmp(lastProbe, probes[i].raw, lastProbeLength));
+        Check(lastKeyLength == strlen(probes[i].key) && !memcmp(lastKey, probes[i].key, lastKeyLength));
+        F2DropNames(&volume);
+    }
+    largeDir = 0;
+    CheckPath(L"\\Folded\\cafe\u0301\xF03A MENU", L"\\Folded\\CAF\u00C9\xF03A menu", ODD_FOLDED, F2_FILE, 1);
+    CheckPathError(L"\\Folded\\cafe\u0301\xF03A MENU", SL_CASE_SENSITIVE, STATUS_OBJECT_NAME_NOT_FOUND);
+    fcb.Node = volume.Fs.root;
+    Handle();
+    Check(!allocations);
+    puts("PASS substituted names in listings, paths, links, IDs, the name index, hashed probes and casefolded directories.");
+}
+
 static void SiblingOpens(void)
 {
     F2_CCB resolved;
@@ -1506,6 +1683,7 @@ static void Paths(void)
     CorruptListing();
     LargeListing();
     SiblingOpens();
+    OddNames();
     CheckPath(L"\\", L"\\", LINK_ROOT, F2_DIR, 3);
     CheckPath(L"\\alias.bin", L"\\Alias.bin", LINK_DATA, F2_FILE, 3);
     CheckPath(L"\\Sub\\Hard.bin", L"\\Sub\\Hard.bin", LINK_DATA, F2_FILE, 3);
@@ -1531,10 +1709,11 @@ static void Paths(void)
 
     CheckPathError(L"\\loop1", 0, STATUS_REPARSE_POINT_NOT_RESOLVED);
     CheckPathError(L"\\escape", 0, STATUS_ACCESS_DENIED);
-    CheckPathError(L"\\badutf8", 0, STATUS_OBJECT_NAME_INVALID);
-    CheckPathError(L"\\winpath", 0, STATUS_OBJECT_NAME_INVALID);
+    /* These are ordinary names to Linux. A Windows path stays on the volume. */
+    CheckPathError(L"\\badutf8", 0, STATUS_OBJECT_NAME_NOT_FOUND);
+    CheckPathError(L"\\winpath", 0, STATUS_OBJECT_NAME_NOT_FOUND);
     CheckPathError(L"\\double-root", 0, STATUS_OBJECT_NAME_INVALID);
-    CheckPathError(L"\\forbidden-char", 0, STATUS_OBJECT_NAME_INVALID);
+    CheckPathError(L"\\forbidden-char", 0, STATUS_OBJECT_NAME_NOT_FOUND);
     CheckPathError(L"\\non-directory", 0, STATUS_NOT_A_DIRECTORY);
     CheckPathError(L"\\wrongcase", 0, STATUS_OBJECT_NAME_NOT_FOUND);
     CheckPathError(L"\\dangling", 0, STATUS_OBJECT_NAME_NOT_FOUND);
@@ -1648,6 +1827,10 @@ static void Casefold(void)
     Handle();
     CheckNameQuery(L"Stra\u00DFe.txt", L"Stra\u00DFe.txt", FOLD_STREET);
     file.Flags &= ~FO_OPENED_CASE_SENSITIVE;
+    Handle();
+    CheckNameQuery(L"cafe\u0301\xF03A MENU", L"CAF\u00C9\xF03A menu", ODD_FOLDED);
+    Handle();
+    CheckNameQuery(L"RAW\xF0FF", L"RAW\xF0FF", ODD_FOLDED_BYTES);
     Handle();
     CheckNameQuery(L"*.BIN", NULL, 0);
     Handle();
