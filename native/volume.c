@@ -301,6 +301,50 @@ VOID F2DrainReads(F2_VCB *v)
     ExReInitializeRundownProtection(&v->Reads);
 }
 
+static F2_READER *BeginPrivateRead(F2_VCB *v, const F2_NODE *node)
+{
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || !v->Fs.read_blocks ||
+        !ExAcquireRundownProtection(&v->Reads)) return NULL;
+    F2_READER *reader = ClaimReader(v);
+    if (!reader) {
+        ExReleaseRundownProtection(&v->Reads);
+        return NULL;
+    }
+    reader->Node = *node;
+    ExReleaseResourceLite(&v->Gate);
+    return reader;
+}
+
+static VOID EndPrivateRead(F2_VCB *v, F2_READER *reader)
+{
+    InterlockedExchange(&reader->Busy, 0);
+    ExReleaseRundownProtection(&v->Reads);
+    ExAcquireResourceExclusiveLite(&v->Gate, TRUE);
+}
+
+/* Long address walks can otherwise stall every open on this volume.
+ * Neither operation needs a decoder, hash provider or file payload.
+ * The FSCTL input is captured and its output mapped before taking Gate. */
+NTSTATUS F2ScanAllocation(F2_VCB *v, const F2_NODE *node, uint64_t offset, uint64_t length,
+                          void *out, uint32_t capacity, uint32_t *count, uint64_t *storage, PIRP irp)
+{
+    F2_READER *reader = NULL;
+    if (offset < node->size && min(length, node->size - offset) >= 4u * 1024 * 1024 &&
+        (storage || (!node->inline_data && !node->cluster_pages && !node->verity)))
+        reader = BeginPrivateRead(v, node);
+    NTSTATUS status;
+    __try {
+        F2_VOLUME *fs = reader ? &reader->Fs : &v->Fs;
+        const F2_NODE *snapshot = reader ? &reader->Node : node;
+        int rc = storage ? f2_storage_size(fs, snapshot, storage, &irp->Cancel) :
+                           f2_ranges(fs, snapshot, offset, length, out, capacity, count, &irp->Cancel);
+        status = rc == F2_END ? STATUS_BUFFER_OVERFLOW : ReadStatus(reader ? &reader->Io : &v->Io, rc);
+    } __finally {
+        if (reader) EndPrivateRead(v, reader);
+    }
+    return status;
+}
+
 BOOLEAN F2TryPrivateRead(F2_VCB *v, const F2_NODE *node, uint64_t offset, PUCHAR out,
                          uint32_t length, uint32_t *done, PIRP irp, NTSTATUS *status)
 {
@@ -309,25 +353,16 @@ BOOLEAN F2TryPrivateRead(F2_VCB *v, const F2_NODE *node, uint64_t offset, PUCHAR
     const ULONG minimum = node->size >= F2_DEFAULT_READ_BLOCKS * F2_BLOCK ?
                           64u * 1024u : F2_DEFAULT_READ_BLOCKS * F2_BLOCK;
     if (node->inline_data || node->verity || node->compression || node->cluster_pages ||
-        node->unsupported || length < minimum ||
-        FlagOn(irp->Flags, IRP_PAGING_IO) || KeGetCurrentIrql() != PASSIVE_LEVEL ||
-        !v->Fs.read_blocks || !ExAcquireRundownProtection(&v->Reads)) return FALSE;
-    F2_READER *reader = ClaimReader(v);
-    if (!reader) {
-        ExReleaseRundownProtection(&v->Reads);
-        return FALSE;
-    }
-    reader->Node = *node;
-    ExReleaseResourceLite(&v->Gate);
+        node->unsupported || length < minimum || FlagOn(irp->Flags, IRP_PAGING_IO)) return FALSE;
+    F2_READER *reader = BeginPrivateRead(v, node);
+    if (!reader) return FALSE;
     __try {
         if (reader->CanGrow && offset < reader->Node.size && !irp->Cancel)
             GrowReadBuffer(reader, min(length, reader->Node.size - offset));
         int rc = f2_read_cancellable(&reader->Fs, &reader->Node, offset, out, length, done, &irp->Cancel);
         *status = ReadStatus(&reader->Io, rc);
     } __finally {
-        InterlockedExchange(&reader->Busy, 0);
-        ExReleaseRundownProtection(&v->Reads);
-        ExAcquireResourceExclusiveLite(&v->Gate, TRUE);
+        EndPrivateRead(v, reader);
     }
     return TRUE;
 }

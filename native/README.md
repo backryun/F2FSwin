@@ -585,6 +585,13 @@ Small requests, inline data, paging I/O, compressed files and fs-verity
 use the original locked path. It also handles requests when all readers
 are busy or the driver cannot allocate a reader.
 
+Allocation queries use the same pool for address walks covering at least
+4 MiB of a file. This includes sparse and compressed storage sizes and
+ordinary allocated-range queries. The driver captures the range input and
+maps the output before releasing the volume lock. It checks the handle,
+cancellation and media state again before returning the result. A request
+that overflows its output can still return a prefix of complete ranges.
+
 The recovery arrays are immutable for the lifetime of the mount snapshot.
 Readers hold [rundown protection](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exwaitforrundownprotectionrelease)
 on that snapshot and release it **before** reacquiring the volume lock.

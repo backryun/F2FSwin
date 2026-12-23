@@ -1,16 +1,18 @@
 # SPDX-License-Identifier: GPL-3.0-only
-# Exercise cancellation of a single ReadFile on the sample or bulk fixture.
+# Exercise synchronous reads or full allocation scans on the disposable fixtures.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][guid]$VMId,
     [string]$Letter = 'T',
     [string]$BulkManifest,
+    [switch]$Ranges,
     [ValidateRange(1,32)][int]$Attempts = 12,
     [ValidateRange(1,15)][int]$ReadTimeoutSeconds = 5,
     [ValidateRange(2,60)][int]$TrialSeconds = 20
 )
 Set-StrictMode -Version 2
 $ErrorActionPreference = 'Stop'
+if ($Ranges -and !$BulkManifest) { throw 'Use -BulkManifest for a full range scan.' }
 if ($BulkManifest) {
     $manifest = Get-Content -LiteralPath $BulkManifest -Raw -Encoding UTF8 | ConvertFrom-Json
     $file = $manifest.files.'bulk.bin'
@@ -65,6 +67,9 @@ namespace F2FSwinTests
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool ReadFile(SafeFileHandle file, [Out] byte[] buffer,
             uint length, out uint bytes, IntPtr overlapped);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool DeviceIoControl(SafeFileHandle file, uint code, long[] input, uint inSize,
+            [Out] byte[] output, uint size, out uint used, IntPtr overlapped);
         [DllImport("kernel32.dll")]
         private static extern uint GetCurrentThreadId();
         [DllImport("kernel32.dll", SetLastError = true)]
@@ -108,7 +113,7 @@ namespace F2FSwinTests
             return (int)Math.Max(0, limit - clock.ElapsedMilliseconds);
         }
 
-        private static void Reader(string path, long expectedSize, long offset, byte[] buffer, ReadAttempt attempt)
+        private static void Reader(string path, long expectedSize, long offset, byte[] buffer, ReadAttempt attempt, bool ranges)
         {
             try
             {
@@ -139,8 +144,11 @@ namespace F2FSwinTests
                         return;
 
                     uint bytes;
+                    long[] input = { 0, long.MaxValue };
                     attempt.EnteringRead = true;
-                    bool read = ReadFile(file, buffer, (uint)buffer.Length, out bytes, IntPtr.Zero);
+                    bool read = ranges ?
+                        DeviceIoControl(file, 0x940cf, input, 16, buffer, 16, out bytes, IntPtr.Zero) :
+                        ReadFile(file, buffer, (uint)buffer.Length, out bytes, IntPtr.Zero);
                     attempt.ReadError = read ? 0 : Marshal.GetLastWin32Error();
                     attempt.BytesRead = bytes;
                     attempt.ReadReturned = true;
@@ -161,10 +169,11 @@ namespace F2FSwinTests
             }
         }
 
-        private static ReadAttempt ReadOnce(string path, long size, long offset, byte[] buffer, bool cancel, int timeoutMilliseconds)
+        private static ReadAttempt ReadOnce(string path, long size, long offset, byte[] buffer, bool cancel,
+                                            int timeoutMilliseconds, bool ranges)
         {
             ReadAttempt attempt = new ReadAttempt();
-            Thread worker = new Thread(() => Reader(path, size, offset, buffer, attempt));
+            Thread worker = new Thread(() => Reader(path, size, offset, buffer, attempt, ranges));
             worker.IsBackground = true;
             Stopwatch clock = Stopwatch.StartNew();
             worker.Start();
@@ -184,10 +193,11 @@ namespace F2FSwinTests
                                 throw new Win32Exception(Marshal.GetLastWin32Error(), "Opening the reader thread failed.");
                             attempt.StartRead = true;
                             // The worker may still be sleeping in its startup spin.
-                            // Start the short retry window just before ReadFile.
+                            // Start the short retry window just before the I/O call.
                             while (!attempt.EnteringRead && !attempt.ReadReturned &&
                                    RemainingMilliseconds(clock, timeoutMilliseconds) > 0)
                                 Thread.Yield();
+                            if (ranges) Thread.Sleep(10);
                             long start = clock.ElapsedMilliseconds;
                             SpinWait retry = new SpinWait();
                             while (!attempt.ReadReturned && RemainingMilliseconds(clock, timeoutMilliseconds) > 0)
@@ -219,7 +229,7 @@ namespace F2FSwinTests
                     while (!attempt.ReadReturned && RemainingMilliseconds(clock, timeoutMilliseconds) > 0)
                         worker.Join(1);
                     if (!attempt.ReadReturned)
-                        throw new TimeoutException("Timed out waiting for ReadFile to finish.");
+                        throw new TimeoutException("Timed out waiting for synchronous I/O to finish.");
                 }
             }
             finally
@@ -237,9 +247,9 @@ namespace F2FSwinTests
         private static string CheckRead(ReadAttempt attempt, byte[] buffer, string expected)
         {
             if (attempt.ReadError != 0)
-                throw new Win32Exception(attempt.ReadError, "ReadFile failed with Win32 " + attempt.ReadError + ".");
+                throw new Win32Exception(attempt.ReadError, "I/O failed with Win32 " + attempt.ReadError + ".");
             if (attempt.BytesRead != buffer.Length)
-                throw new IOException("Short read of " + attempt.BytesRead + " bytes.");
+                throw new IOException("Unexpected result length of " + attempt.BytesRead + " bytes.");
             using (SHA256 sha = SHA256.Create())
             {
                 string digest = BitConverter.ToString(sha.ComputeHash(buffer)).Replace("-", "").ToLowerInvariant();
@@ -249,17 +259,28 @@ namespace F2FSwinTests
             }
         }
 
-        public static Report Run(string path, long size, long offset, int length, string expected, int attempts, int timeout, int trial)
+        public static Report Run(string path, long size, long offset, int length, string expected, int attempts,
+                                 int timeout, int trial, bool ranges)
         {
+            if (ranges)
+            {
+                offset = 0;
+                length = 16;
+                byte[] dense = new byte[16];
+                Buffer.BlockCopy(BitConverter.GetBytes(size), 0, dense, 8, 8);
+                using (SHA256 sha = SHA256.Create())
+                    expected = BitConverter.ToString(sha.ComputeHash(dense)).Replace("-", "");
+            }
             byte[] buffer = new byte[length];
             Report report = new Report();
             report.RequestedReads = attempts;
-            report.BeforeSha256 = CheckRead(ReadOnce(path, size, offset, buffer, false, timeout), buffer, expected);
+            report.BeforeSha256 = CheckRead(ReadOnce(path, size, offset, buffer, false, timeout, ranges), buffer, expected);
             Stopwatch clock = Stopwatch.StartNew();
             for (int i = 0; i < attempts && RemainingMilliseconds(clock, trial) > 0; ++i)
             {
                 // An attempt already started can use the rest of its own timeout.
-                ReadAttempt read = ReadOnce(path, size, offset, buffer, true, timeout);
+                if (ranges) Array.Clear(buffer, 0, buffer.Length);
+                ReadAttempt read = ReadOnce(path, size, offset, buffer, true, timeout, ranges);
                 ++report.IssuedReads;
                 if (read.CancellationAccepted)
                     ++report.AcceptedCancels;
@@ -279,18 +300,20 @@ namespace F2FSwinTests
                 }
             }
             report.TrialMilliseconds = clock.ElapsedMilliseconds;
-            report.AfterSha256 = CheckRead(ReadOnce(path, size, offset, buffer, false, timeout), buffer, expected);
+            if (ranges) Array.Clear(buffer, 0, buffer.Length);
+            report.AfterSha256 = CheckRead(ReadOnce(path, size, offset, buffer, false, timeout, ranges), buffer, expected);
             return report;
         }
     }
 }
 '@
 }
-"Cancellation trial on $path with a $length-byte ReadFile request"
+$operation = if ($Ranges) { 'FSCTL_QUERY_ALLOCATED_RANGES' } else { 'ReadFile' }
+"Cancellation trial on $path with $operation"
 $report = [F2FSwinTests.GuestCancelProbe]::Run(
-    $path, $size, $offset, $length, $expected, $Attempts, $ReadTimeoutSeconds * 1000, $TrialSeconds * 1000)
+    $path, $size, $offset, $length, $expected, $Attempts, $ReadTimeoutSeconds * 1000, $TrialSeconds * 1000, [bool]$Ranges)
 $report | Format-List
 if ($report.AbortedAfterAcceptedCancel -eq 0) {
-    throw 'INCONCLUSIVE: no ReadFile returned ERROR_OPERATION_ABORTED after an accepted cancel request.'
+    throw "INCONCLUSIVE: no $operation returned ERROR_OPERATION_ABORTED after an accepted cancel request."
 }
-'PASS cancellation observed in ReadFile, with matching sample SHA-256 before and after'
+"PASS cancellation observed in $operation, with matching result SHA-256 before and after"

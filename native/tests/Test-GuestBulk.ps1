@@ -4,7 +4,7 @@
 param(
     [Parameter(Mandatory)][guid]$VMId,
     [Parameter(Mandatory)][string]$Manifest,
-    [Parameter(Mandatory)][ValidateSet('Copy','Concurrent','Browse','Sequential')][string]$Phase,
+    [Parameter(Mandatory)][ValidateSet('Copy','Concurrent','Browse','Sequential','Ranges')][string]$Phase,
     [string]$Letter = 'T',
     [ValidateRange(2,16)][int]$Workers = 8,
     [ValidateRange(4,128)][int]$ReadsPerWorker = 16,
@@ -46,9 +46,11 @@ if (-not ('F2FSwinTests.Bulk' -as [type])) {
 using System;
 using System.Diagnostics;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.Win32.SafeHandles;
 
 namespace F2FSwinTests
 {
@@ -109,6 +111,60 @@ namespace F2FSwinTests
             dirs.Sort();
             reads.Sort();
             return new double[][] { new double[] { copy.Result }, dirs.ToArray(), reads.ToArray() };
+        }
+
+        [DllImport("kernel32.dll", SetLastError=true)]
+        static extern bool DeviceIoControl(SafeFileHandle file, uint code, long[] input, uint inSize,
+                                           [Out] long[] output, uint size, out uint used, IntPtr overlapped);
+
+        // Keep the final probe even if a blocking call outlasts the query.
+        // Discarding it would hide a lock held until the scan completes.
+        public static double[][] RangeScan(string root, string sidecar, string source, long bytes)
+        {
+            var buffer = new byte[4096];
+            var dirs = new System.Collections.Generic.List<double>();
+            var reads = new System.Collections.Generic.List<double>();
+            double list, read;
+            Probe(root, sidecar, buffer, out list, out read);
+            byte[] expected = (byte[])buffer.Clone();
+            using (var stream = File.OpenRead(source))
+            using (var ready = new ManualResetEventSlim())
+            {
+                var scan = Task.Run(() =>
+                {
+                    long[] input = { 0, long.MaxValue };
+                    long[] output = new long[2];
+                    var watch = Stopwatch.StartNew();
+                    ready.Set();
+                    uint used;
+                    if (!DeviceIoControl(stream.SafeFileHandle, 0x940cf, input, 16, output, 16,
+                                         out used, IntPtr.Zero))
+                        throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+                    double ms = watch.Elapsed.TotalMilliseconds;
+                    if (used != 16 || output[0] != 0 || output[1] != bytes)
+                        throw new IOException("Expected a single dense range through EOF.");
+                    return ms;
+                });
+                try
+                {
+                    if (!ready.Wait(10000)) throw new TimeoutException("Scan did not start.");
+                    Thread.Sleep(5);
+                    while (!scan.IsCompleted)
+                    {
+                        Probe(root, sidecar, buffer, out list, out read);
+                        for (int i = 0; i < buffer.Length; ++i)
+                            if (expected[i] != buffer[i]) throw new IOException("Sidecar changed during scan.");
+                        dirs.Add(list);
+                        reads.Add(read);
+                        Thread.Sleep(5);
+                    }
+                }
+                finally { scan.GetAwaiter().GetResult(); }
+                if (dirs.Count == 0) throw new IOException("No overlapping probes.");
+                dirs.Sort();
+                reads.Sort();
+                return new double[][] { new double[] { scan.Result }, dirs.ToArray(), reads.ToArray() };
+            }
         }
 
         public sealed class ReadReport
@@ -412,6 +468,19 @@ if ($Phase -in 'Copy','Browse') {
     return
 }
 
+if ($Phase -eq 'Ranges') {
+    $samples = [F2FSwinTests.Bulk]::RangeScan($mount.Root, $sidecarPath, $bulkPath, $expectedSizes['bulk.bin'])
+    if ((Get-FileHash -LiteralPath $sidecarPath).Hash -ne $expected.files.'sidecar.bin'.sha256) {
+        throw 'Sidecar SHA-256 mismatch.'
+    }
+    [pscustomobject]@{
+        ScanMs = [math]::Round($samples[0][0], 3)
+        Probes = $samples[1].Length
+        ListMaxMs = [math]::Round($samples[1][-1], 3)
+        OpenMaxMs = [math]::Round($samples[2][-1], 3)
+    }
+    return
+}
 $bulkHashes = [string[]]$expected.files.'bulk.bin'.chunks
 if ($Phase -eq 'Sequential') {
     [F2FSwinTests.Bulk]::Sequential($bulkPath, $expectedSizes['bulk.bin'], $bulkHashes)

@@ -2,6 +2,19 @@
 
 시험 결과의 SHA-256과 수치는 각 절에 명시된 당시 빌드를 기준으로 한다.
 
+## 할당 구간을 조회하는 동안의 탐색 지연 · 2026년 12월 23일
+
+`4bf31a9`와 수정본에서 같은 `--scattered` 디스크 사본과 VM 체크포인트를 사용했다. `f2fswin.sys`에만 Driver Verifier 표준 검사를 켰다. [Test-GuestBulk.ps1](Test-GuestBulk.ps1)의 `-Phase Ranges`로 `bulk.bin` 전체에 `FSCTL_QUERY_ALLOCATED_RANGES`를 한 번 요청하면서 루트 목록을 조회하고 `sidecar.bin`을 열어 4 KiB를 읽었다. 한 번에 연속된 논리 구간 하나(4 GiB + 12,345바이트)를 반환해야 한다. 목록 조회가 끝나기 전에 구간 검사가 끝나도 마지막 지연을 기록했다.
+
+| 5회 측정 중앙값 | 변경 전 | 변경 후 |
+|---|---:|---:|
+| 구간 검사 시간 | 246.908 ms | 223.875 ms |
+| 검사마다 시작한 목록 조회 수 | 1 | 14 |
+| 회차별 목록 조회 최대 지연 | 237.605 ms | 1.010 ms |
+| 회차별 열기 및 4 KiB 읽기 최대 지연 | 5.235 ms | 4.700 ms |
+
+목록 조회 최대 지연은 적용 전 230.365~253.455 ms, 적용 후 0.908~1.209 ms였다. 측정치는 호스트 부하와 저장 장치의 영향을 받는다. 수정본에서 [취소 시험](Test-GuestCancel.ps1)의 `-BulkManifest .\bulk.json -Ranges`와 `-BulkManifest .\bulk.json`은 각각 12회 모두 취소됐고 전후 결과가 일치했다. 1·8스레드 읽기, 5 GiB 희소 파일의 부분 응답과 NTFS 복사, LZ4 및 fs-verity 압축 파일 사용량 조회도 통과했다. 시험 VHD 쓰기는 0건이었다.
+
 ## 압축 파일의 디스크 사용량 · 2026년 12월 23일
 
 Driver Verifier 표준 검사를 켜고 [Test-GuestStorage.ps1](Test-GuestStorage.ps1)에서 `GetCompressedFileSizeW`와 `GetFileInformationByHandleEx(FileCompressionInfo)`를 대조했다. 두 API가 반환한 크기는 Linux 이미지의 데이터 블록 수와 일치했다. 4 KiB 볼륨의 `--lz4` 3개와 `--clusters` 15개, 16 KiB 볼륨의 `--wide`와 `--combined` 각각 5개다. 총 28개 파일 모두 논리적 끝에서 마지막 바이트와 EOF를 확인했다.

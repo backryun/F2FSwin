@@ -171,6 +171,18 @@ static NTSTATUS MapOutput(PIRP irp, PIO_STACK_LOCATION sp, OUTPUT *out)
     return out->Data ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
 }
 
+/* A private reader may have released Gate. Check the live handle, media
+ * and cancellation before publishing any data or an overflow prefix. */
+static NTSTATUS CheckReadResult(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp, NTSTATUS status)
+{
+    if (v->Dismounted || v->DismountPending || v->Removing) return STATUS_VOLUME_DISMOUNTED;
+    if (sp->FileObject->FsContext2 != c || c->Cleaned) return STATUS_FILE_CLOSED;
+    if (irp->Cancel) return STATUS_CANCELLED;
+    if ((NT_SUCCESS(status) || status == STATUS_BUFFER_OVERFLOW) &&
+        FlagOn(v->Vpb->RealDevice->Flags, DO_VERIFY_VOLUME)) return STATUS_VERIFY_REQUIRED;
+    return status;
+}
+
 static NTSTATUS ReadFileData(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp,
                              OUTPUT *out, PULONG_PTR written)
 {
@@ -191,13 +203,8 @@ static NTSTATUS ReadFileData(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION 
     NTSTATUS status;
     if (F2TryPrivateRead(v, &c->Fcb->Node, (uint64_t)offset, out->Data, out->Length,
                          &received, irp, &status)) {
-        /* Gate was dropped. Check the live open before publishing bytes,
-         * updating its position, or retrying on a verification request. */
-        if (v->Dismounted || v->DismountPending || v->Removing) return STATUS_VOLUME_DISMOUNTED;
-        if (sp->FileObject->FsContext2 != c || c->Cleaned) return STATUS_FILE_CLOSED;
-        if (irp->Cancel) return STATUS_CANCELLED;
+        status = CheckReadResult(v, c, irp, sp, status);
         if (!NT_SUCCESS(status)) return status;
-        if (FlagOn(v->Vpb->RealDevice->Flags, DO_VERIFY_VOLUME)) return STATUS_VERIFY_REQUIRED;
     } else {
         int rc;
         ULONG before = v->Io.Requests;
@@ -284,13 +291,12 @@ static NTSTATUS FileSystemControl(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCA
     ULONG size = sp->Parameters.FileSystemControl.OutputBufferLength;
     if (code == FSCTL_QUERY_ALLOCATED_RANGES) {
         if (!c || c->Volume || c->Fcb->Node.kind != F2_FILE) return STATUS_INVALID_PARAMETER;
-        uint32_t count;
-        int rc = f2_ranges(&v->Fs, &c->Fcb->Node, (uint64_t)out->Range.FileOffset.QuadPart,
-                           (uint64_t)out->Range.Length.QuadPart, out->Data,
-                           out->Length / sizeof(F2_RANGE), &count, &irp->Cancel);
-        if (rc != F2_OK && rc != F2_END) return F2Status(v, rc);
-        *written = count * sizeof(F2_RANGE);
-        return rc == F2_END ? STATUS_BUFFER_OVERFLOW : STATUS_SUCCESS;
+        uint32_t count = 0;
+        NTSTATUS status = F2ScanAllocation(v, &c->Fcb->Node, (uint64_t)out->Range.FileOffset.QuadPart,
+            (uint64_t)out->Range.Length.QuadPart, out->Data, out->Length / sizeof(F2_RANGE), &count, NULL, irp);
+        status = CheckReadResult(v, c, irp, sp, status);
+        if (NT_SUCCESS(status) || status == STATUS_BUFFER_OVERFLOW) *written = count * sizeof(F2_RANGE);
+        return status;
     }
     if (code == FSCTL_GET_REPARSE_POINT)
         return F2GetReparse(c, irp->AssociatedIrp.SystemBuffer, size, written);
@@ -451,8 +457,10 @@ static NTSTATUS VolumeRequest(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp,
             !c->Volume && (c->Fcb->Node.sparse || c->Fcb->Node.cluster_pages)) {
             if (out->Length < sizeof(FILE_COMPRESSION_INFORMATION)) return STATUS_INFO_LENGTH_MISMATCH;
             uint64_t bytes;
-            int rc = f2_storage_size(&v->Fs, &c->Fcb->Node, &bytes, &irp->Cancel);
-            if (rc != F2_OK) return F2Status(v, rc);
+            NTSTATUS measured = F2ScanAllocation(v, &c->Fcb->Node, 0, c->Fcb->Node.size,
+                                                 NULL, 0, NULL, &bytes, irp);
+            measured = CheckReadResult(v, c, irp, sp, measured);
+            if (!NT_SUCCESS(measured)) return measured;
             PFILE_COMPRESSION_INFORMATION info = out->Data;
             RtlZeroMemory(info, sizeof(*info));
             info->CompressedFileSize.QuadPart = (LONGLONG)bytes;
