@@ -428,6 +428,23 @@ name back to the driver, which converts it to the original bytes before a
 hash lookup or Unicode comparison. A copy on NTFS keeps the substitutes.
 The driver treats `:` itself in a requested path as stream syntax.
 
+## Requests from ordinary programs
+
+Listings of every directory but the root begin with `.` and `..`, as on
+NTFS. Without them, Node.js reported an empty directory as missing. The
+file ID of `..` is zero if the directory was opened by its ID.
+
+Change notifications stay pending until the request is cancelled, the
+handle is closed or the volume goes away, since nothing on the volume
+changes. A path with a forbidden character such as `*` fails with
+`STATUS_OBJECT_NAME_INVALID`. `copy *.txt` in `cmd.exe` relies on this
+status. The name of a mapped file or a running program stays available
+after its handles are closed.
+
+A volume handle passes a fixed list of read-only storage queries to the
+disk, including its extents and the device name that `mountvol` needs.
+The [program test](tests/Test-GuestPrograms.ps1) covers all of these.
+
 ## Default data stream
 
 Windows can enumerate and reopen the [unnamed data stream](https://learn.microsoft.com/en-us/windows/win32/fileio/file-streams)

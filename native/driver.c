@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 #include "fsd.h"
+#include <mountmgr.h>
+#include <ntddvol.h>
 #define NTSTRSAFE_LIB
 #include <ntstrsafe.h>
 
@@ -139,6 +141,7 @@ static NTSTATUS MapOutput(PIRP irp, PIO_STACK_LOCATION sp, OUTPUT *out)
         out->Length = sp->Parameters.Read.Length;
         break;
     case IRP_MJ_DIRECTORY_CONTROL:
+        if (sp->MinorFunction == IRP_MN_NOTIFY_CHANGE_DIRECTORY) return STATUS_SUCCESS; /* FsRtl owns its buffer. */
         if (sp->MinorFunction != IRP_MN_QUERY_DIRECTORY) return STATUS_NOT_SUPPORTED;
         out->Length = sp->Parameters.QueryDirectory.Length;
         break;
@@ -570,8 +573,17 @@ static NTSTATUS DeviceControl(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION
     case IOCTL_DISK_IS_WRITABLE: return STATUS_MEDIA_WRITE_PROTECTED;
     case IOCTL_DISK_GET_LENGTH_INFO:
     case IOCTL_DISK_GET_DRIVE_GEOMETRY:
+    case IOCTL_DISK_GET_DRIVE_GEOMETRY_EX:
     case IOCTL_DISK_GET_PARTITION_INFO_EX:
+    case IOCTL_DISK_GET_DISK_ATTRIBUTES:
     case IOCTL_STORAGE_GET_DEVICE_NUMBER:
+    case IOCTL_STORAGE_GET_DEVICE_NUMBER_EX:
+    case IOCTL_STORAGE_QUERY_PROPERTY:
+    case IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS:
+    case IOCTL_VOLUME_IS_CLUSTERED:
+    case IOCTL_VOLUME_IS_DYNAMIC:
+    case IOCTL_VOLUME_IS_CSV:
+    case IOCTL_MOUNTDEV_QUERY_DEVICE_NAME:
         if (!IoForwardIrpSynchronously(v->Target, irp)) return STATUS_IO_DEVICE_ERROR;
         *written = irp->IoStatus.Information;
         return irp->IoStatus.Status;
@@ -638,6 +650,18 @@ static NTSTATUS LockControl(F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp, PBOOLEAN
     return status;
 }
 
+/* Nothing on this volume ever changes. Accept the request anyway and keep
+ * it pending, since programs treat a refusal as a broken directory. */
+static NTSTATUS WatchDirectory(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp, PBOOLEAN transferred)
+{
+    if (c->Volume || c->Fcb->Node.kind != F2_DIR) return STATUS_INVALID_PARAMETER;
+    FsRtlNotifyFullChangeDirectory(v->NotifySync, &v->Notify, c, (PSTRING)&c->Name,
+        BooleanFlagOn(sp->Flags, SL_WATCH_TREE), FALSE, sp->Parameters.NotifyDirectory.CompletionFilter,
+        irp, NULL, NULL);
+    *transferred = TRUE;
+    return STATUS_PENDING;
+}
+
 static NTSTATUS VolumeRequest(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp,
                               OUTPUT *out, PULONG_PTR written, PBOOLEAN transferred)
 {
@@ -682,7 +706,10 @@ static NTSTATUS VolumeRequest(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp,
         return F2QueryVolume(v, sp->Parameters.QueryVolume.FsInformationClass,
                              out->Data, out->Length, written);
     F2_CCB *c = file ? file->FsContext2 : NULL;
-    if (!c || (c->Cleaned && !FlagOn(irp->Flags, IRP_PAGING_IO))) return STATUS_FILE_CLOSED;
+    /* A running program or a mapped file outlives its handle. Windows still
+     * asks for its name, and the CCB keeps that until CLOSE. */
+    if (!c || (c->Cleaned && !FlagOn(irp->Flags, IRP_PAGING_IO) && op != IRP_MJ_QUERY_INFORMATION))
+        return STATUS_FILE_CLOSED;
     ULONG before = v->Io.Requests;
     switch (op) {
     case IRP_MJ_LOCK_CONTROL:
@@ -696,6 +723,8 @@ static NTSTATUS VolumeRequest(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp,
         return NT_SUCCESS(status) ? ReadFileData(v, c, irp, sp, out, written) : status;
     }
     case IRP_MJ_DIRECTORY_CONTROL:
+        if (sp->MinorFunction == IRP_MN_NOTIFY_CHANGE_DIRECTORY)
+            return WatchDirectory(v, c, irp, sp, transferred);
         return F2QueryDirectory(v, c, sp, out->Data, out->Length, written);
     case IRP_MJ_QUERY_INFORMATION: {
         /* GetCompressedFileSize asks for occupied blocks. Keep the stream

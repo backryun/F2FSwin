@@ -536,6 +536,7 @@ static VOID FreeVolume(_In_ __drv_freesMem(Mem) PDEVICE_OBJECT device)
         if (v->Sha[i].Provider) BCryptCloseAlgorithmProvider(v->Sha[i].Provider, 0);
     }
     if (v->RetireWork) IoFreeWorkItem(v->RetireWork);
+    if (v->NotifySync) FsRtlNotifyUninitializeSync(&v->NotifySync);
     if (v->Spare) ExFreePoolWithTag(v->Spare, F2_TAG);
     ExDeleteResourceLite(&v->Gate);
     IoDeleteDevice(device);
@@ -591,8 +592,19 @@ NTSTATUS F2Mount(PDRIVER_OBJECT driver, PIO_STACK_LOCATION stack)
         return status;
     }
     InitializeListHead(&v->Files);
+    InitializeListHead(&v->Notify);
     ExInitializeRundownProtection(&v->Lifetime);
     ExInitializeRundownProtection(&v->Reads);
+    __try {
+        FsRtlNotifyInitializeSync(&v->NotifySync);
+    } __except (FsRtlIsNtstatusExpected(GetExceptionCode()) ?
+                EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+        v->NotifySync = NULL;
+    }
+    if (!v->NotifySync) {
+        FreeVolume(device);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
     v->RetireWork = IoAllocateWorkItem(device);
     if (!v->RetireWork) {
         FreeVolume(device);
@@ -769,6 +781,7 @@ VOID F2Detach(F2_VCB *v)
     v->Dismounted = TRUE;
     F2DrainReads(v);
     F2DropLocks(v);
+    FsRtlNotifyCleanupAll(v->NotifySync, &v->Notify);
     FreeReadBuffers(v);
     v->LockOwner = NULL;
     KIRQL saved;

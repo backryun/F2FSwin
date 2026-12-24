@@ -38,12 +38,6 @@ ReservedName(PCWCH name, ULONG chars)
     return FALSE;
 }
 
-static BOOLEAN Forbidden(ULONG c)
-{
-    return c < 0x20 || c == L'\\' || c == L':' || c == L'<' || c == L'>' ||
-           c == L'"' || c == L'|' || c == L'?' || c == L'*';
-}
-
 /* Represent each byte Windows cannot show as U+F000 plus its value. This
  * covers forbidden characters, invalid UTF-8 and any substitutes already
  * on disk, so two different names never look alike. The result has at most
@@ -54,7 +48,7 @@ static ULONG Substitute(const F2_ENTRY *entry, PWCHAR out)
     for (ULONG i = 0; i < entry->length;) {
         uint32_t cp = 0;
         ULONG n = f2_decode_utf8(entry->name + i, entry->length - i, &cp);
-        if (!n || Forbidden(cp) || F2_IS_SUBSTITUTE(cp)) {
+        if (!n || F2Forbidden(cp) || F2_IS_SUBSTITUTE(cp)) {
             ULONG end = i + (n ? n : 1);
             while (i < end) out[chars++] = (WCHAR)(F2_NAME_SUBSTITUTE + entry->name[i++]);
             continue;
@@ -91,7 +85,7 @@ F2DecodeName(const F2_ENTRY *entry, UNICODE_STRING *name)
                                       (PCCH)entry->name, entry->length) == STATUS_SUCCESS;
     chars = bytes / sizeof(WCHAR);
     for (ULONG i = 0; plain && i < chars; ++i)
-        plain = !Forbidden(name->Buffer[i]) && !F2_IS_SUBSTITUTE(name->Buffer[i]);
+        plain = !F2Forbidden(name->Buffer[i]) && !F2_IS_SUBSTITUTE(name->Buffer[i]);
     if (!plain) chars = Substitute(entry, name->Buffer);
 
     /* Win32 strips a final dot or space. The third character of a device
@@ -934,7 +928,7 @@ F2QueryDirectory(F2_VCB *v, F2_CCB *ccb, PIO_STACK_LOCATION stack,
 {
     const F2_DIR_FORMAT *format = NULL;
     ULONG_PTR current = 0, previous = 0;
-    F2_ENTRY entry;
+    F2_ENTRY entry = {0};
     F2_NODE node;
     WCHAR nameBuffer[F2_NAME_MAX];
     UNICODE_STRING name, temporary = {0};
@@ -986,6 +980,10 @@ F2QueryDirectory(F2_VCB *v, F2_CCB *ccb, PIO_STACK_LOCATION stack,
 
     /* An absolute open after enumeration will resolve the parent again. */
     const F2_NODE *parent = &ccb->Fcb->Node;
+    /* The parser skips the "." and ".." of every directory. Programs expect
+     * them everywhere but in the root, and take a listing without any entry
+     * for a missing directory. Cursors 0 and 1 stand for these two. */
+    const uint64_t dots = parent->ino == v->Fs.root.ino ? 0 : 2;
     if (!cursor && !parent->inline_data && parent->size > 2u * v->Fs.block_size)
         RememberInode(InodeRow(v, parent->ino, TRUE), parent);
 
@@ -1010,14 +1008,19 @@ F2QueryDirectory(F2_VCB *v, F2_CCB *ccb, PIO_STACK_LOCATION stack,
     name.Buffer = nameBuffer;
     name.MaximumLength = sizeof(nameBuffer);
     for (;;) {
-        uint64_t candidate = cursor;
-        int code = f2_next(&v->Fs, parent, &candidate, &entry);
+        const BOOLEAN dot = cursor < dots;
+        uint64_t candidate = dot ? cursor + 1 : cursor - dots;
+        int code = F2_OK;
+        if (!dot) {
+            code = f2_next(&v->Fs, parent, &candidate, &entry);
+            candidate += dots;
+        }
         BOOLEAN linkDirectory = FALSE;
         BOOLEAN matches;
         ULONG_PTR recordBytes;
 
         if (code == F2_END) {
-            F2IndexName(v, parent, cursor, cursor, NULL, NULL);
+            F2IndexName(v, parent, cursor - dots, cursor - dots, NULL, NULL);
             F2IndexParent(v, ccb);
             status = *written != 0 ? STATUS_SUCCESS : initial ? STATUS_NO_SUCH_FILE : STATUS_NO_MORE_FILES;
             break;
@@ -1027,13 +1030,17 @@ F2QueryDirectory(F2_VCB *v, F2_CCB *ccb, PIO_STACK_LOCATION stack,
             break;
         }
 
-        if (!NT_SUCCESS(F2DecodeName(&entry, &name))) {
+        if (dot) {
+            nameBuffer[0] = nameBuffer[1] = L'.';
+            name.Length = (USHORT)(candidate * sizeof(WCHAR));
+        } else if (!NT_SUCCESS(F2DecodeName(&entry, &name))) {
             streak = 0;
-            F2IndexName(v, parent, cursor, candidate, &entry, NULL);
+            F2IndexName(v, parent, cursor - dots, candidate - dots, &entry, NULL);
             cursor = candidate;
             continue;
+        } else {
+            F2IndexName(v, parent, cursor - dots, candidate - dots, &entry, &name);
         }
-        F2IndexName(v, parent, cursor, candidate, &entry, &name);
         status = MatchName(pattern, &name, ignoreCase, fold ? &key : NULL, &matches);
         if (!NT_SUCCESS(status)) {
             if (*written != 0)
@@ -1053,7 +1060,11 @@ F2QueryDirectory(F2_VCB *v, F2_CCB *ccb, PIO_STACK_LOCATION stack,
         }
 
         ULONG eaSize = 0;
-        if (format->Type != FileNamesInformation) {
+        if (dot) {
+            /* The parent is unknown after an open by ID. Report zero then. */
+            node = *parent;
+            if (candidate == dots) node.ino = ccb->ParentIno;
+        } else if (format->Type != FileNamesInformation) {
             BOOLEAN prefetch = batch && (!filtered || streak == FILTER_WARMUP);
             status = DirectoryInode(v, ccb, entry.ino,
                                     format->Type != FileDirectoryInformation, prefetch, &node, &eaSize);
@@ -1095,7 +1106,7 @@ F2QueryDirectory(F2_VCB *v, F2_CCB *ccb, PIO_STACK_LOCATION stack,
             break; /* retry from the same entry with a larger buffer */
 
         cursor = candidate;
-        if (batch && filtered && streak < FILTER_WARMUP) ++streak;
+        if (!dot && batch && filtered && streak < FILTER_WARMUP) ++streak;
         if (BooleanFlagOn(stack->Flags, SL_RETURN_SINGLE_ENTRY))
             break;
         previous = current;

@@ -583,6 +583,75 @@ static void DirectoryFormats(void)
     puts("PASS 12 exact-sized WDK layouts for files and directory links, including enumeration past a bad target.");
 }
 
+/* Every directory but the root starts with these two. */
+static void SkipDots(UNICODE_STRING *pattern)
+{
+    static const PCWSTR names[] = {L".", L".."};
+    for (ULONG i = 0; i < 2; ++i) {
+        Check(RunQ(FileIdBothDirectoryInformation, SL_RETURN_SINGLE_ENTRY, sizeof(output), i ? NULL : pattern) ==
+              STATUS_SUCCESS);
+        PFILE_ID_BOTH_DIR_INFORMATION row = (PFILE_ID_BOTH_DIR_INFORMATION)output;
+        CheckName(names[i], row->FileName, row->FileNameLength);
+        Check(FlagOn(row->FileAttributes, FILE_ATTRIBUTE_DIRECTORY) && !row->NextEntryOffset && row->FileIndex == i + 1 &&
+              row->FileId.QuadPart == (LONGLONG)(i ? ccb.ParentIno : fcb.Node.ino));
+    }
+}
+
+static void DotEntries(void)
+{
+    UNICODE_STRING text = RTL_CONSTANT_STRING(L"*.txt"), all = RTL_CONSTANT_STRING(L"*"), missing = RTL_CONSTANT_STRING(L"x");
+    PFILE_NAMES_INFORMATION name = (PFILE_NAMES_INFORMATION)output;
+    TestLinks = TRUE;
+    Check(f2_inode(&volume.Fs, LINK_ROOT, &volume.Fs.root) == F2_OK);
+    fcb.Node = volume.Fs.root;
+    Handle();
+    Check(RunQ(FileNamesInformation, SL_RETURN_SINGLE_ENTRY, sizeof(output), NULL) == STATUS_SUCCESS);
+    CheckName(L"Data.bin", name->FileName, name->FileNameLength);
+
+    Check(f2_inode(&volume.Fs, LINK_SUB, &fcb.Node) == F2_OK);
+    Handle();
+    ccb.ParentIno = LINK_ROOT;
+    SkipDots(&all);
+    Check(RunQ(FileNamesInformation, SL_RETURN_SINGLE_ENTRY, sizeof(output), NULL) == STATUS_SUCCESS);
+    WCHAR first[32] = {0};
+    memcpy(first, name->FileName, name->FileNameLength);
+    ULONG index = name->FileIndex;
+    Check(first[0] != L'.' && index > 2);
+    /* A restart begins with ".", and an index continues after its entry. */
+    Check(RunQ(FileNamesInformation, SL_RESTART_SCAN | SL_RETURN_SINGLE_ENTRY, sizeof(output), NULL) == STATUS_SUCCESS);
+    CheckName(L".", name->FileName, name->FileNameLength);
+    irp.Parameters.QueryDirectory.FileIndex = 2;
+    Check(RunQ(FileNamesInformation, SL_INDEX_SPECIFIED | SL_RETURN_SINGLE_ENTRY, sizeof(output), NULL) == STATUS_SUCCESS);
+    CheckName(first, name->FileName, name->FileNameLength);
+    Check(name->FileIndex == index);
+    irp.Parameters.QueryDirectory.FileIndex = 0;
+    /* A buffer that ends after the first record leaves ".." for the next call. */
+    Handle();
+    Check(RunQ(FileNamesInformation, 0, 16, NULL) == STATUS_SUCCESS && written == 14);
+    CheckName(L".", name->FileName, name->FileNameLength);
+    Check(RunQ(FileNamesInformation, 0, 16, NULL) == STATUS_SUCCESS && written == 16);
+    CheckName(L"..", name->FileName, name->FileNameLength);
+
+    /* An empty directory still has both entries, and only those. */
+    fcb.Node.ino = 200;
+    Handle();
+    SkipDots(NULL);
+    Check(RunQ(FileNamesInformation, 0, sizeof(output), NULL) == STATUS_NO_MORE_FILES && !written);
+    Handle();
+    Check(RunQ(FileNamesInformation, 0, sizeof(output), &text) == STATUS_NO_SUCH_FILE && !written);
+    Handle();
+    Check(RunQ(FileNamesInformation, 0, sizeof(output), &missing) == STATUS_NO_SUCH_FILE && !written);
+    Handle();
+    F2DropNames(&volume);
+    F2DropInodes(&volume);
+    Check(allocations == 0);
+    TestLinks = FALSE;
+    memset(&volume.Fs.root, 0, sizeof(volume.Fs.root));
+    memset(&fcb.Node, 0, sizeof(fcb.Node));
+    fcb.Node.kind = F2_DIR;
+    puts("PASS dot entries, empty directories, restart, index and short buffers.");
+}
+
 static void Directory(void)
 {
     const WCHAR *expected[] = {L"a.txt", L"bad\xF03A" L"ads", L"\uD55C\uAE00.txt", L"e\xD83D\xDE42.txt", L"last.bin"};
@@ -1761,6 +1830,7 @@ static void OddNames(void)
         Check(f2_inode(&volume.Fs, ODD_DIR, &fcb.Node) == F2_OK);
         Handle();
         RtlInitUnicodeString(&ccb.Name, L"\\odd\xF03F");
+        SkipDots(NULL);
         for (ULONG i = 0; i < RTL_NUMBER_OF(expected); ++i) {
             Check(RunQ(FileIdExtdDirectoryInformation, SL_RETURN_SINGLE_ENTRY, sizeof(output), NULL) == STATUS_SUCCESS);
             PFILE_ID_EXTD_DIR_INFORMATION row = (PFILE_ID_EXTD_DIR_INFORMATION)output;
@@ -1945,6 +2015,10 @@ static void Paths(void)
     CheckPathError(L"\\badutf8", 0, STATUS_OBJECT_NAME_NOT_FOUND);
     CheckPathError(L"\\winpath", 0, STATUS_OBJECT_NAME_NOT_FOUND);
     CheckPathError(L"\\double-root", 0, STATUS_OBJECT_NAME_INVALID);
+    CheckPathError(L"\\*.*", 0, STATUS_OBJECT_NAME_INVALID);
+    CheckPathError(L"\\Sub\\Hard.b?n", 0, STATUS_OBJECT_NAME_INVALID);
+    CheckPathError(L"\\missing\\<x>", 0, STATUS_OBJECT_NAME_INVALID);
+    CheckPathError(L"\\Sub\\a\tb", 0, STATUS_OBJECT_NAME_INVALID);
     CheckPathError(L"\\forbidden-char", 0, STATUS_OBJECT_NAME_NOT_FOUND);
     CheckPathError(L"\\non-directory", 0, STATUS_NOT_A_DIRECTORY);
     CheckPathError(L"\\wrongcase", 0, STATUS_OBJECT_NAME_NOT_FOUND);
@@ -2193,6 +2267,7 @@ static void ExtendedAttributes(void)
           STATUS_IO_DEVICE_ERROR && !written);
     fcb.Node.kind = F2_DIR;
     fcb.Node.xattr_words = 0;
+    volume.Fs.root.ino = fcb.Node.ino; /* The root has no dot entries. */
     Handle();
     EaError = F2_BAD;
     Check(RunQ(FileFullDirectoryInformation, 0, sizeof(output), NULL) == STATUS_SUCCESS);
@@ -2206,7 +2281,7 @@ static void ExtendedAttributes(void)
     Check(((PFILE_ID_EXTD_DIR_INFORMATION)output)->EaSize == 76);
     /* A suppressed EA error must not become a persistent zero in a large
      * directory. Retry I/O failures and reuse only a successful size. */
-    fcb.Node.ino = 3;
+    fcb.Node.ino = volume.Fs.root.ino = 3;
     fcb.Node.size = 40960;
     fcb.Node.inline_data = 0;
     Handle();
@@ -2242,6 +2317,7 @@ int main(void)
     Names();
     DirectoryFormats();
     Directory();
+    DotEntries();
     Sectors();
     Attributes();
     Paths();

@@ -85,6 +85,8 @@ typedef struct _F2_VCB {
     struct { PUCHAR Data; ULONG Bytes; } Workspace[F2_WORK_COUNT];
     ERESOURCE Gate;
     LIST_ENTRY Files;
+    PNOTIFY_SYNC NotifySync;
+    LIST_ENTRY Notify; /* Directory change requests, pending until CLEANUP or detach. */
     ULONG ActiveOpens; /* CREATE through the first CLEANUP, or CLOSE if omitted */
     ULONG FileObjects; /* CREATE through CLOSE, including outstanding mappings */
     ULONG MountId;
@@ -184,6 +186,11 @@ VOID F2Unlock(F2_VCB *v);
  * bytes on disk. It writes up to F2_NAME_MAX bytes and returns zero if the
  * name does not fit or is not valid UTF-16. */
 #define F2_NAME_SUBSTITUTE 0xF000u
+static __inline BOOLEAN F2Forbidden(ULONG c)
+{
+    return c < 0x20 || c == L'\\' || c == L':' || c == L'<' || c == L'>' ||
+           c == L'"' || c == L'|' || c == L'?' || c == L'*';
+}
 #define F2_IS_SUBSTITUTE(c) ((c) > F2_NAME_SUBSTITUTE && (c) <= F2_NAME_SUBSTITUTE + 0xFFu)
 NTSTATUS F2DecodeName(const F2_ENTRY *entry, UNICODE_STRING *name);
 ULONG F2EncodeName(PCUNICODE_STRING name, PUCHAR raw);

@@ -504,7 +504,11 @@ NTSTATUS F2Resolve(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp, F2_CCB *c, F2_NOD
      * Never reinterpret a named stream as the contents of the base file. */
     BOOLEAN dataStream = FALSE;
     for (ULONG i = 0; i < supplied.Length / sizeof(WCHAR); ++i) {
-        if (supplied.Buffer[i] != L':') continue;
+        /* cmd.exe opens "*.txt" and expects this status before it searches. */
+        if (supplied.Buffer[i] != L':') {
+            if (supplied.Buffer[i] != L'\\' && F2Forbidden(supplied.Buffer[i])) return STATUS_OBJECT_NAME_INVALID;
+            continue;
+        }
         static const UNICODE_STRING type = RTL_CONSTANT_STRING(L"::$DATA");
         USHORT length = (USHORT)(supplied.Length - i * sizeof(WCHAR));
         UNICODE_STRING suffix = { length, length, supplied.Buffer + i };
