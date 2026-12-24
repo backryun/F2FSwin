@@ -243,8 +243,10 @@ NTSTATUS F2Open(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp)
     file->FsContext2 = c;
     file->Vpb = v->Vpb;
     file->SectionObjectPointer = &f->Sections;
-    if (node.kind == F2_FILE && !node.inline_data && !node.verity && !node.compression &&
-        !node.cluster_pages && !node.unsupported && node.size >= F2_CACHE_READ_LIMIT &&
+    /* Below these sizes, setting up the cache takes longer than it saves.
+     * Verification makes direct reads more expensive. */
+    uint64_t smallest = node.verity ? 64u * 1024u : 128u * 1024u;
+    if (node.kind == F2_FILE && !node.inline_data && !node.unsupported && node.size >= smallest &&
         !v->Fs.recovery.count && !v->Fs.recovery.orphan_count &&
         !FlagOn(opt, FILE_NO_INTERMEDIATE_BUFFERING))
         SetFlag(file->Flags, FO_CACHE_SUPPORTED);

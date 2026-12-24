@@ -1,15 +1,26 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Read cached data of the --sample disk through Fast I/O. A byte-range lock
 # anywhere in the file sends its reads back to the IRP path, which serves as the
-# control for the timings.
-[CmdletBinding()]
-param([Parameter(Mandatory)][guid]$VMId, [string]$Letter = 'T', [switch]$TimingsOnly)
+# control for the timings. The other switches read compressed and fs-verity files
+# and compare the cache with unbuffered reads.
+[CmdletBinding(DefaultParameterSetName='Sample')]
+param(
+    [Parameter(Mandatory)][guid]$VMId,
+    [string]$Letter = 'T',
+    [Parameter(ParameterSetName='Sample')][switch]$TimingsOnly,
+    [Parameter(ParameterSetName='Lz4')][switch]$Lz4,
+    [Parameter(ParameterSetName='Clusters')][switch]$Clusters,
+    [Parameter(ParameterSetName='Lzo')][switch]$Lzo,
+    [Parameter(ParameterSetName='Verity')][switch]$Verity,
+    [Parameter(ParameterSetName='Wide')][switch]$Wide,
+    [Parameter(ParameterSetName='Combined')][switch]$Combined
+)
 Set-StrictMode -Version 2
 $ErrorActionPreference = 'Stop'
-$mount = & "$PSScriptRoot\Test-GuestMount.ps1" -VMId $VMId -Letter $Letter -Sample
-if (!$mount.PartitionReadOnly -or $mount.FileSystem -cne 'F2FS' -or $mount.Label -cne 'F2FS-RO') {
-    throw 'Expected the disposable read-only sample volume.'
-}
+$fixture = $PSCmdlet.ParameterSetName
+$option = @{ $fixture = $true }
+$mount = & "$PSScriptRoot\Test-GuestMount.ps1" -VMId $VMId -Letter $Letter @option
+if (!$mount.PartitionReadOnly -or $mount.FileSystem -cne 'F2FS') { throw 'Expected a read-only test volume.' }
 if (!('F2FSwinTests.FastRead' -as [type])) {
     Add-Type -TypeDefinition @'
 using System;
@@ -99,7 +110,7 @@ namespace F2FSwinTests
         }
 
         // Any offset and length, up to and beyond the end of the file.
-        private static unsafe void Contents(string path, byte[] expected, int count)
+        private static unsafe void Contents(string path, byte[] expected, int count, bool warm)
         {
             var random = new Random(11);
             byte[] buf = new byte[Limit + 16];
@@ -109,11 +120,12 @@ namespace F2FSwinTests
             fixed (byte* p = buf)
             {
                 IntPtr file = sync.DangerousGetHandle(), other = async.DangerousGetHandle();
-                Warm(file, expected.Length);
+                if (warm) Warm(file, expected.Length);
                 for (int i = 0; i < count; ++i)
                 {
                     int size = random.Next(4) == 0 ? random.Next(1, Limit + 1) : random.Next(1, 9000);
-                    long offset = i % 16 == 0 ? expected.Length - random.Next(1, size + 1) : random.Next(expected.Length);
+                    long offset = i % 16 == 0 ? expected.Length - random.Next(1, Math.Min(size, expected.Length) + 1) :
+                        random.Next(expected.Length);
                     int left = (int)Math.Min(size, expected.Length - offset), n;
                     byte* at = p + random.Next(16);
                     at[left < size ? left : 0] = 0xA5;
@@ -342,6 +354,28 @@ namespace F2FSwinTests
                 }
         }
 
+        // Compressed and fs-verity files. Unbuffered reads decode or verify each time.
+        public static void RunChecked(string path, string digest)
+        {
+            byte[] expected = Reference(path, digest);
+            Contents(path, expected, 500, false);
+            Contents(path, expected, 4000, true);
+            var time = new double[2];
+            foreach (bool cached in new[] { true, false })
+                using (SafeFileHandle handle = Open(path, cached ? 0x10000000 : 0x20000000u))
+                using (var start = new ManualResetEvent(true))
+                {
+                    IntPtr file = handle.DangerousGetHandle();
+                    if (cached) Warm(file, expected.Length);
+                    int count = cached ? 4000 : 64;
+                    time[cached ? 0 : 1] = Hits(file, expected.Length, 4096, count, 1, start) * 1e6 / Stopwatch.Frequency / count;
+                }
+            Console.WriteLine("{0,-12} {1,9} bytes  4 KiB cached {2,6:F2} us  unbuffered {3,8:F1} us", Path.GetFileName(path),
+                expected.Length, time[0], time[1]);
+            // The driver keeps the last decoded cluster, so a file with a single one can be fast without the cache.
+            if (time[1] > 20 && time[0] * 3 > time[1]) throw new IOException("The cache does not help " + path);
+        }
+
         public static void Run(string path, string digest, bool timingsOnly)
         {
             byte[] expected = Reference(path, digest);
@@ -352,7 +386,7 @@ namespace F2FSwinTests
                 fast = Timings(path, expected.Length);
                 if (!timingsOnly)
                 {
-                    Contents(path, expected, 20000);
+                    Contents(path, expected, 20000, true);
                     CloseRace(path, 400);
                 }
                 Locks(path, expected);
@@ -378,6 +412,29 @@ namespace F2FSwinTests
         $options.CompilerOptions = '/unsafe /optimize'
         $options)
 }
-[F2FSwinTests.FastRead]::Run($mount.Root + 'folder\large.bin',
-    '327ebca47b0cb611ada6dfcbcae6d404a8f42045c105bee023bb412e589eb291', $TimingsOnly)
-if (!$TimingsOnly) { 'PASS cached contents, positions, EOF, byte-range locks and handles closed during reads.' }
+if ($fixture -eq 'Sample') {
+    [F2FSwinTests.FastRead]::Run($mount.Root + 'folder\large.bin',
+        '327ebca47b0cb611ada6dfcbcae6d404a8f42045c105bee023bb412e589eb291', $TimingsOnly)
+    if (!$TimingsOnly) { 'PASS cached contents, positions, EOF, byte-range locks and handles closed during reads.' }
+    return
+}
+$files = switch ($fixture) {
+    'Lz4' { @{ 'deep.lz4' = '189cac58bd6d698ee56e9c81e36e6d09c6ba1e0930ed326ea012c5753c427c55' } }
+    'Clusters' { @{
+        'lz4-8.cmp' = '598b7a6869280b0ddc17425683e7143c02d008cef985202510cab4042b352bab'
+        'zstd-8.cmp' = '75c56c3f91ae1175dff0997d1664a10761fb5b75f7e64395d2f525199b5b60c2' } }
+    'Lzo' { @{
+        'lzo-8.cmp' = '67a07043ef7c3170b690106d93e8f8ab2c815a15588a32d9d9236e0a42940063'
+        'lzorle-8.cmp' = 'ea73646ceebfbbb4c581316719ddf29bf48c8d3728d69bfdb5def7acf430d503' } }
+    'Verity' { @{
+        'sha256.bin' = 'b287630477b6b6be4a9d8cce58f2b720671b20f91881fee86b933c8edb63817c'
+        'sha512.bin' = '28a742734b7dc8d54a5c154288ffd5ed569ae5ef9887d219e5053eb8b03dcc69'
+        'sparse.bin' = '7ff6406fcbda16bf3ccba197eaf98bbcdac854264c5871549785c361011ed3f6' } }
+    default { @{
+        'lz4hc.cmp' = 'cd853c59b6451b39f79c9a3d569153d37100cab223f083be15067e2b910dfc75'
+        'lzo.cmp' = '04529813ec19ba27e4309978502727acafe8c3dfb701a3b7626add6f159b4bd5'
+        'lzorle.cmp' = '2b83366532563707a9afdd6a87ffef69cd894f6ca78a0eb580ca7af2bce610a7'
+        'zstd.cmp' = '43cce90a23f57a4162b1fa861396b6f2ec0fb78616ba1f396208185f319f7d32' } }
+}
+foreach ($name in $files.Keys | Sort-Object) { [F2FSwinTests.FastRead]::RunChecked($mount.Root + $name, $files[$name]) }
+"PASS cached contents, positions and EOF of $($files.Count) $fixture files."

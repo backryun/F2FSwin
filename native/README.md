@@ -716,8 +716,10 @@ The file object stays referenced by the section until final close.
 
 ### Windows file cache
 
-For plain files at least 128 KiB long, buffered reads of up to 128 KiB
-at `PASSIVE_LEVEL` can use the Windows Cache Manager. The driver checks
+Buffered reads of up to 128 KiB at `PASSIVE_LEVEL` can use the Windows
+Cache Manager if the file is at least 128 KiB long, or 64 KiB with
+fs-verity. The cache then holds decompressed and verified data. For
+smaller files, setting it up takes longer than it saves. The driver checks
 byte-range locks before each read, including hits. It initializes the
 cache on demand and calls [CcCopyRead](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-cccopyread)
 without holding the volume lock. A cache miss can issue a paging read
@@ -739,10 +741,15 @@ byte-range lock is held anywhere in the file, or if the volume is being
 verified, removed or dismounted. The [Fast I/O test](tests/Test-GuestFastRead.ps1)
 holds a byte-range lock to time the IRP path for comparison.
 
+A miss can also decode or verify data next to the requested range. If
+that fails on a compressed or fs-verity file, the driver repeats only the
+request itself without the cache. Damage elsewhere does not fail a read.
+
 Unbuffered I/O, larger requests and mounts with replay or orphan records
 bypass the cache. Write-behind is disabled. Small uncached requests,
-inline data, compressed files and fs-verity still use the locked parser.
-It also handles requests when all private readers are busy or unavailable.
+inline data and all decoding and verification still use the locked
+parser. It also handles requests when all private readers are busy or
+unavailable.
 
 Allocation queries use the same pool for address walks covering at least
 4 MiB of a file. This includes sparse and compressed storage sizes and

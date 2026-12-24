@@ -328,9 +328,12 @@ static BOOLEAN TryCachedRead(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION 
         if (initialize) f->CacheStarting = FALSE;
         ExReleaseRundownProtection(&c->CachedReads);
     }
-    /* Resource pressure may still allow a direct read. Recheck the
-     * handle, media and cancellation before taking that fallback. */
-    if (result.Status == STATUS_INSUFFICIENT_RESOURCES) {
+    /* Resource pressure may still allow a direct read. Paging reads also
+     * decode and verify data next to the request. Read a damaged compressed
+     * or fs-verity file directly, so that only errors in the requested range
+     * count. Recheck the handle, media and cancellation before that. */
+    if (result.Status == STATUS_INSUFFICIENT_RESOURCES ||
+        (!NT_SUCCESS(result.Status) && (f->Node.verity || f->Node.cluster_pages))) {
         *status = CheckReadResult(v, c, irp, sp, STATUS_SUCCESS);
         return !NT_SUCCESS(*status);
     }
