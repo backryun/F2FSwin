@@ -4,7 +4,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <bcrypt.h>
-#include "../f2core.h"
+#include "../f2write.h"
 #include "../f2zstd.h"
 
 #define TEST_API __declspec(dllexport)
@@ -182,4 +182,23 @@ TEST_API uint32_t node_size(void)
 TEST_API uint32_t entry_size(void)
 {
     return (uint32_t)sizeof(F2_ENTRY);
+}
+
+static void *allocate_test(void *context, uint32_t bytes)
+{
+    (void)context;
+    return malloc(bytes);
+}
+
+static void release_test(void *context, void *memory)
+{
+    (void)context;
+    free(memory);
+}
+
+TEST_API int open_writer(F2_VOLUME *volume, int (*write)(void *, uint64_t, uint32_t, const uint8_t *),
+                         int (*flush)(void *), F2_WRITER **writer)
+{
+    F2_WRITE_OPS ops = { write, flush, allocate_test, release_test, NULL };
+    return f2_writer_open(volume, &ops, writer);
 }

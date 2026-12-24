@@ -1,0 +1,43 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
+#pragma once
+/* Experimental write engine for image files. Not part of the driver.
+ *
+ * Nothing that the last checkpoint refers to is overwritten. Data and
+ * nodes go to free blocks, NAT and SIT blocks to their unused copies, and
+ * the new checkpoint replaces the older pack. Until its last block is on
+ * the disk, the volume is exactly the one from the previous checkpoint. */
+#include "f2core.h"
+
+#define F2_FULL 11 /* No free segments left without cleaning. */
+
+typedef struct {
+    /* Synchronous. Blocks are 4 KiB units, like in the read callbacks. */
+    int (*write)(void *context, uint64_t block, uint32_t count, const uint8_t *data);
+    /* Make all earlier writes durable before returning. */
+    int (*flush)(void *context);
+    void *(*allocate)(void *context, uint32_t bytes);
+    void (*release)(void *context, void *memory);
+    void *context;
+} F2_WRITE_OPS;
+
+typedef struct {
+    int64_t seconds; /* Since 1970-01-01 UTC. */
+    uint32_t nanoseconds;
+} F2_TIME;
+
+typedef struct F2_WRITER F2_WRITER;
+
+/* The volume must be mounted, cleanly unmounted before that, and stay
+ * valid until close. It keeps showing the last checkpoint, so changes
+ * become readable with the commit. The owner serializes both objects. */
+int f2_writer_open(F2_VOLUME *v, const F2_WRITE_OPS *ops, F2_WRITER **writer);
+/* Drops everything since the last commit. */
+void f2_writer_close(F2_WRITER *w);
+/* Replace bytes within the current size of a regular file. *done counts
+ * the bytes accepted before an error. F2_FULL and F2_UNSUPPORTED leave the
+ * writer usable. After any other error only close it. */
+int f2_overwrite(F2_WRITER *w, uint32_t ino, uint64_t offset, const uint8_t *data,
+                 uint32_t length, const F2_TIME *now, uint32_t *done);
+/* Write a checkpoint, also when nothing has changed. After an error the
+ * disk holds the old or the new checkpoint and the writer is unusable. */
+int f2_commit(F2_WRITER *w);
