@@ -9,7 +9,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from make_cluster_fixture import active_nodes
-from make_combined4k_fixture import SALT, STEM, payload
+from make_combined4k_fixture import SALT, payload
 from make_wide_fixture import BLOCK, COMBINED, COMBINED_STEM, FORMATS, contents
 from test_core import (
     BAD, BLOCK_SIZE, CANCELLED, INTEGRITY, IO, NO_MEMORY, OK, Image, Node,
@@ -19,9 +19,15 @@ from test_verity import FILL, checked_read, metadata_start, open_verity, referen
 from test_wide import COMPRESS_ADDR, HEADER, check_tree, compressed_pages, disk_offset
 
 
-def check_4k(dll):
-    raw = fixture(STEM)
-    assert hashlib.sha256(raw).hexdigest() == "f49eb811e8837b112901ef2db12548e242e33900caf268ebe10f61d1ffceaf2f"
+IMAGES_4K = {
+    "combined4k-7.3.8": "f49eb811e8837b112901ef2db12548e242e33900caf268ebe10f61d1ffceaf2f",
+    "combined4k-7.4": "fe701a3f6bdb9a8fd182c036247dff838253969455ed5a77c2b22846a5bf244f",
+}
+
+
+def check_4k(dll, stem):
+    raw = fixture(stem)
+    assert hashlib.sha256(raw).hexdigest() == IMAGES_4K[stem]
     data = payload()
     tree, descriptor, digest = reference(data, 1, BLOCK_SIZE, bytes.fromhex(SALT))
     assert digest[:32].hex() == "71e8ca0e73667b4781f4622a0b9443d8206d6089a11dd11608cd18f6c38108df"
@@ -36,7 +42,7 @@ def check_4k(dll):
         for end in (node.addresses * BLOCK_SIZE, 1024 * BLOCK_SIZE, node.size):
             got, _ = checked_read(vol, node, end - 13, 73, context=proof)
             assert got == data[end - 13:end + 60]
-    print("PASS Linux 4 KiB LZ4 and verity across the inode, direct node, plain tail and EOF.")
+    print(f"PASS {stem}, 4 KiB LZ4 and verity across the inode, direct node, plain tail and EOF.")
 
     nid = u32(raw, node.block * BLOCK_SIZE + 4052)
     owner, direct = active_nodes(raw)[nid]
@@ -173,7 +179,8 @@ if __name__ == "__main__":
         *lib.f2_read_cancellable.argtypes[:2], c.c_void_p, *lib.f2_read_cancellable.argtypes[2:],
     ]
     lib.f2_read_verified.restype = c.c_int
-    check_4k(lib)
+    for stem in IMAGES_4K:
+        check_4k(lib, stem)
     data = fixture(COMBINED_STEM)
     assert hashlib.sha256(data).hexdigest() == "9429b6f3157915a21cc6834d0ec72bc090e263ad2c42ffc1dabc5c11168e15d3"
     originals = contents()

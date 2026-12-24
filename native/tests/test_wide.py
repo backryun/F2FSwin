@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""Exercise compression and fs-verity together on Linux 7.3.8 with 16 KiB pages."""
+"""Exercise compression and fs-verity together on Linux 7.3.8 and 7.4 with 16 KiB pages."""
 
 import ctypes as c
 import hashlib
@@ -8,7 +8,7 @@ import struct
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from make_wide_fixture import BLOCK, FORMATS, STEM, VERITY, contents
+from make_wide_fixture import BLOCK, FORMATS, VERITY, contents
 from test_core import (
     BAD, BLOCK_SIZE, CANCELLED, INTEGRITY, IO, NO_MEMORY, OK, UNSUPPORTED,
     Image, Node, bind, crc32, fixture, opened, u32, walk,
@@ -17,6 +17,10 @@ from test_verity import FILL, checked_read, metadata_start, open_verity, referen
 
 SALT = bytes.fromhex("00112233445566778899aabbccddeeff")
 COMPRESS_ADDR = 0xfffffffe
+IMAGES = {
+    "wide-7.3.8": "dcdbee3f80e87dbe08f0d541ecb2644fb13072452c118f06230c99cfafad7d33",
+    "wide-7.4": "d1c88ac50ceb514ae280b2eda19f1f6113dd435a2d7c63b2b8cb0ca6717dd6e0",
+}
 HEADER = 24
 
 
@@ -203,12 +207,14 @@ def main():
         *dll.f2_read_cancellable.argtypes[:2], c.c_void_p, *dll.f2_read_cancellable.argtypes[2:],
     ]
     dll.f2_read_verified.restype = c.c_int
-    raw = fixture(STEM)
-    assert hashlib.sha256(raw).hexdigest() == "dcdbee3f80e87dbe08f0d541ecb2644fb13072452c118f06230c99cfafad7d33"
     files = contents()
-    nodes = check_files(dll, raw, files)
-    check_faults(dll, raw, nodes, files)
-    check_workspace(dll, raw, nodes, files)
+    for stem, digest in IMAGES.items():
+        raw = fixture(stem)
+        assert hashlib.sha256(raw).hexdigest() == digest
+        nodes = check_files(dll, raw, files)
+        check_faults(dll, raw, nodes, files)
+        check_workspace(dll, raw, nodes, files)
+        print(f"PASS {stem}.")
 
 
 if __name__ == "__main__":

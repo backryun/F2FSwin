@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""Make Linux 7.3.8 checkpoint fixtures from sparse mkfs.f2fs images on Windows."""
+"""Make Linux 7.3.8 or 7.4 checkpoint fixtures from sparse mkfs.f2fs images on Windows."""
 
 import argparse
 import gzip
@@ -14,7 +14,7 @@ import tarfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from make_cluster_fixture import run_vm
-from make_lz4_fixture import SETUP, initramfs, kernel_files
+from make_lz4_fixture import SETUP, initramfs, kernel_files, linux_version
 from nat_fixture import BLOCK, BOUNDARY, SIZES
 from test_core import crc32, u32
 
@@ -203,7 +203,8 @@ def main():
             if (f"name={n} inode={first + i} size={len(data)}" not in log.splitlines() or
                     f"{hashlib.sha256(data).hexdigest()}  {n}" not in log.splitlines()):
                 raise ValueError("Linux data mismatch")
-        with (work / f"nat-{name}.blocks.gz").open("xb") as output:
+        suffix = "-7.4" if linux_version(runtime) == "7.4" else ""
+        with (work / f"nat-{name}{suffix}.blocks.gz").open("xb") as output:
             with gzip.GzipFile(filename="", fileobj=output, mode="wb", mtime=0) as archive:
                 if digest(target, archive) != before:
                     raise ValueError("Read-only remount changed the disk")

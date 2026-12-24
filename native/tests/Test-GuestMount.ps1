@@ -418,7 +418,10 @@ public static class F2RejectedMountProbe {
 '@
     }
     foreach ($attempt in 1,2) {
-        $code = [F2RejectedMountProbe]::Probe($root)
+        # Other programs look at a new drive letter too. While one of them has the
+        # raw volume open, Windows answers with ERROR_INVALID_PARAMETER.
+        $limit = [Diagnostics.Stopwatch]::StartNew()
+        do { $code = [F2RejectedMountProbe]::Probe($root) } while ($code -eq 87 -and $limit.Elapsed.TotalSeconds -lt 10)
         $expected = if ($Fold -eq 'Conflict') { 50 } # ERROR_NOT_SUPPORTED
                     elseif ($Claims -eq 'Conflict' -or $Dirs -eq 'Conflict' -or
                             $EaReplay -eq 'Conflict' -or $NoInodeCrc -eq 'Conflict') { 1393 }

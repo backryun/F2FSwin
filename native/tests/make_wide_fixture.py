@@ -3,7 +3,8 @@
 
 The runtime directory contains Debian 7.3.8+deb14-arm64-16k Image and the
 uncompressed modules listed below, a static aarch64 BusyBox and the static
-enable_verity.c helper named verity. With --combined, start from the
+enable_verity.c helper named verity. Without the modules, it expects the
+Linux 7.4 Image described in tests/fixtures/linux-7.4.txt. With --combined, start from the
 published wide fixture and enable fs-verity on its compressed files.
 See tests/fixtures/wide-7.3.8.txt and tests/fixtures/combined-7.3.8.txt.
 """
@@ -44,6 +45,10 @@ COMBINED = {
 }
 
 
+def linux_version(runtime):
+    return "7.3.8" if (runtime / "f2fs.ko").is_file() else "7.4"
+
+
 def contents():
     files = {"plain.txt": b"F2FS 16 KiB control\n"}
     for name, (_, log) in FORMATS.items():
@@ -60,7 +65,7 @@ def contents():
     return files
 
 
-def commands(readonly, combined=False):
+def commands(readonly, combined=False, modules=MODULES):
     script = [
         "#!/bin/busybox sh",
         "set -eu",
@@ -69,10 +74,10 @@ def commands(readonly, combined=False):
         "$bb mount -t proc proc /proc",
         "$bb mount -t sysfs sys /sys",
         "$bb mount -t devtmpfs devtmpfs /dev",
-        "$bb uname -r | $bb grep '^7[.]3[.]8'",
+        "$bb uname -r | $bb grep -E '^7[.](3[.]8|4[.]0)'",
         "$bb grep -m 1 '^KernelPageSize: *16 kB' /proc/self/smaps",
         "$bb mkdir /mnt",
-        *(f"$bb insmod /mods/{name}.ko" for name in MODULES),
+        *(f"$bb insmod /mods/{name}.ko" for name in modules),
         f'test "$($bb cat /sys/class/block/vda/ro)" = {int(readonly)}',
     ]
     if combined and not readonly:
@@ -117,7 +122,8 @@ def commands(readonly, combined=False):
 def boot(qemu, runtime, work, image, files, readonly, combined=False):
     mode = "verify" if readonly else "write"
     initrd = work / f"{mode}.gz"
-    initramfs(initrd, files, commands(readonly, combined))
+    modules = MODULES if linux_version(runtime) == "7.3.8" else ()
+    initramfs(initrd, files, commands(readonly, combined, modules))
     disk = f"if=none,id=d,file={image.name},format=raw" + (",readonly=on" if readonly else "")
     options = [
         str(qemu), "-machine", "virt", "-accel", "tcg", "-cpu", "max", "-smp", "1", "-m", "1024",
@@ -155,7 +161,8 @@ def main():
     runtime = args.runtime.resolve()
     work = args.work.resolve()
     work.mkdir(parents=True)
-    image = work / f"{COMBINED_STEM if args.combined else STEM}.img"
+    version = linux_version(runtime)
+    image = work / f"{'combined' if args.combined else 'wide'}-{version}.img"
     if args.combined:
         archive = Path(__file__).resolve().parents[2] / "tests" / "fixtures" / f"{STEM}.img.gz"
         with gzip.open(archive, "rb") as packed, image.open("xb") as output:
@@ -182,7 +189,7 @@ def main():
         "verity": (stat.S_IFREG | 0o755, (runtime / "verity").read_bytes()),
         "manifest": (stat.S_IFREG | 0o644, manifest.encode("ascii")),
     }
-    for name in MODULES:
+    for name in MODULES if version == "7.3.8" else ():
         files[f"mods/{name}.ko"] = (stat.S_IFREG | 0o644, (runtime / f"{name}.ko").read_bytes())
     write_files = files.copy()
     if not args.combined:

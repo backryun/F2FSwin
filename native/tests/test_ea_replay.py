@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""Exercise the external xattr records left by Linux 7.3.8 fsync."""
+"""Exercise the external xattr records left by fsync on Linux 7.3.8 and 7.4."""
 
 import ctypes as c
 import hashlib
@@ -16,8 +16,10 @@ from test_orphans import replace_block
 from test_xattr import USER, decode, entries, raw_attrs
 
 CASES = {
-    4096: "eb4fdea65e0a791e0830a14b6fbde7fe87dd5ab3d360bb8f3f48db79e2cd26eb",
-    16384: "51917d4246f2a019746b28e4612d617b12ba3494b145ebe9902886470bb98ce6",
+    (4096, "7.3.8"): "eb4fdea65e0a791e0830a14b6fbde7fe87dd5ab3d360bb8f3f48db79e2cd26eb",
+    (16384, "7.3.8"): "51917d4246f2a019746b28e4612d617b12ba3494b145ebe9902886470bb98ce6",
+    (4096, "7.4"): "9cf9173472c3f7b2cde47873dc40143c514fe2edd33c3ef13b2a704ab6c70145",
+    (16384, "7.4"): "e53b126a9300175471e5a5cfea311bc5ed9f5027e4a6a3436faee636af3bd0da",
 }
 START = 4620
 BEFORE = {"add": 0, "update": 2, "remove": 4, "shrink": 5, "stable": 7, "drop": 0, "replace": 10}
@@ -170,17 +172,18 @@ def check_errors(dll, raw, b):
     print(f"PASS {b} bytes, xattr ownership, malformed streams, media verification, I/O and retry.")
 
 
-def run(dll, b):
+def run(dll, b, linux):
     with mmap.mmap(-1, (256 if b == 4096 else 512) << 20) as raw:
-        with lzma.open(FIXTURES / f"ea-{b}-7.3.8.img.xz") as f:
+        with lzma.open(FIXTURES / f"ea-{b}-{linux}.img.xz") as f:
             while chunk := f.read(1 << 20):
                 raw.write(chunk)
-        assert raw.tell() == len(raw) and hashlib.sha256(raw).hexdigest() == CASES[b]
+        assert raw.tell() == len(raw) and hashlib.sha256(raw).hexdigest() == CASES[b, linux]
         assert u32(raw, (START + 2) * b - 16) == 0xfffffffb
         check_linux(dll, raw, b)
         check_cuts(dll, raw, b)
         check_layouts(dll, raw, b)
         check_errors(dll, raw, b)
+    print(f"PASS Linux {linux} image with {b}-byte blocks.")
 
 
 if __name__ == "__main__":
@@ -189,5 +192,5 @@ if __name__ == "__main__":
     lib.replay_count.argtypes = [c.c_void_p]
     lib.same_recovery.argtypes = [c.c_void_p, c.c_void_p]
     lib.f2_xattrs.argtypes = [c.c_void_p, c.POINTER(Node), c.POINTER(c.c_uint8), c.c_uint32, c.POINTER(c.c_uint32)]
-    for size in CASES:
-        run(lib, size)
+    for case in CASES:
+        run(lib, *case)

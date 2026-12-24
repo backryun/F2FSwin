@@ -7,7 +7,7 @@ import struct
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from nat_fixture import BLOCK, BOUNDARY, SIZES, load_blocks
+from nat_fixture import BLOCK, BOUNDARY, LINUX_74, SIZES, load_blocks
 from test_core import BAD, FILE, IO, Image, Node, bind, opened, rewrite_checkpoint, rewrite_super, u32
 
 FILES = (
@@ -20,7 +20,7 @@ class SparsePages:
     """Single-block reads for the common Image callback and mutation helpers."""
 
     def __init__(self, name):
-        self.size = SIZES[name]
+        self.size = SIZES[name.removesuffix("-7.4")]
         self.pages = load_blocks(name)
 
     def __len__(self):
@@ -131,12 +131,13 @@ def test_boundary(dll, data, cp):
 def main():
     dll = c.CDLL(str(Path(sys.argv[1]).resolve()))
     bind(dll)
-    for name in SIZES:
-        data = SparsePages(name)
+    for stem in (*SIZES, LINUX_74):
+        name = stem.removesuffix("-7.4")
+        data = SparsePages(stem)
         cp = test_files(dll, name, data)
         if name == "large":
             test_boundary(dll, data, cp)
-    print("PASS Linux 7.3.8 NAT: ordinary, extended, 320 GiB boundary, stale copies, CRC fallback and I/O faults.")
+    print("PASS Linux 7.3.8 and 7.4 NAT: ordinary, extended, 320 GiB boundary, stale copies, CRC fallback and I/O faults.")
 
 
 if __name__ == "__main__":

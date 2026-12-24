@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""Create a 4 KiB F2FS volume with compressed, verified files in Alpine Linux."""
+"""Create a 4 KiB F2FS volume with compressed, verified files in Alpine Linux or Linux 7.4."""
 
 import argparse
 import gzip
@@ -10,6 +10,7 @@ import stat
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from make_lz4_fixture import linux_version
 from make_verity_fixture import (
     IMAGE_BYTES, SETUP, initramfs, kernel_files, run_vm, tool_files, verity_tools,
 )
@@ -66,7 +67,7 @@ $bb umount /mnt/f2fs
 $bb echo 'F2FS COMBINED PASS'
 $bb poweroff -f
 """
-    image = work / f"{STEM}.img"
+    image = work / f"combined4k-{linux_version(runtime)}.img"
     with image.open("xb") as output:
         output.truncate(IMAGE_BYTES)
     for stage, script in (("write", write), ("verify", verify)):

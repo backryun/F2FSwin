@@ -3,6 +3,8 @@
 
 Supply the existing Alpine kernel/BusyBox APKs and QEMU via --runtime. The
 --tools directory contains the Alpine v3.23 x86_64 APKs listed in TOOL_APKS.
+A runtime with a bzImage of Linux 7.4 replaces the Alpine kernel here and in
+the other x86_64 generators. See tests/fixtures/linux-7.4.txt.
 The working directory must be new. Outputs are placed there.
 """
 import argparse
@@ -36,13 +38,15 @@ SETUP = """#!/bin/busybox.static sh
 set -eu
 bb=/bin/busybox.static
 f2io=/usr/sbin/f2fs_io
-test "$($bb uname -r)" = '7.3.8-0-virt'
+case "$($bb uname -r)" in 7.3.8-0-virt|7.4.0) ;; *) exit 1 ;; esac
 $bb uname -a
 $bb mount -t proc proc /proc
 $bb mount -t sysfs sysfs /sys
 $bb mount -t devtmpfs devtmpfs /dev
-$bb modprobe virtio_blk
-$bb modprobe f2fs
+if test -d /lib/modules; then
+    $bb modprobe virtio_blk
+    $bb modprobe f2fs
+fi
 test "$($bb cat /sys/class/block/vda/size)" = 262144
 test ! -e /dev/vdb
 $bb mkdir -p /mnt/f2fs
@@ -111,7 +115,18 @@ def archive_data(archive, path):
         return stream.read()
 
 
+def busybox_file(runtime):
+    with tarfile.open(runtime / "busybox-static.apk", "r:gz", ignore_zeros=True) as apk:
+        return {"bin/busybox.static": (stat.S_IFREG | 0o755, archive_data(apk, "bin/busybox.static"))}
+
+
+def linux_version(runtime):
+    return "7.4" if (runtime / "bzImage").is_file() else "7.3.8"
+
+
 def kernel_files(runtime):
+    if linux_version(runtime) == "7.4":  # F2FS and virtio are built in.
+        return (runtime / "bzImage").read_bytes(), busybox_file(runtime)
     prefix = f"lib/modules/{RELEASE}/"
     with tarfile.open(runtime / "linux-virt-7.3.8-r0.apk", "r:gz", ignore_zeros=True) as apk:
         kernel = archive_data(apk, "boot/vmlinuz-virt")
@@ -141,9 +156,7 @@ def kernel_files(runtime):
             files[prefix + path] = (stat.S_IFREG | 0o644, archive_data(apk, prefix + path))
         catalog = "".join(f"{path}: {deps[path]}\n" for path in sorted(wanted)).replace(".ko.gz", ".ko")
         files[prefix + "modules.dep"] = (stat.S_IFREG | 0o644, catalog.encode())
-    with tarfile.open(runtime / "busybox-static.apk", "r:gz", ignore_zeros=True) as apk:
-        files["bin/busybox.static"] = (stat.S_IFREG | 0o755, archive_data(apk, "bin/busybox.static"))
-    return kernel, files
+    return kernel, files | busybox_file(runtime)
 
 
 def tool_files(tools):

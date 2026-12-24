@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""Create a Linux 7.3.8 crash image and compare two independent boots.
+"""Create a Linux 7.3.8 or 7.4 crash image and compare two independent boots.
 
 Use a fresh base image and a static Linux helper for each guest.
-See tests/fixtures/{orphans,fsync,claims,dirs,fold,ea,noic}-7.3.8.txt.
+See tests/fixtures/{orphans,fsync,claims,dirs,fold,ea,noic}-7.3.8.txt and
+tests/fixtures/linux-7.4.txt.
 """
 
 import argparse
@@ -17,6 +18,8 @@ import subprocess
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import make_lz4_fixture
+import make_wide_fixture
 from make_lz4_fixture import SETUP, initramfs, kernel_files
 from make_recovery_fixture import digest
 from make_wide_fixture import MODULES
@@ -34,7 +37,8 @@ def runtime_files(runtime, work, wide):
         path.write_bytes(kernel)
         return path, files, SETUP.replace("262144", "524288")
     files = {"bin/busybox": (EXEC, (runtime / "busybox").read_bytes())}
-    for name in MODULES:
+    modules = MODULES if make_wide_fixture.linux_version(runtime) == "7.3.8" else ()
+    for name in modules:
         files[f"mods/{name}.ko"] = (REGULAR, (runtime / f"{name}.ko").read_bytes())
     setup = """#!/bin/busybox sh
 set -eu
@@ -42,10 +46,10 @@ bb=/bin/busybox
 $bb mount -t proc proc /proc
 $bb mount -t sysfs sys /sys
 $bb mount -t devtmpfs devtmpfs /dev
-$bb uname -r | $bb grep '^7[.]3[.]8'
+$bb uname -r | $bb grep -E '^7[.](3[.]8|4[.]0)'
 $bb grep -m 1 '^KernelPageSize: *16 kB' /proc/self/smaps
 $bb mkdir -p /mnt/f2fs
-""" + "".join(f"$bb insmod /mods/{name}.ko\n" for name in MODULES)
+""" + "".join(f"$bb insmod /mods/{name}.ko\n" for name in modules)
     return runtime / "Image", files, setup
 
 
@@ -90,7 +94,8 @@ def generate(args):
     if (args.base.stat().st_size != size or
             not sb[124:188].startswith(f"{label}-{block}\0".encode("utf-16le"))):
         raise ValueError("Expected a freshly formatted test image")
-    stem = f"{label.lower() if label != 'ORPHAN' else 'orphans'}-{block}-7.3.8"
+    version = (make_wide_fixture if wide else make_lz4_fixture).linux_version(args.runtime)
+    stem = f"{label.lower() if label != 'ORPHAN' else 'orphans'}-{block}-{version}"
     image = work / f"{stem}.img"
     shutil.copyfile(args.base, image)
     kernel, files, setup = runtime_files(args.runtime.resolve(), work, wide)
