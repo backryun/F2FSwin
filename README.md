@@ -75,6 +75,13 @@ so that Windows programs can list, open and copy these files. The
 [F2FS feature table](docs/linux-7.3.8/features.md)
 documents how the driver handles individual flags (in Korean).
 
+## Install
+
+The [manager](manager/README.md) installs the driver, turns it on and off
+and removes it. The driver has a test signature, so Windows needs Secure
+Boot off and test signing on. The manager guides you through both and puts
+them back when you remove it.
+
 ## Build
 
 Install Visual Studio 2026 with the x64 C++ tools, the Windows SDK and the
@@ -94,7 +101,7 @@ install the driver.
 
 ## Open a Linux GPT partition in Explorer
 
-With the driver running in the test VM, open a **non-elevated Windows
+With the driver running, open a **non-elevated Windows
 PowerShell** window in the same session as Explorer. Keep
 [F2FSwinDrive.ps1](native/F2FSwinDrive.ps1) and
 [F2FSwinDrive.cs](native/F2FSwinDrive.cs) together.
