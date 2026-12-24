@@ -144,6 +144,8 @@ def main():
     for key in ("VERSION", "PATCHLEVEL", "SUBLEVEL"):
         match = next(line for line in version_lines if line.startswith(f"{key} = "))
         version.append(match.split("=", 1)[1].strip())
+    if version[2] == "0":  # The first release of a series is just v7.4.
+        version.pop()
     tag = "v" + ".".join(version)
     source_base = "https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/"
     subdir = args.linux / "fs" / "f2fs"

@@ -10,7 +10,8 @@ not enforce Linux ownership, permissions or ACLs.
 
 ## Supported volumes
 
-F2FSwin supports single-device volumes with 512 blocks per segment.
+F2FSwin supports single-device volumes with 512 blocks per segment. The
+[test volumes](tests/fixtures) come from Linux versions between 5.10 and 7.4.
 It reads 4 KiB and [16 KiB blocks with ordinary or packed segment summaries](native/README.md#segment-summaries).
 Unmount the volume cleanly on Linux when possible. After an unexpected
 shutdown, F2FSwin can [reconstruct some fsync updates in memory](native/README.md#read-only-recovery),
@@ -72,7 +73,7 @@ and encrypted files remain unsupported.
 Linux allows characters such as `:` and `?` in file names. F2FSwin shows
 them as [substitute characters](native/README.md#names-that-windows-cannot-use)
 so that Windows programs can list, open and copy these files. The
-[F2FS feature table](docs/linux-7.3.8/features.md)
+[F2FS feature table](docs/linux-7.4/features.md)
 documents how the driver handles individual flags (in Korean).
 
 ## Install
@@ -137,5 +138,5 @@ The build copies the license texts to `artifacts/native/licenses/`. When distrib
 the driver, include these notices and provide the corresponding source for
 that build as required by GPLv3.
 
-Linux material in the [F2FS reference](docs/linux-7.3.8/README.md) retains
+Linux material in the [F2FS reference](docs/linux-7.4/README.md) retains
 its upstream license terms.

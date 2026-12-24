@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""Linux 7.3.8 F2FS 공개 인터페이스를 소스에서 추출한다."""
+"""Linux 7.4 F2FS 공개 인터페이스를 소스에서 추출한다."""
 
 from argparse import ArgumentParser
 from collections import Counter
@@ -15,7 +15,7 @@ ABI = "Documentation/ABI/testing/sysfs-fs-f2fs"
 TRACE = "include/trace/events/f2fs.h"
 TAG_URL = "https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree"
 REPO = Path(__file__).resolve().parents[1]
-OUTPUT = REPO / "docs/linux-7.3.8/interfaces.md"
+OUTPUT = REPO / "docs/linux-7.4/interfaces.md"
 
 
 def notes(source):
@@ -41,7 +41,7 @@ F2FS_CHECK_FS 런타임 정합성 추가 검사와 BUG_ON 진단. Windows는 자
 F2FS_FAULT_INJECTION 오류 처리 테스트용 메모리·공간·I/O 등 실패 주입. Windows 커널에 해당 옵션 없음.
 F2FS_IOSTAT sysfs 제어로 I/O 통계와 주기적 통계 트레이스를 활성화. Windows에 해당 기능 없음.
 @메타데이터
-F2FS_FS_XATTR 확장 속성 읽기·쓰기. Windows는 인라인 xattr 공간 크기를 해석하며 속성 API 노출은 미구현.
+F2FS_FS_XATTR 확장 속성 읽기·쓰기. Windows는 `user.*`만 확장 속성(EA)으로 읽음.
 F2FS_FS_POSIX_ACL 사용자·그룹 POSIX ACL. Windows 보안 설명자에 변환하지 않음.
 F2FS_FS_SECURITY SELinux 등 Linux 보안 모듈용 security 확장 속성. Windows에서 해석·집행하지 않음.
 @압축
@@ -139,14 +139,14 @@ for name in ("usrjquota", "grpjquota", "prjjquota"):
     MOUNT_DETAIL[name] = "인자 없이 사용, 빈 값 또는 `=<루트에 있는 파일명>`"
 
 MOUNT_WINDOWS = {
-    "inline_xattr": "inode 주소 영역 계산에 반영. 속성 열람 API 없음.",
+    "inline_xattr": "inode 주소 영역 계산에 반영. `user.*`는 EA로 읽음.",
     "inline_xattr_size": "디스크에 기록된 크기 사용.",
     "inline_data": "이미 저장된 인라인 데이터 읽기 지원.",
     "inline_dentry": "이미 저장된 인라인 디렉터리 열거 지원.",
     "checkpoint": "정상 언마운트 체크포인트 읽기만 지원.",
     "nat_bits": "NAT 버전 비트맵·저널 해석. 빈 NID용 캐시 가속 없음.",
-    "disable_roll_forward": "복구 없이 정상 언마운트 체크포인트만 허용.",
-    "norecovery": "복구 없이 정상 언마운트 체크포인트만 허용.",
+    "disable_roll_forward": "해당 옵션 없음. 지원 범위의 fsync 기록을 메모리에서만 복구.",
+    "norecovery": "해당 옵션 없음. 지원 범위의 fsync 기록을 메모리에서만 복구.",
     "lookup_mode": "자체 디렉터리 순회 및 이름 비교 사용.",
     "errors": "Windows 오류 상태 반환. Linux 정책 스위치 없음.",
 }
@@ -289,7 +289,7 @@ min_ssr_sections SSR 할당을 고려하는 가용 섹션 기준.
 reserved_segments 할당 등에 사용하는 예약 세그먼트 수.
 dir_level 새 디렉터리의 해시 분포 성향.
 ram_thresh 자료구조 캐시의 메모리 사용량 임계값.
-ra_nid_pages 비어 있는 NID 검색 시 NAT 읽기 선행량.
+ra_nid_pages 비어 있는 NID 검색 시 미리 읽을 NAT 블록 수.
 dirty_nats_ratio 체크포인트 압박을 판단하는 더티 NAT 비율.
 readdir_ra 디렉터리 열거 중 inode 읽기 선행 사용 여부.
 max_io_bytes 병합된 쓰기 I/O의 크기 한도.
@@ -318,6 +318,9 @@ idle_interval I/O 유휴 판단 시간.
 data_io_flag 데이터 쓰기의 I/O 요청 플래그 설정.
 node_io_flag 노드 쓰기의 I/O 요청 플래그 설정.
 ckpt_thread_ioprio 체크포인트 스레드의 I/O 우선순위.
+cache_wb_interval 메타데이터 캐시 기록 스레드의 주기. 100~30,000 ms, 기본값 5,000.
+cache_wb_dirty_threshold 기록 스레드를 깨우는 더티 메타·노드 캐시 수. 기본값 8,192, 0은 검사 안 함.
+cache_wb_total_threshold 기록 스레드를 깨우는 데 함께 필요한 전체 캐시 수. 기본값 0은 검사 안 함.
 lifetime_write_kbytes 누적 쓰기량 KiB.
 mounted_time_sec 마운트 후 경과 시간.
 cp_foreground_calls 포그라운드 체크포인트 횟수.
@@ -346,7 +349,8 @@ compr_new_inode 생성한 압축 inode 수 통계.
 compress_percent 압축 블록 캐시 사용률 한도.
 compress_watermark 압축 캐시 사용에 필요한 메모리 여유 기준.
 @원자적 쓰기
-max_atc_write_bio_size 원자적 쓰기 BIO 크기 상한.
+max_atc_write_bio_size 인터럽트 문맥에서 완료 처리할 쓰기 BIO의 크기 상한.
+max_atc_write_bio_entry_cnt 인터럽트 문맥에서 완료 처리할 쓰기 BIO의 folio·캐시 블록 수 상한.
 current_atomic_write 원자적 쓰기에 사용 중인 블록 수.
 peak_atomic_write 동시 원자적 쓰기 블록 수의 최고치.
 committed_atomic_block 커밋된 원자적 쓰기 블록 수.
@@ -375,6 +379,7 @@ linear_lookup 디렉터리의 선형 파일 이름 조회.
 packed_ssa 세그먼트 요약 정보의 압축 배치 형식.
 fserror 파일시스템 오류 보고 기능.
 resizable_tail 크기를 변경할 수 있는 꼬리 영역.
+metadata_cache 7.4에서 추가된 메타·노드·압축 블록 전용 캐시.
 """)
 TRACE_NOTES = notes("""
 @inode·디렉터리
@@ -449,6 +454,9 @@ submit_folio_bio folio와 연결된 블록 I/O 제출.
 @쓰기 I/O
 file_write_iter 파일 쓰기 요청.
 submit_folio_write folio 쓰기 제출.
+cache_set_dirty 메타데이터 캐시 블록을 더티 상태로 표시.
+write_cache 메타데이터 캐시 블록 하나를 기록.
+write_caches 메타 또는 노드 캐시의 묶음 기록 시작과 결과.
 prepare_write_bio 쓰기 블록 I/O 요청 준비.
 submit_write_bio 쓰기 블록 I/O 요청 제출.
 write_begin 버퍼를 사용하는 쓰기 준비.
@@ -482,7 +490,7 @@ def code(value):
 
 def link(path, line=1, label=None):
     anchor = f"{path.rsplit('/', 1)[-1]}:{line}" if label is None else label
-    return f"[{anchor}]({TAG_URL}/{path}?h=v7.3.8#n{line})"
+    return f"[{anchor}]({TAG_URL}/{path}?h=v7.4#n{line})"
 
 
 def line_at(source, offset):
@@ -573,8 +581,8 @@ def extract_mount(text, out):
                 "일반 VFS의 `ro`, `rw`, `nosuid` 등은 F2FS 전용 목록 집계에서 제외했습니다. "
                 "`quota`와 `usrquota`의 활성화 동작은 같습니다. `usrjquota`, `grpjquota`, `prjjquota`, "
                 "`test_dummy_encryption`의 두 선언은 각각 인자 있는 표기와 인자 없는 표기를 받습니다.",
-                f"선언 외 조건은 [옵션 검증]({TAG_URL}/{SUPER}?h=v7.3.8#n1490)과 "
-                f"[기본값]({TAG_URL}/{SUPER}?h=v7.3.8#n2590)에서 적용됩니다."))
+                f"선언 외 조건은 [옵션 검증]({TAG_URL}/{SUPER}?h=v7.4#n1504)과 "
+                f"[기본값]({TAG_URL}/{SUPER}?h=v7.4#n2594)에서 적용됩니다."))
     table(out, ("마운트 키", "분류", "값과 표기", "빌드 조건", "동작", "Windows 읽기 전용", "원본"), rows)
     return len(rows), specs_count, len(spellings)
 def extract_ioctls(header, file, out):
@@ -856,16 +864,16 @@ def generate(source):
         return (source / path).read_text(encoding="utf-8")
 
     out = [
-        "# Linux 7.3.8 F2FS 인터페이스 전수 목록",
+        "# Linux 7.4 F2FS 인터페이스 전수 목록",
         "",
-        "Linux 안정판 v7.3.8의 소스를 기준으로 확인했습니다. 공개 옵션, 명령, 파일 경로와 이벤트 이름은 "
+        "Linux v7.4의 소스를 기준으로 확인했습니다. 공개 옵션, 명령, 파일 경로와 이벤트 이름은 "
         "커널에서 사용하는 표기를 유지했습니다. Windows 관계는 이 프로젝트의 네이티브 읽기 전용 드라이버 기준입니다.",
         "",
         "Linux의 쓰기·복구·관리 정책과 이미 만들어진 디스크 구조의 읽기 지원은 별개입니다. "
         "예를 들어 Windows는 인라인 데이터와 체크포인트를 읽지만 Linux 마운트 스위치와 관리 ABI는 노출하지 않습니다.",
         "",
         "원본은 작성 시 검증한 커널 아카이브를 사용합니다. "
-        "[Linux 7.3.8 아카이브](https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.3.8.tar.xz)",
+        "[Linux 7.4 아카이브](https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.4.tar.xz)",
         "",
     ]
     marker = len(out)
@@ -890,12 +898,12 @@ def generate(source):
     out.extend((
         "## 재현",
         "",
-        "저장소 루트에서 Linux 7.3.8 소스 디렉터리를 지정합니다. "
+        "저장소 루트에서 Linux 7.4 소스 디렉터리를 지정합니다. "
         "생성기는 선언·등록 경로를 추출하고 설명표의 누락과 미사용 항목을 점검합니다. "
         "`--check`는 현재 문서가 이 결과와 일치하는지 검사합니다.",
         "",
         "```powershell",
-        r"uv run --no-project -- python .\tools\inventory_interfaces.py .\.lab\linux\linux-7.3.8 --check",
+        r"uv run --no-project -- python .\tools\inventory_interfaces.py .\.lab\linux\linux-7.4 --check",
         "```",
     ))
     return "\n".join(out).rstrip() + "\n", summary
@@ -903,20 +911,20 @@ def generate(source):
 
 def main():
     cli = ArgumentParser(description=__doc__)
-    cli.add_argument("source", type=Path, help="압축을 푼 Linux 7.3.8 루트")
+    cli.add_argument("source", type=Path, help="압축을 푼 Linux 7.4 루트")
     cli.add_argument("--check", action="store_true", help="기존 문서 내용 비교")
     args = cli.parse_args()
     makefile = (args.source / "Makefile").read_text(encoding="utf-8")
     version = tuple(int(re.search(rf"^{name}\s*=\s*(\d+)", makefile, re.M)[1])
                     for name in ("VERSION", "PATCHLEVEL", "SUBLEVEL"))
-    if version != (7, 3, 8):
-        raise SystemExit(f"Linux 7.3.8 원본이 필요합니다. 현재 소스 {version}")
+    if version != (7, 4, 0):
+        raise SystemExit(f"Linux 7.4 원본이 필요합니다. 현재 소스 {version}")
     document, counts = generate(args.source)
     if args.check:
         if OUTPUT.read_text(encoding="utf-8") != document:
             raise SystemExit("문서 내용이 자동 대조 결과와 다릅니다.")
     else:
-        OUTPUT.write_text(document, encoding="utf-8")
+        OUTPUT.write_text(document, encoding="utf-8", newline="\n")
     print(f"검증 완료 Kconfig, 마운트, ioctl, sysfs, 트레이스 {counts}")
 
 

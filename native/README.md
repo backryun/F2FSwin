@@ -1,6 +1,6 @@
 # F2FSwin driver notes
 
-[Build and test instructions](../README.md#build) · [F2FS disk layout](../docs/linux-7.3.8/disk.md) · [Hyper-V tests](tests/HyperV.md)
+[Build and test instructions](../README.md#build) · [F2FS disk layout](../docs/linux-7.4/disk.md) · [Hyper-V tests](tests/HyperV.md)
 
 Windows must expose a local partition or volume device. The [`F2FSwin` service](f2fswin.inf)
 loads `f2fswin.sys` on demand. The driver reports the file system name `F2FS`.
@@ -23,7 +23,7 @@ uses page-aligned buffers and transfers multiples of 4096 bytes in both cases.
 The three Windows volume size queries use the F2FS block size as the
 allocation unit. The total starts at segment zero, excluding the
 superblock copies and alignment padding. Free space is `user_block_count`
-minus `valid_block_count` in the selected [checkpoint](../docs/linux-7.3.8/disk.md).
+minus `valid_block_count` in the selected [checkpoint](../docs/linux-7.4/disk.md).
 The remaining space includes file data, metadata and reserved blocks.
 The driver rejects impossible counters before exposing the volume.
 
@@ -1047,6 +1047,10 @@ against their [expected sizes and hashes](../tests/fixtures/linux-7.3.8-expected
 It also checks the length and three ranges of a 5 GiB sparse file. The
 fixture was written on Linux and remounted there with `ro,norecovery` before
 the Windows tests.
+
+[Images written by Linux 7.4](../tests/fixtures/linux-7.4.txt) go through
+the same checks as their 7.3.8 counterparts. They cover xattr recovery,
+compression, fs-verity and the NAT boundary of a 320 GiB volume.
 
 The [bulk test](tests/Test-GuestBulk.ps1) copies a non-sparse file larger
 than 4 GiB to NTFS. With `-Phase Copy -CompareNtfs`, it also times a second

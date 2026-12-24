@@ -1,18 +1,32 @@
-# Linux 7.3.8 F2FS와 Windows 읽기 전용 드라이버
+# Linux 7.4 F2FS와 Windows 읽기 전용 드라이버
 
-2026년 12월 13일 확인한 [kernel.org 안정판 목록](https://www.kernel.org/releases.json)에서 7.3 계열의 **7.3.8**을 기준으로 고정했다. Windows 측 대상은 [native](../../native) 아래 x64 커널 드라이버다. 기존 WinFsp 프로그램의 기능을 이 드라이버의 실적으로 합산하지 않는다.
+2026년 12월 20일에 나온 정식판 **Linux 7.4**를 기준으로 고정했다. 이전 기준인 7.3.8의 목록은 [v0.3.0 태그](https://github.com/backryun/F2FSwin/tree/v0.3.0/docs/linux-7.3.8)에 남아 있다. Windows 측 대상은 [native](../../native) 아래 x64 커널 드라이버다. 기존 WinFsp 프로그램의 기능을 이 드라이버의 실적으로 합산하지 않는다.
+
+## 7.3.8에서 달라진 점
+
+디스크 형식은 바뀌지 않았다. 슈퍼블록 기능 17개, 체크포인트 플래그 15개, inode 플래그 28개, 전용 ioctl 31개와 마운트 키 57개가 그대로다. 드라이버도 고칠 것이 없었다.
+
+| 7.4의 변경 | F2FSwin에서 확인한 것 |
+|---|---|
+| 메타·노드·압축 블록을 페이지 캐시 대신 [전용 캐시](runtime.md#파일별-기능)에 둔다 | Linux 내부 구현이라 옮기지 않는다 |
+| NAT·SIT·고아 목록·디렉터리·inode·xattr의 개수와 위치를 상수 대신 [블록 크기로 계산](disk.md#블록-크기에-따라-달라지는-배치)한다 | 4 KiB와 16 KiB의 결과가 기존 상수, `f2core.c`의 계산과 같다. 7.4도 블록 크기와 페이지 크기가 다르면 마운트하지 않는다 |
+| 압축 캐시에서 다른 스레드가 이미 채운 항목을 덮어쓰지 않는다 | [드라이버의 캐시](../../native/contents.c)는 완성된 내용을 잠금 안에서 한 번만 넣는다 |
+| fs-verity 설명자의 길이를 읽기 전에 검사한다 | [길이가 256바이트가 아니면](../../native/f2verity.c) 거부한다 |
+| 여러 장치 없이 device alias만 켠 볼륨을 거부한다 | 이 기능 비트가 있는 볼륨을 모두 거부한다. 7.3.8에도 들어간 수정이다 |
+
+7.4.0을 정식 소스로 빌드해 기존 표본과 같은 작업을 시켰다. [그렇게 만든 이미지](../../tests/fixtures/linux-7.4.txt)를 수정하지 않은 파서로 읽어 내용과 복구 결과를 대조했다.
 
 ## 무엇을 열어 볼지
 
 | 질문 | 문서 | 범위 |
 |---|---|---|
-| 디스크의 어느 바이트를 읽어야 하는가 | [구조체 32개와 필드 183개](disk.md) | 기본 헤더의 25개, 확장 속성·ACL·압축·verity 7개. 4 KiB 배치, 길이, union, 원본 행 |
+| 디스크의 어느 바이트를 읽어야 하는가 | [구조체 32개와 필드 177개](disk.md) | 기본 헤더의 25개, 확장 속성·ACL·압축·verity 7개. 4 KiB와 16 KiB 배치, 길이, union, 원본 행 |
 | 이 볼륨과 파일을 안전하게 해석할 수 있는가 | [기능별 판정표](features.md) | 슈퍼블록 기능 17개, CP 플래그 15개, inode 플래그 28개, 특수 블록 주소와 확장 속성 |
-| Linux가 어디서 어떤 일을 하는가 | [모듈별 기능](runtime.md) · [정의 색인](runtime-index.tsv) | fs/f2fs의 31개 파일, 함수 1,571개를 포함한 정의 2,332개 |
-| Linux에서 무엇을 설정하거나 호출할 수 있는가 | [외부 인터페이스](interfaces.md) | Kconfig 15개, 마운트 키 57개, 전용 ioctl 31개, sysfs 159개, procfs 8개, 트레이스 이벤트 87개 |
+| Linux가 어디서 어떤 일을 하는가 | [모듈별 기능](runtime.md) · [정의 색인](runtime-index.tsv) | fs/f2fs의 33개 파일, 함수 1,636개를 포함한 정의 2,420개 |
+| Linux에서 무엇을 설정하거나 호출할 수 있는가 | [외부 인터페이스](interfaces.md) | Kconfig 15개, 마운트 키 57개, 전용 ioctl 31개, sysfs 164개, procfs 8개, 트레이스 이벤트 90개 |
 | 무엇이 실제로 검증됐는가 | [네이티브 드라이버 안내](../../native/README.md) | 테스트 범위, 패키지 생성, 설치·서명 및 미검증 부분 |
 
-이 범위는 F2FS 전용 원본에 선언된 항목을 대상으로 한다. 공용 VFS, fscrypt, fs-verity, 블록 계층, Unicode 표, 압축 라이브러리 전체 내부는 별도 의존성이다. f2fs-tools와 Linux 5.10·6.12로 만든 표본을 사용했고, Linux 7.3.8에서 파일 추가와 정상 언마운트를 거친 [별도 이미지](../../tests/fixtures/linux-7.3.8.img.gz)도 검사했다.
+이 범위는 F2FS 전용 원본에 선언된 항목을 대상으로 한다. 공용 VFS, fscrypt, fs-verity, 블록 계층, Unicode 표, 압축 라이브러리 전체 내부는 별도 의존성이다. f2fs-tools와 Linux 5.10·6.12로 만든 표본을 사용했고, Linux 7.3.8에서 파일 추가와 정상 언마운트를 거친 [별도 이미지](../../tests/fixtures/linux-7.3.8.img.gz)도 검사했다. [Linux 7.4로 만든 표본](../../tests/fixtures/linux-7.4.txt)은 두 블록 크기의 압축·fs-verity, 확장 속성 복구와 320 GiB NAT 경계를 다룬다.
 
 ## 디스크를 따라가는 순서
 
@@ -67,27 +81,27 @@
 | [D02](disk.md#d02) | `parse_super` | 위치·기하·기능·UUID·레이블, 설정된 경우 CRC. 복사본 복구 쓰기 없음 |
 | [D03](disk.md#d03) | `checkpoint_copy`, `parse_checkpoint` | 앞뒤 CRC와 세대·오프셋·비트맵·저널. 가속용 NAT bits는 공간만 검사 |
 | [D04](disk.md#d04) | `recover_orphans` | [여러 블록에 걸친 고아 목록](../../tests/fixtures/orphans-7.3.8.txt)의 순번, 개수, 중복과 각 inode의 링크 수를 검사한다. 4 KiB에서 2,041개, 16 KiB에서 4,093개의 파일 ID 접근 차단을 확인했다. |
-| [D05](disk.md#d05) | `address_for_page` | 선택적 extent 가속은 생략. 노드 트리를 따라 위치를 찾음 |
-| [D06](disk.md#d06) | `map_node`, `scan_log` | NID, 소유 inode, 예상 트리 위치. warm-node 체인의 체크포인트 버전·CRC, 다음 로그 주소, 세그먼트 전환 위치와 할당 상태를 검사한다. |
-| [D07](disk.md#d07) | `f2_inode` | 파일 종류·크기·시간·추가 필드·인라인 영역·CRC. 소유권과 정책 변환은 12단계 |
-| [D08](disk.md#d08) | `address_for_page` | 직접 노드의 데이터 주소, 빈 슬롯과 예약 주소 |
-| [D09](disk.md#d09) | `address_for_page` | 간접·이중 간접 인덱스와 자식 NID |
-| [D10](disk.md#d10) | `map_node` | 현재 탐색 깊이에 맞는 inode·직접·간접 노드 해석 |
-| [D11](disk.md#d11) | `map_node` | NAT 항목의 소유자·주소·버전 |
-| [D12](disk.md#d12) | `map_node` | NAT 비트맵으로 짝을 이룬 세그먼트 중 활성 사본 선택 |
-| [D13](disk.md#d13) | `valid_sit_record` | 종류·유효 비트 개수와 실제 비트맵 대조. 수정 시각은 미사용 |
-| [D14](disk.md#d14) | `check_live_block` | SIT 비트맵이 선택한 사본에서 요청 블록만 확인 |
-| [D15](disk.md#d15) | `check_data_owner` | 데이터 요약의 부모 노드, 버전과 슬롯. 노드 자체는 D06·D11로 검증 |
-| [D16](disk.md#d16) | `check_data_owner` | 일반 요약의 데이터 종류 검사. 푸터 체크섬은 미사용 |
-| [D17](disk.md#d17) | `parse_checkpoint` | NAT 저널 단일 항목, NID·소유자·주소·버전 |
-| [D18](disk.md#d18) | `parse_checkpoint`, `map_node` | NAT 저널 항목 수와 중복 검사. 테이블보다 우선 |
-| [D19](disk.md#d19) | `parse_sit_journal` | SIT 저널 단일 항목의 세그먼트 및 레코드 검사 |
-| [D20](disk.md#d20) | `parse_sit_journal`, `check_live_block` | SIT 저널 항목 수와 중복 검사. 테이블보다 우선 |
-| [D21](disk.md#d21) | 생략 | 누적 쓰기 통계는 파일 읽기에 사용하지 않음 |
-| [D22](disk.md#d22) | `parse_checkpoint` | compact와 일반 요약에서 NAT·SIT 저널의 위치 구분 |
-| [D23](disk.md#d23) | `parse_data_segments`, `check_data_owner`, `check_ro_allocation` | 일반 SSA, LFS·SSR 현재 세그먼트와 SSA 없는 RO 형식의 할당 검사. 16 KiB 블록에서 일반 SSA는 블록 전체를 쓰고 packed SSA는 세그먼트 번호로 4 KiB 요약을 고른다 |
-| [D24](disk.md#d24) | `f2_next`, `f2_lookup_exact` | TEA 해시로 후보 블록을 찾고 이름 바이트, inode 번호, 길이와 연속 슬롯을 검사한다. [Linux 표본의 8,196개 항목](../../tests/fixtures/lookup-7.3.8.txt)을 순차 열거 결과와 대조했다. |
-| [D25](disk.md#d25) | `f2_next` | 인라인·블록 디렉터리의 할당 비트맵과 이름 배열, 재개 커서 |
+| [D05](disk.md#d05) | `recover_orphans` | 목록 블록 끝의 순번·전체 블록 수·항목 수. 7.4에서 별도 구조체로 나뉘었고 위치는 그대로다 |
+| [D06](disk.md#d06) | `address_for_page` | 선택적 extent 가속은 생략. 노드 트리를 따라 위치를 찾음 |
+| [D07](disk.md#d07) | `map_node`, `scan_log` | NID, 소유 inode, 예상 트리 위치. warm-node 체인의 체크포인트 버전·CRC, 다음 로그 주소, 세그먼트 전환 위치와 할당 상태를 검사한다. |
+| [D08](disk.md#d08) | `f2_inode` | 파일 종류·크기·시간·추가 필드·인라인 영역·CRC. 소유권과 정책 변환은 12단계 |
+| [D09](disk.md#d09) | `address_for_page` | 직접 노드의 데이터 주소, 빈 슬롯과 예약 주소 |
+| [D10](disk.md#d10) | `address_for_page` | 간접·이중 간접 인덱스와 자식 NID |
+| [D11](disk.md#d11) | `map_node` | 현재 탐색 깊이에 맞는 inode·직접·간접 노드 해석 |
+| [D12](disk.md#d12) | `map_node` | NAT 항목의 소유자·주소·버전 |
+| [D13](disk.md#d13) | `map_node` | NAT 비트맵으로 짝을 이룬 세그먼트 중 활성 사본 선택 |
+| [D14](disk.md#d14) | `valid_sit_record` | 종류·유효 비트 개수와 실제 비트맵 대조. 수정 시각은 미사용 |
+| [D15](disk.md#d15) | `check_live_block` | SIT 비트맵이 선택한 사본에서 요청 블록만 확인 |
+| [D16](disk.md#d16) | `check_data_owner` | 데이터 요약의 부모 노드, 버전과 슬롯. 노드 자체는 D07·D12로 검증 |
+| [D17](disk.md#d17) | `check_data_owner` | 일반 요약의 데이터 종류 검사. 푸터 체크섬은 미사용 |
+| [D18](disk.md#d18) | `parse_checkpoint` | NAT 저널 단일 항목, NID·소유자·주소·버전 |
+| [D19](disk.md#d19) | `parse_checkpoint`, `map_node` | NAT 저널 항목 수와 중복 검사. 테이블보다 우선 |
+| [D20](disk.md#d20) | `parse_sit_journal` | SIT 저널 단일 항목의 세그먼트 및 레코드 검사 |
+| [D21](disk.md#d21) | `parse_sit_journal`, `check_live_block` | SIT 저널 항목 수와 중복 검사. 테이블보다 우선 |
+| [D22](disk.md#d22) | 생략 | 누적 쓰기 통계는 파일 읽기에 사용하지 않음 |
+| [D23](disk.md#d23) | `parse_checkpoint` | compact와 일반 요약에서 NAT·SIT 저널의 위치 구분 |
+| [D24](disk.md#d24) | `parse_data_segments`, `check_data_owner`, `check_ro_allocation` | 일반 SSA, LFS·SSR 현재 세그먼트와 SSA 없는 RO 형식의 할당 검사. 16 KiB 블록에서 일반 SSA는 블록 전체를 쓰고 packed SSA는 세그먼트 번호로 4 KiB 요약을 고른다 |
+| [D25](disk.md#d25) | `f2_next`, `f2_lookup_exact` | TEA 해시로 후보 블록을 찾고 이름 바이트, inode 번호, 길이와 연속 슬롯을 검사한다. [Linux 표본의 8,196개 항목](../../tests/fixtures/lookup-7.3.8.txt)을 순차 열거 결과와 대조했다. 인라인·블록 디렉터리의 할당 비트맵과 이름 배열, 재개 커서도 처리한다. |
 | [D26](disk.md#d26) | `f2_xattrs` | 인라인과 외부 노드의 결합 영역에서 헤더 매직과 참조 수 검사 |
 | [D27](disk.md#d27) | `f2_xattrs` · [Windows EA](../../native/ea.c) | 이름·값 경계와 중복 검사. 영역에 걸친 값도 복원하고 `user.*`만 Windows에 공개 |
 | [D28](disk.md#d28) | 미구현 | ID가 있는 ACL 항목과 사용자·그룹 매핑은 12단계 |
@@ -98,16 +112,16 @@
 
 ## 기준 소스 재현
 
-구조체 표, 인터페이스 목록과 정의 색인은 [Linux 7.3.8 소스](https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/?h=v7.3.8)에서 추출했다. Linux 원본에서 가져온 부분에는 각 파일의 라이선스가 그대로 적용된다. [원본 파일 목록](sources.sha256)과 [Linux 커널 라이선스 규칙](https://docs.kernel.org/process/license-rules.html)을 참고한다.
+구조체 표, 인터페이스 목록과 정의 색인은 [Linux 7.4 소스](https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/?h=v7.4)에서 추출했다. Linux 원본에서 가져온 부분에는 각 파일의 라이선스가 그대로 적용된다. [원본 파일 목록](sources.sha256)과 [Linux 커널 라이선스 규칙](https://docs.kernel.org/process/license-rules.html)을 참고한다.
 
-[공식 원본](https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.3.8.tar.xz)의 SHA-256은 [공식 체크섬 목록](https://cdn.kernel.org/pub/linux/kernel/v7.x/sha256sums.asc)의 `92e118f37ec9971bb20f91144cc5907fac4af7899f60109681ce2462e0e22eec`와 일치했다. [파일별 해시](sources.sha256)도 보관했다. 태그가 같은 커널이라도 제조사 하위 트리의 추가 기능까지 이 목록에서 보장하지 않는다.
+[공식 원본](https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.4.tar.xz)의 SHA-256은 [공식 체크섬 목록](https://cdn.kernel.org/pub/linux/kernel/v7.x/sha256sums.asc)의 `59e4a4492710120c2bbbb4308a230137d40e5c3addfda656ef443153f02c5db6`와 일치했다. [파일별 해시](sources.sha256)도 보관했다. 태그가 같은 커널이라도 제조사 하위 트리의 추가 기능까지 이 목록에서 보장하지 않는다.
 
 루트에서 아래 명령을 실행한다. 첫 명령은 고정한 원본의 SHA-256을 확인하고 관련 소스만 `.lab/linux`에 풀어 필드 표와 파일 해시를 다시 만든다. 이어서 인터페이스 대조, 정의 색인 갱신, 기능 비트와 로컬 링크 검사를 수행한다. 드라이버를 설치하지 않는다.
 
 ```powershell
 uv run --no-project -- python tools/inventory_disk.py
-uv run --no-project -- python tools/inventory_interfaces.py .lab/linux/linux-7.3.8 --check
-uv run --no-project --with tree-sitter==0.25.2 --with tree-sitter-c==0.24.1 -- tools/inventory_runtime.py .lab/linux/linux-7.3.8 docs/linux-7.3.8/runtime-index.tsv
+uv run --no-project -- python tools/inventory_interfaces.py .lab/linux/linux-7.4 --check
+uv run --no-project --with tree-sitter==0.25.2 --with tree-sitter-c==0.24.1 -- tools/inventory_runtime.py .lab/linux/linux-7.4 docs/linux-7.4/runtime-index.tsv
 uv run --no-project -- python tools/check_inventory.py
 ```
 

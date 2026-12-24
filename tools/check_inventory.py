@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""Compare the documented feature flags, definitions and links to Linux 7.3.8."""
+"""Compare the documented feature flags, definitions and links to Linux 7.4."""
 import csv
 import hashlib
 from pathlib import Path
 import re
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCE = ROOT / ".lab/linux/linux-7.3.8"
-DOC = ROOT / "docs/linux-7.3.8"
+SOURCE = ROOT / ".lab/linux/linux-7.4"
+DOC = ROOT / "docs/linux-7.4"
 
 
 def read(path):
@@ -35,8 +35,8 @@ def main():
         if hashlib.sha256(raw).hexdigest() != digest:
             raise SystemExit(f"Source mismatch in {name}")
         files[name] = raw.decode()
-    assert len(files) == 37
-    print("PASS SHA-256 of 37 source files")
+    assert len(files) == 39
+    print("PASS SHA-256 of 39 source files")
     disk = files["include/linux/f2fs_fs.h"]
     runtime = files["fs/f2fs/f2fs.h"]
     feature = read(DOC / "features.md")
@@ -64,16 +64,16 @@ def main():
     assert len(re.findall(r"^## D\d{2} ", layout, re.M)) == 32
     check("structure implementation rows", re.findall(r"^\| \[(D\d{2})\]\(disk\.md#", read(DOC / "README.md"), re.M),
           re.findall(r"^## (D\d{2}) ", layout, re.M), 32)
-    assert len(re.findall(r"^\| \x60[^|]+\x60 \| \d+ \| ", layout, re.M)) == 183
-    print("PASS disk inventory (32 structures, 183 fields)")
+    assert len(re.findall(r"^\| \x60[^|]+\x60 \| \d+ \| ", layout, re.M)) == 177
+    print("PASS disk inventory (32 structures, 177 fields)")
     index = list(csv.DictReader(read(DOC / "runtime-index.tsv").splitlines(), delimiter="\t"))
-    assert len(index) == 2332 and sum(r["kind"] == "function" for r in index) == 1571
+    assert len(index) == 2420 and sum(r["kind"] == "function" for r in index) == 1636
     assert len({(r["file"], r["line"], r["kind"], r["symbol"]) for r in index}) == len(index)
     lines = {k: v.splitlines() for k, v in files.items()}
     for row in index:
         assert 1 <= int(row["line"]) <= len(lines[row["file"]])
-        assert row["source"].endswith(f'/{row["file"]}?h=v7.3.8#n{row["line"]}')
-    print("PASS runtime source links (2332 definitions including 1571 functions)")
+        assert row["source"].endswith(f'/{row["file"]}?h=v7.4#n{row["line"]}')
+    print("PASS runtime source links (2420 definitions including 1636 functions)")
     for path in [*DOC.glob("*.md"), ROOT / "native/README.md", ROOT / "README.md"]:
         for target in re.findall(r"\]\(([^)\s]+)\)", read(path)):
             if "://" in target or target.startswith("#"):
