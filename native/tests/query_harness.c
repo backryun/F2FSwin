@@ -2395,6 +2395,113 @@ static void CachedBlocks(void)
     puts("PASS cached blocks, read-around, shared transfer buffer, errors, eviction and low memory.");
 }
 
+static ULONG wholeCalls;
+static BOOLEAN wholeFails;
+static void (*wholeHook)(void);
+static uint8_t smallOut[F2_CACHE_READ_LIMIT];
+
+static uint8_t SmallByte(ULONG ino, uint64_t offset) { return (uint8_t)(ino * 31 + offset + offset / 251); }
+
+BOOLEAN F2ReadWhole(F2_VCB *v, const F2_NODE *node, const F2_VERITY *proof, PUCHAR out, PIRP source)
+{
+    Check(v == &volume && source == &request && proof == (node->verity ? (const F2_VERITY *)output : NULL));
+    ++wholeCalls;
+    void (*hook)(void) = wholeHook;
+    wholeHook = NULL;
+    if (hook) hook();
+    for (uint64_t i = 0; i < node->size; ++i) out[i] = SmallByte(node->ino, i);
+    return !wholeFails;
+}
+
+static void SmallRead(ULONG ino, uint64_t size, uint64_t offset, uint32_t length, ULONG calls)
+{
+    F2_NODE node = {0};
+    uint32_t done = 0;
+    ULONG before = wholeCalls;
+    node.ino = ino;
+    node.block = ino + 7;
+    node.size = size;
+    node.verity = ino % 2;
+    memset(smallOut, 0xA5, sizeof(smallOut));
+    Check(F2TrySmallRead(&volume, &node, node.verity ? (const F2_VERITY *)output : NULL, offset, smallOut, length, &done, &request));
+    Check(wholeCalls - before == calls && done == min(length, size - offset));
+    for (uint32_t i = 0; i < done; ++i) Check(smallOut[i] == SmallByte(ino, offset + i));
+    Check(done == sizeof(smallOut) || smallOut[done] == 0xA5);
+}
+
+static void SmallOther(void)
+{
+    SmallRead(900, 5000, 0, 5000, 1);
+    memset(smallOut, 0xA5, sizeof(smallOut));
+}
+static void SmallVerified(void) { ++volume.LinkEpoch; }
+
+static void SmallFiles(void)
+{
+    F2_NODE node = {0};
+    uint32_t done = 0;
+    Check(!allocations);
+    SmallRead(500, 5000, 100, 50, 1);
+    SmallRead(500, 5000, 0, 5000, 0);
+    SmallRead(500, 5000, 4990, 100, 0);
+    SmallRead(500 + 1024, 5000, 0, 5000, 1); /* Same bucket */
+    SmallRead(500, 5000, 1, 4999, 0);
+    SmallRead(501, 1, 0, 1, 1);
+    SmallRead(502, F2_CACHE_READ_LIMIT - 1, 3, 70000, 1);
+    SmallRead(502, F2_CACHE_READ_LIMIT - 1, F2_CACHE_READ_LIMIT - 2, 5, 0);
+    Check(allocations == 5);
+    node.ino = 503;
+    node.size = F2_CACHE_READ_LIMIT;
+    Check(!F2TrySmallRead(&volume, &node, NULL, 0, smallOut, 1, &done, &request));
+    node.size = 10;
+    Check(!F2TrySmallRead(&volume, &node, NULL, 10, smallOut, 1, &done, &request));
+    Check(!F2TrySmallRead(&volume, &node, NULL, 0, smallOut, 0, &done, &request));
+    /* The same number with another inode block or size is another file. */
+    SmallRead(500, 5001, 0, 5001, 1);
+    ULONG calls = wholeCalls;
+    node.ino = 500;
+    node.size = 5000;
+    node.block = 1;
+    Check(F2TrySmallRead(&volume, &node, NULL, 0, smallOut, 9, &done, &request) && wholeCalls == calls + 1);
+    Check(allocations == 7);
+    /* An error leaves the request to the caller and keeps nothing. */
+    wholeFails = TRUE;
+    node.ino = 600;
+    Check(!F2TrySmallRead(&volume, &node, NULL, 0, smallOut, 9, &done, &request) && allocations == 7);
+    wholeFails = FALSE;
+    /* While the volume is released, another request can keep the same file
+     * and verification can drop everything. */
+    wholeHook = SmallOther;
+    SmallRead(900, 5000, 10, 100, 2);
+    Check(allocations == 8);
+    SmallRead(900, 5000, 0, 5000, 0);
+    wholeHook = SmallVerified;
+    SmallRead(902, 5000, 0, 5000, 1);
+    SmallRead(902, 5000, 0, 5000, 1);
+    SmallRead(902, 5000, 0, 5000, 0);
+    F2DropContents(&volume);
+    F2DropContents(&volume);
+    Check(!allocations && !volume.Contents);
+
+    /* 100,000 bytes take 25 pages, so 327 files fit. Keep one in use. */
+    for (ULONG i = 0; i < 400; ++i) {
+        SmallRead(2000 + i, 100000, i, 16, 1);
+        SmallRead(2000, 100000, 0, 16, 0);
+    }
+    Check(allocations == 328);
+    for (ULONG i = 400 - 326; i < 400; ++i) SmallRead(2000 + i, 100000, 0, 1, 0);
+    SmallRead(2001, 100000, 0, 1, 1);
+    F2DropContents(&volume);
+    Check(!allocations);
+
+    failAllocation = 1;
+    Check(!F2TrySmallRead(&volume, &node, NULL, 0, smallOut, 9, &done, &request) && !allocations);
+    failAllocation = 2;
+    SmallRead(700, 300, 0, 300, 1);
+    Check(!allocations);
+    puts("PASS small file contents, races while released, errors, eviction and low memory.");
+}
+
 int main(void)
 {
     static F2_SCRATCH scratch;
@@ -2411,6 +2518,7 @@ int main(void)
     Casefold();
     ExtendedAttributes();
     CachedBlocks();
+    SmallFiles();
     puts("PASS  WDK query object and NTDLL string routines. UTF-8, name filtering, directory flags, case, pagination, boundary lengths, SEH and file/volume attributes.");
     return 0;
 }

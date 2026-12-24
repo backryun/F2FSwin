@@ -111,6 +111,7 @@ typedef struct _F2_VCB {
     ULONG LinkEpoch; /* Changes whenever verification or detach drops the index. */
     struct _F2_NAMES *Names;
     struct _F2_BLOCKS *Blocks;
+    struct _F2_CONTENTS *Contents;
     struct _F2_INODE_ROW *Inodes[F2_INODE_BUCKETS];
     PUCHAR InlinePages[F2_INLINE_PAGES];
     ULONG InlinePage, InlineUsed;
@@ -168,6 +169,11 @@ VOID F2DropNames(F2_VCB *v);
 int F2CachedRead(F2_VCB *v, uint64_t block, uint32_t count, uint8_t *out);
 int F2ReadDevice(F2_VCB *v, uint64_t block, uint32_t count, uint8_t *out);
 VOID F2DropBlocks(F2_VCB *v);
+/* FALSE leaves the request to the normal read path. Both can release Gate. */
+BOOLEAN F2TrySmallRead(F2_VCB *v, const F2_NODE *node, const F2_VERITY *proof, uint64_t offset,
+                       PUCHAR out, uint32_t length, uint32_t *done, PIRP irp);
+BOOLEAN F2ReadWhole(F2_VCB *v, const F2_NODE *node, const F2_VERITY *proof, PUCHAR out, PIRP irp);
+VOID F2DropContents(F2_VCB *v);
 VOID F2IndexName(F2_VCB *v, const F2_NODE *dir, uint64_t cursor, uint64_t next,
                  const F2_ENTRY *entry, PCUNICODE_STRING name);
 VOID F2DropInodes(F2_VCB *v);

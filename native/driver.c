@@ -348,6 +348,20 @@ static BOOLEAN TryCachedRead(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION 
     return TRUE;
 }
 
+/* Files that are too small for the Windows cache. */
+static BOOLEAN TrySmallRead(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp,
+                            LONGLONG offset, OUTPUT *out, uint32_t *done, NTSTATUS *status)
+{
+    const F2_NODE *node = &c->Fcb->Node;
+    if (FlagOn(irp->Flags, IRP_PAGING_IO | IRP_NOCACHE) || KeGetCurrentIrql() != PASSIVE_LEVEL ||
+        FlagOn(sp->FileObject->Flags, FO_NO_INTERMEDIATE_BUFFERING | FO_CACHE_SUPPORTED) ||
+        node->inline_data || node->unsupported) return FALSE;
+    BOOLEAN copied = F2TrySmallRead(v, node, c->Fcb->Verity, (uint64_t)offset, out->Data, out->Length, done, irp);
+    /* Gate may have been released, even if the caller has to read again. */
+    *status = CheckReadResult(v, c, irp, sp, STATUS_SUCCESS);
+    return copied || !NT_SUCCESS(*status);
+}
+
 static NTSTATUS ReadFileData(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp,
                              OUTPUT *out, PULONG_PTR written)
 {
@@ -375,6 +389,8 @@ static NTSTATUS ReadFileData(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION 
      * routine releases our bounce buffer. Poll between logical blocks. */
     NTSTATUS status;
     if (TryCachedRead(v, c, irp, sp, offset, out, &received, &status)) {
+        if (!NT_SUCCESS(status)) return status;
+    } else if (TrySmallRead(v, c, irp, sp, offset, out, &received, &status)) {
         if (!NT_SUCCESS(status)) return status;
     } else if (F2TryPrivateRead(v, &c->Fcb->Node, (uint64_t)offset, out->Data, out->Length,
                                 &received, irp, &status)) {

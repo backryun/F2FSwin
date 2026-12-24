@@ -746,9 +746,9 @@ The file object stays referenced by the section until final close.
 Buffered reads of up to 128 KiB at `PASSIVE_LEVEL` can use the Windows
 Cache Manager if the file is at least 128 KiB long, or 64 KiB with
 fs-verity. The cache then holds decompressed and verified data. For
-smaller files, setting it up takes longer than it saves. The driver checks
-byte-range locks before each read, including hits. It initializes the
-cache on demand and calls [CcCopyRead](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-cccopyread)
+[smaller files](#small-files), setting it up takes longer than it saves.
+The driver checks byte-range locks before each read, including hits. It
+initializes the cache on demand and calls [CcCopyRead](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-cccopyread)
 without holding the volume lock. A cache miss can issue a paging read
 on the same file. Cleanup waits for in-flight copies on its own handle
 before releasing that handle's cache map. Verification disables further
@@ -777,6 +777,26 @@ bypass the cache. Write-behind is disabled. Small uncached requests,
 inline data and all decoding and verification still use the locked
 parser. It also handles requests when all private readers are busy or
 unavailable.
+
+### Small files
+
+Programs tend to open, read and close the same small files again and
+again. [The driver](contents.c) keeps the contents of files below the
+limits above in up to 32 MiB of paged pool per volume and drops the
+least recently used ones first. Like the Windows cache, it holds decompressed
+and verified data. Contents outlive the handle. Verification and dismount
+discard them.
+
+The first buffered read at `PASSIVE_LEVEL` fetches the whole file, even
+if the request is shorter. If any part of it cannot be read, nothing is
+kept and only the requested range is read, so damage elsewhere in the
+file does not fail the request. The same happens when memory is short.
+Unbuffered and paging reads never use these copies. Data stored in the
+inode has its own cache.
+
+The [small file test](tests/Test-GuestSmallFiles.ps1) compares random
+pieces read by several threads with unbuffered reads and checks that
+reading the files again never reaches the disk.
 
 Allocation queries use the same pool for address walks covering at least
 4 MiB of a file. This includes sparse and compressed storage sizes and

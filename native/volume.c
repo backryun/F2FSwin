@@ -360,6 +360,26 @@ NTSTATUS F2ScanAllocation(F2_VCB *v, const F2_NODE *node, uint64_t offset, uint6
     return status;
 }
 
+/* Read a small file from start to end into a private buffer. */
+BOOLEAN F2ReadWhole(F2_VCB *v, const F2_NODE *node, const F2_VERITY *proof, PUCHAR out, PIRP irp)
+{
+    uint32_t done = 0, size = (uint32_t)node->size;
+    int rc;
+    F2_READER *reader = NULL;
+    /* With Gate held, the parser can use the cached metadata. Let others in
+     * only when they are waiting. */
+    if (!proof && !node->compression && !node->cluster_pages && node->size > v->Fs.block_size &&
+        ExGetExclusiveWaiterCount(&v->Gate)) reader = BeginPrivateRead(v, node);
+    __try {
+        if (proof) rc = f2_read_verified(&v->Fs, node, proof, 0, out, size, &done, &irp->Cancel);
+        else if (reader) rc = f2_read_cancellable(&reader->Fs, &reader->Node, 0, out, size, &done, &irp->Cancel);
+        else rc = f2_read_cancellable(&v->Fs, node, 0, out, size, &done, &irp->Cancel);
+    } __finally {
+        if (reader) EndPrivateRead(v, reader);
+    }
+    return (BOOLEAN)(rc == F2_OK && done == size);
+}
+
 BOOLEAN F2TryPrivateRead(F2_VCB *v, const F2_NODE *node, uint64_t offset, PUCHAR out,
                          uint32_t length, uint32_t *done, PIRP irp, NTSTATUS *status)
 {
@@ -534,6 +554,7 @@ static VOID FreeReadBuffers(F2_VCB *v)
     F2DropNames(v);
     F2DropInodes(v);
     F2DropBlocks(v);
+    F2DropContents(v);
     FreeWorkspace(v);
     FreeRecovery(&v->Fs);
     if (v->Scratch) ExFreePoolWithTag(v->Scratch, F2_TAG);
@@ -695,6 +716,7 @@ NTSTATUS F2Verify(F2_VCB *v, PVPB vpb)
     F2DropNames(v);
     F2DropInodes(v);
     F2DropBlocks(v);
+    F2DropContents(v);
     F2_VOLUME *check = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*check), F2_TAG);
     if (!check) return STATUS_INSUFFICIENT_RESOURCES;
     ULONGLONG capacity = 0;
