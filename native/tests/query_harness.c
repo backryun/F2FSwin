@@ -4,6 +4,25 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* The searches below change the directories behind them, so path.c must not
+ * remember anything unless a test asks for it. */
+#define F2FindChild FindChild
+#define F2KeepChild KeepChild
+#include "../children.c"
+#undef F2FindChild
+#undef F2KeepChild
+static BOOLEAN useChildren;
+
+BOOLEAN F2FindChild(const F2_VCB *v, ULONG parent, BOOLEAN sensitive, PCUNICODE_STRING name, F2_NODE *node)
+{
+    return useChildren && FindChild(v, parent, sensitive, name, node);
+}
+
+VOID F2KeepChild(F2_VCB *v, ULONG parent, BOOLEAN sensitive, PCUNICODE_STRING name, const F2_NODE *node)
+{
+    if (useChildren) KeepChild(v, parent, sensitive, name, node);
+}
+
 #define Check(c) do { if (!(c)) { fprintf(stderr, "line %d: %s\n", __LINE__, #c); exit(1); } } while (0)
 
 DECLSPEC_IMPORT BOOLEAN NTAPI RtlIsNameInUnUpcasedExpression(PUNICODE_STRING, PUNICODE_STRING, BOOLEAN, PWCH);
@@ -32,6 +51,16 @@ static BOOLEAN NTAPI Match(PUNICODE_STRING p, PUNICODE_STRING n, BOOLEAN ignore,
     return RtlIsNameInUnUpcasedExpression(p, n, ignore, table);
 }
 
+/* Counts the shared owners, or -1 for the exclusive one. */
+static LONG pushLock;
+static VOID FASTCALL LockShared(PEX_PUSH_LOCK lock, ULONG flags) { Check(lock && !flags && pushLock >= 0); ++pushLock; }
+static VOID FASTCALL UnlockShared(PEX_PUSH_LOCK lock, ULONG flags) { Check(lock && !flags && pushLock > 0); --pushLock; }
+static VOID FASTCALL LockExclusive(PEX_PUSH_LOCK lock, ULONG flags) { Check(lock && !flags && !pushLock); pushLock = -1; }
+static VOID FASTCALL UnlockExclusive(PEX_PUSH_LOCK lock, ULONG flags) { Check(lock && !flags && pushLock == -1); pushLock = 0; }
+VOID (FASTCALL *__imp_ExAcquirePushLockSharedEx)(PEX_PUSH_LOCK, ULONG) = LockShared;
+VOID (FASTCALL *__imp_ExReleasePushLockSharedEx)(PEX_PUSH_LOCK, ULONG) = UnlockShared;
+VOID (FASTCALL *__imp_ExAcquirePushLockExclusiveEx)(PEX_PUSH_LOCK, ULONG) = LockExclusive;
+VOID (FASTCALL *__imp_ExReleasePushLockExclusiveEx)(PEX_PUSH_LOCK, ULONG) = UnlockExclusive;
 PVOID (NTAPI *__imp_ExAllocatePool2)(POOL_FLAGS, SIZE_T, ULONG) = Alloc;
 VOID (NTAPI *__imp_ExFreePoolWithTag)(PVOID, ULONG) = Free;
 BOOLEAN (NTAPI *__imp_FsRtlIsNameInUnUpcasedExpression)(PUNICODE_STRING, PUNICODE_STRING, BOOLEAN, PWCH) = Match;
@@ -2405,6 +2434,7 @@ static uint8_t SmallByte(ULONG ino, uint64_t offset) { return (uint8_t)(ino * 31
 BOOLEAN F2ReadWhole(F2_VCB *v, const F2_NODE *node, const F2_VERITY *proof, PUCHAR out, PIRP source)
 {
     Check(v == &volume && source == &request && proof == (node->verity ? (const F2_VERITY *)output : NULL));
+    Check(!pushLock); /* Gate can be released here. */
     ++wholeCalls;
     void (*hook)(void) = wholeHook;
     wholeHook = NULL;
@@ -2427,6 +2457,26 @@ static void SmallRead(ULONG ino, uint64_t size, uint64_t offset, uint32_t length
     Check(wholeCalls - before == calls && done == min(length, size - offset));
     for (uint32_t i = 0; i < done; ++i) Check(smallOut[i] == SmallByte(ino, offset + i));
     Check(done == sizeof(smallOut) || smallOut[done] == 0xA5);
+    Check(!pushLock);
+}
+
+/* The path without Gate never reads, allocates or waits for a read. */
+static BOOLEAN SmallCopy(ULONG ino, uint64_t size, uint64_t offset, uint32_t length)
+{
+    F2_NODE node = {0};
+    uint32_t done = 0;
+    ULONG before = wholeCalls;
+    SIZE_T held = allocations;
+    node.ino = ino;
+    node.block = ino + 7;
+    node.size = size;
+    memset(smallOut, 0xA5, sizeof(smallOut));
+    BOOLEAN copied = F2CopyContents(&volume, &node, offset, smallOut, length, &done);
+    Check(wholeCalls == before && allocations == held && !pushLock);
+    Check(done == (copied ? min(length, size - offset) : 0));
+    for (uint32_t i = 0; i < done; ++i) Check(smallOut[i] == SmallByte(ino, offset + i));
+    Check(smallOut[done] == 0xA5);
+    return copied;
 }
 
 static void SmallOther(void)
@@ -2441,7 +2491,11 @@ static void SmallFiles(void)
     F2_NODE node = {0};
     uint32_t done = 0;
     Check(!allocations);
+    Check(!SmallCopy(500, 5000, 0, 5000));
     SmallRead(500, 5000, 100, 50, 1);
+    Check(SmallCopy(500, 5000, 0, 5000) && SmallCopy(500, 5000, 4990, 100));
+    Check(!SmallCopy(500, 5000, 5000, 1) && !SmallCopy(500, 5001, 0, 1) && !SmallCopy(501, 5000, 0, 1));
+    Check(!SmallCopy(500, F2_CACHE_READ_LIMIT, 0, 1));
     SmallRead(500, 5000, 0, 5000, 0);
     SmallRead(500, 5000, 4990, 100, 0);
     SmallRead(500 + 1024, 5000, 0, 5000, 1); /* Same bucket */
@@ -2481,16 +2535,17 @@ static void SmallFiles(void)
     SmallRead(902, 5000, 0, 5000, 0);
     F2DropContents(&volume);
     F2DropContents(&volume);
-    Check(!allocations && !volume.Contents);
+    Check(!allocations && !volume.Contents && !SmallCopy(500, 5000, 0, 1));
 
     /* 100,000 bytes take 25 pages, so 327 files fit. Keep one in use. */
     for (ULONG i = 0; i < 400; ++i) {
         SmallRead(2000 + i, 100000, i, 16, 1);
-        SmallRead(2000, 100000, 0, 16, 0);
+        Check(SmallCopy(2000, 100000, 0, 16));
     }
     Check(allocations == 328);
     for (ULONG i = 400 - 326; i < 400; ++i) SmallRead(2000 + i, 100000, 0, 1, 0);
     SmallRead(2001, 100000, 0, 1, 1);
+    Check(allocations == 328); /* All were in use, so one pass cleared them and took the oldest. */
     F2DropContents(&volume);
     Check(!allocations);
 
@@ -2500,6 +2555,106 @@ static void SmallFiles(void)
     SmallRead(700, 300, 0, 300, 1);
     Check(!allocations);
     puts("PASS small file contents, races while released, errors, eviction and low memory.");
+}
+
+static BOOLEAN HasChild(ULONG parent, BOOLEAN sensitive, PCWSTR text, ULONG ino)
+{
+    F2_NODE node = {0};
+    UNICODE_STRING name;
+    RtlInitUnicodeString(&name, text);
+    if (!FindChild(&volume, parent, sensitive, &name, &node)) return FALSE;
+    Check(node.ino == ino && node.block == ino + 7 && node.size == 3 * (uint64_t)ino);
+    return TRUE;
+}
+
+static void AddChild(ULONG parent, BOOLEAN sensitive, PCWSTR text, ULONG ino)
+{
+    F2_NODE node = {0};
+    UNICODE_STRING name;
+    RtlInitUnicodeString(&name, text);
+    node.ino = ino;
+    node.block = ino + 7;
+    node.size = 3 * (uint64_t)ino;
+    KeepChild(&volume, parent, sensitive, &name, &node);
+}
+
+/* Like CheckPath, but the names stay in memory. */
+static void KnownPath(PCWSTR path)
+{
+    F2_CCB resolved;
+    F2_NODE node;
+    Check(ResolvePath(path, NULL, 0, 0, &resolved, &node) == STATUS_SUCCESS);
+    CheckName(L"\\Sub\\Nested\\Child", resolved.Name.Buffer, resolved.Name.Length);
+    Check(node.ino == LINK_CHILD && node.kind == F2_FILE && resolved.ParentIno == LINK_NESTED);
+    ReleasePath(&resolved);
+}
+
+static void KnownNames(void)
+{
+    WCHAR text[F2_NAME_MAX + 1];
+    F2_CCB resolved;
+    F2_NODE node;
+    Check(!allocations && !HasChild(3, FALSE, L"a", 10));
+    AddChild(3, FALSE, L"a", 10);
+    AddChild(3, FALSE, L"A", 11);
+    AddChild(3, TRUE, L"a", 12);
+    AddChild(4, FALSE, L"a", 13);
+    Check(HasChild(3, FALSE, L"a", 10) && HasChild(3, FALSE, L"A", 11));
+    Check(HasChild(3, TRUE, L"a", 12) && HasChild(4, FALSE, L"a", 13));
+    Check(!HasChild(3, TRUE, L"A", 0) && !HasChild(5, FALSE, L"a", 0) && !HasChild(3, FALSE, L"aa", 0) && !HasChild(3, FALSE, L"", 0));
+    Check(allocations == 2);
+    /* The longest names fill the pages first. Go around one and a half times. */
+    for (ULONG i = 0; i < F2_NAME_MAX; ++i) text[i] = L'n';
+    text[F2_NAME_MAX] = 0;
+    const ULONG row = RowBytes(F2_NAME_MAX * sizeof(WCHAR)), each = PAGE_BYTES / row, all = MAX_PAGES * each;
+    for (ULONG i = 0; i < all + all / 2; ++i) {
+        text[i % 7] = (WCHAR)(L'a' + i % 26);
+        AddChild(100 + i, FALSE, text, 1000 + i);
+        Check(HasChild(100 + i, FALSE, text, 1000 + i));
+        text[i % 7] = L'n';
+    }
+    ULONG present = 0;
+    for (ULONG i = 0; i < all + all / 2; ++i) {
+        text[i % 7] = (WCHAR)(L'a' + i % 26);
+        BOOLEAN found = HasChild(100 + i, FALSE, text, 1000 + i);
+        Check(found || i < all / 2 + each);
+        present += found;
+        text[i % 7] = L'n';
+    }
+    Check(present <= all && present >= all - each && !HasChild(3, FALSE, L"a", 10));
+    Check(allocations == 1 + MAX_PAGES);
+    F2DropChildren(&volume);
+    F2DropChildren(&volume);
+    Check(!allocations && !volume.Children);
+
+    failAllocation = 1;
+    AddChild(3, FALSE, L"a", 10);
+    Check(!allocations && !HasChild(3, FALSE, L"a", 10));
+    failAllocation = 2;
+    AddChild(3, FALSE, L"a", 10);
+    Check(allocations == 1 && !HasChild(3, FALSE, L"a", 10));
+    AddChild(3, FALSE, L"a", 10);
+    Check(allocations == 2 && HasChild(3, FALSE, L"a", 10));
+    F2DropChildren(&volume);
+
+    /* A path that was resolved before needs neither the directories nor the
+     * inodes. Another spelling still finds the one on the disk. */
+    TestLinks = useChildren = TRUE;
+    KnownPath(L"\\Sub\\Nested\\Child");
+    ULONG searches = nextCalls + probeCalls, inodes = inodeCalls;
+    KnownPath(L"\\Sub\\Nested\\Child");
+    Check(nextCalls + probeCalls == searches && inodeCalls == inodes);
+    KnownPath(L"\\SUB\\nested\\CHILD");
+    Check(nextCalls + probeCalls > searches);
+    Check(ResolvePath(L"\\SUB\\Nested\\Child", NULL, SL_CASE_SENSITIVE, 0, &resolved, &node) == STATUS_OBJECT_PATH_NOT_FOUND);
+    ReleasePath(&resolved);
+    Check(ResolvePath(L"\\Sub\\Nested\\Child\\more", NULL, 0, 0, &resolved, &node) == STATUS_NOT_A_DIRECTORY);
+    ReleasePath(&resolved);
+    TestLinks = useChildren = FALSE;
+    F2DropChildren(&volume);
+    F2DropNames(&volume);
+    Check(!allocations);
+    puts("PASS known names, case, replacement of the oldest, low memory and repeated paths.");
 }
 
 int main(void)
@@ -2519,6 +2674,7 @@ int main(void)
     ExtendedAttributes();
     CachedBlocks();
     SmallFiles();
+    KnownNames();
     puts("PASS  WDK query object and NTDLL string routines. UTF-8, name filtering, directory flags, case, pagination, boundary lengths, SEH and file/volume attributes.");
     return 0;
 }

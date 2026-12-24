@@ -152,7 +152,25 @@ static int TransferBlocks(const F2_VCB *v, F2_BLOCK_IO *io, BOOLEAN verifying,
 
 int F2ReadDevice(F2_VCB *v, uint64_t block, uint32_t count, uint8_t *out)
 {
-    return TransferBlocks(v, &v->Io, v->Verifying, block, count, out);
+    v->GateReads = TRUE;
+    int rc = TransferBlocks(v, &v->Io, v->Verifying, block, count, out);
+    v->GateReads = FALSE;
+    return rc;
+}
+
+/* Most requests hold Gate for a few microseconds, less than it takes to wake
+ * a thread. Once one sleeps, every request after it has to queue as well.
+ * Poll first, unless the owner waits for the disk. */
+VOID F2AcquireGate(F2_VCB *v)
+{
+    ULONG64 counter;
+    if (ExAcquireResourceExclusiveLite(&v->Gate, FALSE)) return;
+    ULONGLONG since = KeQueryInterruptTimePrecise(&counter);
+    while (!v->GateReads && KeQueryInterruptTimePrecise(&counter) - since < F2_GATE_POLL) {
+        for (ULONG i = 0; i < 32; ++i) YieldProcessor();
+        if (ExAcquireResourceExclusiveLite(&v->Gate, FALSE)) return;
+    }
+    ExAcquireResourceExclusiveLite(&v->Gate, TRUE);
 }
 
 /* The parser reads its metadata one filesystem block at a time. File data
@@ -331,7 +349,7 @@ static VOID EndPrivateRead(F2_VCB *v, F2_READER *reader)
 {
     InterlockedExchange(&reader->Busy, 0);
     ExReleaseRundownProtection(&v->Reads);
-    ExAcquireResourceExclusiveLite(&v->Gate, TRUE);
+    F2AcquireGate(v);
 }
 
 /* Long address walks can otherwise stall every open on this volume.
@@ -371,7 +389,8 @@ BOOLEAN F2ReadWhole(F2_VCB *v, const F2_NODE *node, const F2_VERITY *proof, PUCH
     if (!proof && !node->compression && !node->cluster_pages && node->size > v->Fs.block_size &&
         ExGetExclusiveWaiterCount(&v->Gate)) reader = BeginPrivateRead(v, node);
     __try {
-        if (proof) rc = f2_read_verified(&v->Fs, node, proof, 0, out, size, &done, &irp->Cancel);
+        if (F2TryInlineRead(v, node, 0, out, size, &done, 0, 0)) rc = F2_OK;
+        else if (proof) rc = f2_read_verified(&v->Fs, node, proof, 0, out, size, &done, &irp->Cancel);
         else if (reader) rc = f2_read_cancellable(&reader->Fs, &reader->Node, 0, out, size, &done, &irp->Cancel);
         else rc = f2_read_cancellable(&v->Fs, node, 0, out, size, &done, &irp->Cancel);
     } __finally {
@@ -552,6 +571,7 @@ static VOID FreeReadBuffers(F2_VCB *v)
 {
     F2DropLinkIndex(v);
     F2DropNames(v);
+    F2DropChildren(v);
     F2DropInodes(v);
     F2DropBlocks(v);
     F2DropContents(v);
@@ -632,7 +652,9 @@ NTSTATUS F2Mount(PDRIVER_OBJECT driver, PIO_STACK_LOCATION stack)
         return status;
     }
     InitializeListHead(&v->Files);
+    InitializeListHead(&v->Kept);
     InitializeListHead(&v->Notify);
+    ExInitializePushLock(&v->ContentsLock);
     ExInitializeRundownProtection(&v->Lifetime);
     ExInitializeRundownProtection(&v->Reads);
     __try {
@@ -707,6 +729,7 @@ NTSTATUS F2Mount(PDRIVER_OBJECT driver, PIO_STACK_LOCATION stack)
 NTSTATUS F2Verify(F2_VCB *v, PVPB vpb)
 {
     if (v->Dismounted || v->Vpb != vpb) return STATUS_WRONG_VOLUME;
+    F2DropKeptStreams(v);
     /* A view can outlive its handle. Never purge a live mapping or
      * serve future buffered reads from a pre-verify cache map. */
     for (PLIST_ENTRY entry = v->Files.Flink; entry != &v->Files; entry = entry->Flink)
@@ -714,6 +737,7 @@ NTSTATUS F2Verify(F2_VCB *v, PVPB vpb)
     F2DrainReads(v);
     F2DropLinkIndex(v);
     F2DropNames(v);
+    F2DropChildren(v);
     F2DropInodes(v);
     F2DropBlocks(v);
     F2DropContents(v);
@@ -822,6 +846,7 @@ VOID F2Detach(F2_VCB *v)
     v->DismountPending = FALSE;
     v->Dismounted = TRUE;
     F2DrainReads(v);
+    F2DropKeptStreams(v);
     F2DropLocks(v);
     FsRtlNotifyCleanupAll(v->NotifySync, &v->Notify);
     FreeReadBuffers(v);

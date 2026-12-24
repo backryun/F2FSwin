@@ -192,8 +192,8 @@ static int Probe(F2_VCB *v, F2_NODE *dir, PCUNICODE_STRING part, const F2_NAME_K
 
 /* Exact matches take precedence. Do not pick a file arbitrarily if multiple
  * on-disk names have the same case-insensitive spelling. */
-static NTSTATUS Child(F2_VCB *v, F2_NODE *node, PCUNICODE_STRING part, BOOLEAN sensitive,
-                      F2_SPELLING *spelling)
+static NTSTATUS SearchChild(F2_VCB *v, F2_NODE *node, PCUNICODE_STRING part, BOOLEAN sensitive,
+                            F2_SPELLING *spelling)
 {
     F2_ENTRY entry;
     WCHAR wide[F2_NAME_MAX + 1];
@@ -202,8 +202,6 @@ static NTSTATUS Child(F2_VCB *v, F2_NODE *node, PCUNICODE_STRING part, BOOLEAN s
     uint64_t cursor = 0;
     uint32_t found = 0;
     BOOLEAN ambiguous = FALSE;
-    if (node->kind != F2_DIR) return STATUS_NOT_A_DIRECTORY;
-    if (node->unsupported) return STATUS_NOT_SUPPORTED;
     BOOLEAN fold = node->casefold && !sensitive;
     if (fold) {
         NTSTATUS status = F2NameKey(v, part, &key);
@@ -288,6 +286,26 @@ static NTSTATUS Child(F2_VCB *v, F2_NODE *node, PCUNICODE_STRING part, BOOLEAN s
     if (ambiguous) return STATUS_OBJECT_NAME_COLLISION;
     if (!found) return STATUS_OBJECT_NAME_NOT_FOUND;
     return F2Status(v, F2ChildInode(v, found, node));
+}
+
+static NTSTATUS Child(F2_VCB *v, F2_NODE *node, PCUNICODE_STRING part, BOOLEAN sensitive,
+                      F2_SPELLING *spelling)
+{
+    if (node->kind != F2_DIR) return STATUS_NOT_A_DIRECTORY;
+    if (node->unsupported) return STATUS_NOT_SUPPORTED;
+    ULONG parent = node->ino;
+    if (F2FindChild(v, parent, sensitive, part, node)) {
+        if (spelling) {
+            spelling->Length = part->Length;
+            RtlCopyMemory(spelling->Buffer, part->Buffer, part->Length);
+        }
+        return STATUS_SUCCESS;
+    }
+    NTSTATUS status = SearchChild(v, node, part, sensitive, spelling);
+    if (NT_SUCCESS(status) && spelling && spelling->Length == part->Length &&
+        RtlEqualMemory(spelling->Buffer, part->Buffer, part->Length))
+        F2KeepChild(v, parent, sensitive, part, node);
+    return status;
 }
 
 /* Resolve Linux paths here, never in the Windows object namespace. The

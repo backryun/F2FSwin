@@ -37,10 +37,15 @@ VOID F2Trace(F2_VCB *v, PCWSTR action, F2_CCB *c, ULONG detail)
 /* Keyword 2 traces inline files only. The volume gate stays held for
  * these operations, so private reader traffic cannot inflate the delta.
  * Log a mount-local open ID, never a name, an address or file data. */
+static BOOLEAN TracesInline(VOID)
+{
+    return LifetimeProvider && EtwProviderEnabled(LifetimeProvider, 4, 2);
+}
+
 static VOID TraceInline(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp,
                         PCWSTR action, ULONG before, NTSTATUS status)
 {
-    if (!LifetimeProvider || !EtwProviderEnabled(LifetimeProvider, 4, 2)) return;
+    if (!TracesInline()) return;
     WCHAR line[144];
     if (NT_SUCCESS(RtlStringCchPrintfW(line, RTL_NUMBER_OF(line),
         L"F2I %lu %lu %lu %ws %lx %lx %lu %lu %lx",
@@ -228,16 +233,24 @@ static VOID ReleaseCacheWork(PVOID context)
     FsRtlExitFileSystem();
 }
 
-/* Checks for FastRead without Gate. Its file object keeps the CCB, the FCB,
+/* Checks for requests without Gate. Their file object keeps the CCB, the FCB,
  * the VPB and the volume device, but not f->Locks. Verification, removal and
  * byte-range locks can start at any time. */
+static BOOLEAN IsUsable(const volatile F2_VCB *v)
+{
+    return !v->Dismounted && !v->DismountPending && !v->Removing && !v->LockOwner &&
+        !FlagOn(*(const volatile ULONG *)&v->Vpb->RealDevice->Flags, DO_VERIFY_VOLUME);
+}
+
+static BOOLEAN CanRead(const volatile F2_VCB *v, const volatile F2_CCB *c)
+{
+    return !c->Fcb->RangeLocked && !c->Cleaned && IsUsable(v);
+}
+
 static BOOLEAN CanReadFast(const volatile F2_VCB *v, const volatile F2_CCB *c)
 {
     const volatile F2_FCB *f = c->Fcb;
-    return !f->RangeLocked &&
-        !f->CacheDisabled && !f->CacheStarting && !c->Cleaned &&
-        !v->Dismounted && !v->DismountPending && !v->Removing && !v->LockOwner &&
-        !FlagOn(*(const volatile ULONG *)&v->Vpb->RealDevice->Flags, DO_VERIFY_VOLUME);
+    return !f->CacheDisabled && !f->CacheStarting && CanRead(v, c);
 }
 
 /* Copy data that is already resident. Everything else takes the IRP path,
@@ -327,7 +340,7 @@ static BOOLEAN TryCachedRead(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION 
             result.Status = GetExceptionCode();
         }
     } __finally {
-        ExAcquireResourceExclusiveLite(&v->Gate, TRUE);
+        F2AcquireGate(v);
         if (initialize) f->CacheStarting = FALSE;
         ExReleaseRundownProtection(&c->CachedReads);
     }
@@ -355,11 +368,66 @@ static BOOLEAN TrySmallRead(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION s
     const F2_NODE *node = &c->Fcb->Node;
     if (FlagOn(irp->Flags, IRP_PAGING_IO | IRP_NOCACHE) || KeGetCurrentIrql() != PASSIVE_LEVEL ||
         FlagOn(sp->FileObject->Flags, FO_NO_INTERMEDIATE_BUFFERING | FO_CACHE_SUPPORTED) ||
-        node->inline_data || node->unsupported) return FALSE;
+        (node->inline_data && TracesInline()) || node->unsupported) return FALSE;
     BOOLEAN copied = F2TrySmallRead(v, node, c->Fcb->Verity, (uint64_t)offset, out->Data, out->Length, done, irp);
     /* Gate may have been released, even if the caller has to read again. */
     *status = CheckReadResult(v, c, irp, sp, STATUS_SUCCESS);
     return copied || !NT_SUCCESS(*status);
+}
+
+/* Sign-extend the WDK's 32-bit sentinel. 0x00000000fffffffe is a real offset. */
+static LONGLONG ReadOffset(PIO_STACK_LOCATION sp)
+{
+    LONGLONG offset = sp->Parameters.Read.ByteOffset.QuadPart;
+    return offset == (LONG)FILE_USE_FILE_POINTER_POSITION && FlagOn(sp->FileObject->Flags, FO_SYNCHRONOUS_IO) ?
+        sp->FileObject->CurrentByteOffset.QuadPart : offset;
+}
+
+/* Answer from memory without Gate. The name of a handle and the snapshot of
+ * its inode never change. FALSE sends the request down the normal path. */
+static BOOLEAN AnswerFast(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp, const OUTPUT *out,
+                          PULONG_PTR written, NTSTATUS *status)
+{
+    PFILE_OBJECT file = sp->FileObject;
+    F2_CCB *c = file ? file->FsContext2 : NULL;
+    if (!c || c->Volume || irp->Cancel || KeGetCurrentIrql() != PASSIVE_LEVEL || TracesInline() || !IsUsable(v))
+        return FALSE;
+    if (sp->MajorFunction == IRP_MJ_QUERY_INFORMATION) {
+        switch (sp->Parameters.QueryFile.FileInformationClass) {
+        case FileBasicInformation:
+        case FileStandardInformation:
+        case FileStandardLinkInformation:
+        case FileInternalInformation:
+        case FilePositionInformation:
+        case FileAttributeTagInformation:
+        case FileNameInformation:
+        case FileNormalizedNameInformation:
+        case FileNetworkOpenInformation:
+        case FileStatInformation:
+            *status = F2QueryFile(v, irp, c, file, sp->Parameters.QueryFile.FileInformationClass,
+                                  out->Data, out->Length, written);
+            return TRUE;
+        default:
+            return FALSE; /* May need the parser. */
+        }
+    }
+    const F2_NODE *node = &c->Fcb->Node;
+    if (sp->MajorFunction != IRP_MJ_READ || node->kind != F2_FILE || !out->Length ||
+        FlagOn(irp->Flags, IRP_PAGING_IO | IRP_NOCACHE) || !CanRead(v, c)) return FALSE;
+    LONGLONG offset = ReadOffset(sp);
+    if (offset < 0) return FALSE;
+    if ((ULONGLONG)offset >= node->size) {
+        *status = STATUS_END_OF_FILE;
+        return TRUE;
+    }
+    uint32_t received;
+    if (FlagOn(file->Flags, FO_NO_INTERMEDIATE_BUFFERING | FO_CACHE_SUPPORTED) ||
+        !F2CopyContents(v, node, (uint64_t)offset, out->Data, out->Length, &received) ||
+        irp->Cancel || !CanRead(v, c)) return FALSE;
+    if (FlagOn(file->Flags, FO_SYNCHRONOUS_IO)) file->CurrentByteOffset.QuadPart = offset + received;
+    *written = received;
+    *status = STATUS_SUCCESS;
+    return TRUE;
 }
 
 static NTSTATUS ReadFileData(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp,
@@ -370,10 +438,7 @@ static NTSTATUS ReadFileData(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION 
     if (c->Fcb->Node.kind == F2_SYMLINK) return STATUS_INVALID_DEVICE_REQUEST;
     if (c->Fcb->Node.kind != F2_FILE) return STATUS_FILE_IS_A_DIRECTORY;
     if (out->Length == 0) return STATUS_SUCCESS;
-    LONGLONG offset = sp->Parameters.Read.ByteOffset.QuadPart;
-    /* Sign-extend the WDK's 32-bit sentinel. 0x00000000fffffffe is a real offset. */
-    if (offset == (LONG)FILE_USE_FILE_POINTER_POSITION && FlagOn(sp->FileObject->Flags, FO_SYNCHRONOUS_IO))
-        offset = sp->FileObject->CurrentByteOffset.QuadPart;
+    LONGLONG offset = ReadOffset(sp);
     if (offset < 0) return STATUS_INVALID_PARAMETER;
     if ((ULONGLONG)offset >= c->Fcb->Node.size) return STATUS_END_OF_FILE;
     if (!paging && c->Fcb->Locks) {
@@ -796,8 +861,8 @@ static NTSTATUS DispatchVolume(PDEVICE_OBJECT device, PIRP irp, PIO_STACK_LOCATI
     if (!ExAcquireRundownProtection(&v->Lifetime)) return STATUS_DELETE_PENDING;
     OUTPUT out = { 0 };
     NTSTATUS status = MapOutput(irp, sp, &out);
-    if (NT_SUCCESS(status)) {
-        ExAcquireResourceExclusiveLite(&v->Gate, TRUE);
+    if (NT_SUCCESS(status) && !AnswerFast(v, irp, sp, &out, written, &status)) {
+        F2AcquireGate(v);
         ULONG event = VolumeEvent(v, irp, sp);
         if (event == FSRTL_VOLUME_LOCK || event == FSRTL_VOLUME_DISMOUNT) {
             /* Listeners may close files synchronously. Never call them
@@ -808,16 +873,17 @@ static NTSTATUS DispatchVolume(PDEVICE_OBJECT device, PIRP irp, PIO_STACK_LOCATI
         }
         PSECTION_OBJECT_POINTERS sections = NULL;
         F2_CCB *cleanup = NULL;
+        F2_CLOSED closed = {0};
         __try {
             if (sp->MajorFunction == IRP_MJ_CLEANUP || sp->MajorFunction == IRP_MJ_CLOSE) {
                 F2_CCB *handle = sp->FileObject->FsContext2;
                 if (sp->MajorFunction == IRP_MJ_CLEANUP && handle && !handle->Cleaned &&
                     !handle->Volume && handle->Fcb->Node.kind == F2_FILE) {
                     cleanup = handle;
-                    ++v->CacheCleanups;
+                    InterlockedIncrement(&v->CacheCleanups);
                 }
                 sections = F2ReleaseFile(v, sp->FileObject, IoGetRequestorProcess(irp),
-                                         (BOOLEAN)(sp->MajorFunction == IRP_MJ_CLOSE));
+                                         sp->MajorFunction == IRP_MJ_CLOSE ? &closed : NULL);
                 status = STATUS_SUCCESS;
             } else {
                 status = VolumeRequest(v, irp, sp, &out, written, transferred);
@@ -829,6 +895,7 @@ static NTSTATUS DispatchVolume(PDEVICE_OBJECT device, PIRP irp, PIO_STACK_LOCATI
         }
         if (v->Dismounted && !v->Retiring && !v->FileObjects) F2ScheduleRetirement(v);
         ExReleaseResourceLite(&v->Gate);
+        F2FreeClosed(&closed);
         if (cleanup) {
             ExWaitForRundownProtectionRelease(&cleanup->CachedReads);
             (void)CcUninitializeCacheMap(sp->FileObject, NULL, NULL);
@@ -839,11 +906,7 @@ static NTSTATUS DispatchVolume(PDEVICE_OBJECT device, PIRP irp, PIO_STACK_LOCATI
          * valid. MM may issue CLOSE for a different open synchronously.
          * The current CLEANUP IRP and its FCB stay live until completion. */
         if (sections) (void)MmForceSectionClosed(sections, TRUE);
-        if (cleanup) {
-            ExAcquireResourceExclusiveLite(&v->Gate, TRUE);
-            --v->CacheCleanups;
-            ExReleaseResourceLite(&v->Gate);
-        }
+        if (cleanup) InterlockedDecrement(&v->CacheCleanups);
         if (event == FSRTL_VOLUME_UNLOCK && NT_SUCCESS(status))
             (void)FsRtlNotifyVolumeEvent(sp->FileObject, FSRTL_VOLUME_UNLOCK);
         else if (event == FSRTL_VOLUME_LOCK && !NT_SUCCESS(status))

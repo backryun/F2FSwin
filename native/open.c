@@ -29,11 +29,45 @@ static VOID DestroyFcb(_In_ __drv_freesMem(Mem) F2_FCB *f)
     ExFreePoolWithTag(f, F2_TAG);
 }
 
-static VOID ReleaseStream(F2_FCB *f)
+static VOID UnlinkStream(F2_VCB *v, F2_FCB *f)
 {
-    if (--f->References == 0) {
-        NT_ASSERT(!f->ActiveOpens);
-        RemoveEntryList(&f->Link);
+    F2_FCB **link = &v->Streams[f->Node.ino % F2_STREAM_BUCKETS];
+    while (*link != f) link = &(*link)->Next;
+    *link = f->Next;
+    RemoveEntryList(&f->Link);
+}
+
+static VOID TakeKept(F2_VCB *v, F2_FCB *f)
+{
+    RemoveEntryList(&f->Kept);
+    InitializeListHead(&f->Kept);
+    --v->KeptCount;
+}
+
+/* Filters attach their own state to a stream. Building and freeing it takes
+ * them longer than the rest of an open and makes threads wait for each other.
+ * Keep the streams closed last for the next open. The caller frees the result. */
+#define KEPT_STREAMS 4096u /* Under 1 KiB of nonpaged pool each */
+static F2_FCB *ReleaseStream(F2_VCB *v, F2_FCB *f)
+{
+    if (--f->References) return NULL;
+    NT_ASSERT(!f->ActiveOpens);
+    if (!v->Dismounted && !v->DismountPending && !v->Purging && !f->CacheDisabled) {
+        InsertHeadList(&v->Kept, &f->Kept);
+        if (++v->KeptCount <= KEPT_STREAMS) return NULL;
+        f = CONTAINING_RECORD(v->Kept.Blink, F2_FCB, Kept);
+        TakeKept(v, f);
+    }
+    UnlinkStream(v, f);
+    return f;
+}
+
+VOID F2DropKeptStreams(F2_VCB *v)
+{
+    while (!IsListEmpty(&v->Kept)) {
+        F2_FCB *f = CONTAINING_RECORD(v->Kept.Flink, F2_FCB, Kept);
+        TakeKept(v, f);
+        UnlinkStream(v, f);
         DestroyFcb(f);
     }
 }
@@ -51,7 +85,7 @@ VOID F2PurgeIdleStreams(F2_VCB *v, ULONG allowedOpens)
     PLIST_ENTRY link = v->Files.Flink;
     while (link != &v->Files && !v->Dismounted && !v->Removing) {
         F2_FCB *f = CONTAINING_RECORD(link, F2_FCB, Link);
-        if (f->ActiveOpens || f->Node.kind != F2_FILE) {
+        if (!f->References || f->ActiveOpens || f->Node.kind != F2_FILE) {
             link = link->Flink;
             continue;
         }
@@ -71,7 +105,8 @@ VOID F2PurgeIdleStreams(F2_VCB *v, ULONG allowedOpens)
         } __finally {
             ExAcquireResourceExclusiveLite(&v->Gate, TRUE);
             link = f->Link.Flink;
-            ReleaseStream(f);
+            f = ReleaseStream(v, f);
+            if (f) DestroyFcb(f);
             if (AbnormalTermination()) v->Purging = FALSE;
         }
     }
@@ -91,8 +126,8 @@ VOID F2PurgeIdleStreams(F2_VCB *v, ULONG allowedOpens)
 
 static NTSTATUS GetStream(F2_VCB *v, const F2_NODE *node, F2_FCB **result)
 {
-    for (PLIST_ENTRY link = v->Files.Flink; link != &v->Files; link = link->Flink) {
-        F2_FCB *current = CONTAINING_RECORD(link, F2_FCB, Link);
+    F2_FCB **bucket = &v->Streams[node->ino % F2_STREAM_BUCKETS];
+    for (F2_FCB *current = *bucket; current; current = current->Next) {
         if (current->Node.ino == node->ino) {
             if (current->Node.block != node->block || current->Node.verity != node->verity ||
                 current->Node.size != node->size) return STATUS_FILE_CORRUPT_ERROR;
@@ -137,7 +172,10 @@ static NTSTATUS GetStream(F2_VCB *v, const F2_NODE *node, F2_FCB **result)
         f->Header.AllocationSize.QuadPart = (LONGLONG)((node->size + mask) & ~mask);
     }
     f->Node = *node;
+    InitializeListHead(&f->Kept);
     InsertTailList(&v->Files, &f->Link);
+    f->Next = *bucket;
+    *bucket = f;
     *result = f;
     return STATUS_SUCCESS;
 }
@@ -150,7 +188,7 @@ static VOID FreeOpen(_In_ __drv_freesMem(Mem) F2_CCB *c)
     ExFreePoolWithTag(c, F2_TAG);
 }
 
-PSECTION_OBJECT_POINTERS F2ReleaseFile(F2_VCB *v, PFILE_OBJECT file, PEPROCESS process, BOOLEAN close)
+PSECTION_OBJECT_POINTERS F2ReleaseFile(F2_VCB *v, PFILE_OBJECT file, PEPROCESS process, F2_CLOSED *closed)
 {
     F2_CCB *c = file ? file->FsContext2 : NULL;
     if (!c) return NULL;
@@ -171,20 +209,27 @@ PSECTION_OBJECT_POINTERS F2ReleaseFile(F2_VCB *v, PFILE_OBJECT file, PEPROCESS p
         SetFlag(file->Flags, FO_CLEANUP_COMPLETE);
         /* Only the pending CLEANUP can keep this open alive for an
          * out-of-gate MM call. Never pass a pointer out on final CLOSE. */
-        if (!close && !c->Volume && f->Node.kind == F2_FILE && !f->ActiveOpens &&
+        if (!closed && !c->Volume && f->Node.kind == F2_FILE && !f->ActiveOpens &&
             (f->Sections.DataSectionObject || f->Sections.ImageSectionObject))
             return &f->Sections;
     }
-    if (!close) return NULL;
+    if (!closed) return NULL;
     file->FsContext2 = NULL;
     file->FsContext = NULL;
     file->SectionObjectPointer = NULL;
     NT_ASSERT(v->FileObjects > v->ActiveOpens);
     --v->FileObjects;
     F2Trace(v, L"close", c, 0);
-    FreeOpen(c);
-    ReleaseStream(f);
+    closed->Handle = c;
+    closed->Stream = ReleaseStream(v, f);
     return NULL;
+}
+
+/* Filters clean up their stream contexts here, so do not hold Gate. */
+VOID F2FreeClosed(const F2_CLOSED *closed)
+{
+    if (closed->Handle) FreeOpen(closed->Handle);
+    if (closed->Stream) DestroyFcb(closed->Stream);
 }
 
 NTSTATUS F2Open(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp)
@@ -231,6 +276,7 @@ NTSTATUS F2Open(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp)
     } else {
         IoSetShareAccess(access, sp->Parameters.Create.ShareAccess, file, &f->Share);
     }
+    if (!IsListEmpty(&f->Kept)) TakeKept(v, f);
     ++f->References;
     ++f->ActiveOpens;
     ++v->FileObjects;

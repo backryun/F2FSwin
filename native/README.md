@@ -312,6 +312,14 @@ data and requests above `PASSIVE_LEVEL` bypass the cache.
 Verification and dismount discard it. The [lookup test](tests/Test-GuestOpen.ps1)
 checks that a repeated lookup never reaches the disk.
 
+The driver also [remembers names it has found](children.c) together with
+the inode behind each, in up to 4 MiB of paged pool per volume. Without
+this, every open decodes the inode of each directory on the path and
+searches it again. Only names spelled as on the disk are kept, separately
+for case-sensitive lookups. Any other spelling takes the normal search
+and still opens the name on the disk. When the space is used up, the
+oldest names make room.
+
 For ordinary directories, a different Windows spelling can select a
 different bucket. During a full scan [the driver](path.c) can index one
 large directory per volume using Windows case-insensitive hashes. It
@@ -778,26 +786,6 @@ inline data and all decoding and verification still use the locked
 parser. It also handles requests when all private readers are busy or
 unavailable.
 
-### Small files
-
-Programs tend to open, read and close the same small files again and
-again. [The driver](contents.c) keeps the contents of files below the
-limits above in up to 32 MiB of paged pool per volume and drops the
-least recently used ones first. Like the Windows cache, it holds decompressed
-and verified data. Contents outlive the handle. Verification and dismount
-discard them.
-
-The first buffered read at `PASSIVE_LEVEL` fetches the whole file, even
-if the request is shorter. If any part of it cannot be read, nothing is
-kept and only the requested range is read, so damage elsewhere in the
-file does not fail the request. The same happens when memory is short.
-Unbuffered and paging reads never use these copies. Data stored in the
-inode has its own cache.
-
-The [small file test](tests/Test-GuestSmallFiles.ps1) compares random
-pieces read by several threads with unbuffered reads and checks that
-reading the files again never reaches the disk.
-
 Allocation queries use the same pool for address walks covering at least
 4 MiB of a file. This includes sparse and compressed storage sizes and
 ordinary allocated-range queries. The driver captures the range input and
@@ -811,6 +799,48 @@ on that snapshot and release it **before** reacquiring the volume lock.
 Verification and removal hold the lock, wait for those readers and discard
 their caches before replacing or freeing the snapshot. On return the
 driver checks the volume and open handle again before publishing a read.
+
+### Small files
+
+Programs tend to open, read and close the same small files again and
+again. [The driver](contents.c) keeps the contents of files below the
+limits above in up to 32 MiB of paged pool per volume. Files that were
+not read for a while go first. Like the Windows cache, it holds decompressed
+and verified data. Contents outlive the handle. Verification and dismount
+discard them.
+
+The first buffered read at `PASSIVE_LEVEL` fetches the whole file, even
+if the request is shorter. If any part of it cannot be read, nothing is
+kept and only the requested range is read, so damage elsewhere in the
+file does not fail the request. The same happens when memory is short.
+Unbuffered and paging reads never use these copies.
+
+The [small file test](tests/Test-GuestSmallFiles.ps1) compares random
+pieces read by several threads with unbuffered reads and checks that
+reading the files again never reaches the disk.
+
+### Opening files from many threads
+
+One lock per volume protects the parser and the caches. Most requests
+hold it for about a microsecond, but putting a thread to sleep and waking
+it up takes ten times as long. With several threads this wait used to
+take most of the time.
+
+* Reads of contents in memory, reads at the end of a file and queries
+  that need only the inode or the name of a handle do not take the lock.
+  They first check that the volume was not removed, locked or marked for
+  verification. A read also requires that no byte-range lock is held
+  anywhere in the file, and repeats these checks after the copy.
+* A request that finds the lock taken polls for up to 50 µs before it
+  sleeps. If the owner is waiting for the disk, it sleeps at once.
+* File system filters attach state to every open file. The driver keeps
+  [up to 4,096 closed files](open.c) per volume, about 2.5 MiB of nonpaged
+  pool, so that the next open can reuse it. Freeing and rebuilding it for
+  every open kept threads waiting for each other. Verification, removal
+  and dismount free these files.
+
+The [parallel test](tests/Test-GuestParallel.ps1) opens, queries and reads
+files from eight threads while the volume is dismounted repeatedly.
 
 ## Cancellation and dismount
 

@@ -25,6 +25,8 @@ typedef struct _F2_FCB {
     ERESOURCE Resource;
     ERESOURCE Paging;
     LIST_ENTRY Link;
+    LIST_ENTRY Kept; /* Empty while a file object uses the stream. */
+    struct _F2_FCB *Next;
     SHARE_ACCESS Share;
     PFILE_LOCK Locks; /* Allocated on the first byte-range lock, shared by inode. */
     ULONG References;
@@ -72,6 +74,7 @@ typedef struct {
 } F2_BLOCK_IO;
 
 #define F2_MAX_READERS 8u
+#define F2_STREAM_BUCKETS 512u
 #define F2_INODE_BUCKETS 64u
 #define F2_INLINE_PAGES 48u
 #define F2_INLINE_PAGE_BYTES 65536u
@@ -84,7 +87,11 @@ typedef struct _F2_VCB {
     struct _F2_READER *Readers[F2_MAX_READERS];
     struct { PUCHAR Data; ULONG Bytes; } Workspace[F2_WORK_COUNT];
     ERESOURCE Gate;
+    volatile BOOLEAN GateReads; /* The owner of Gate waits for the disk. */
     LIST_ENTRY Files;
+    F2_FCB *Streams[F2_STREAM_BUCKETS]; /* Files by inode number. */
+    LIST_ENTRY Kept; /* Streams without file objects, closed last first. */
+    ULONG KeptCount;
     PNOTIFY_SYNC NotifySync;
     LIST_ENTRY Notify; /* Directory change requests, pending until CLEANUP or detach. */
     ULONG ActiveOpens; /* CREATE through the first CLEANUP, or CLOSE if omitted */
@@ -93,7 +100,7 @@ typedef struct _F2_VCB {
     ULONG NextOpenId;
     BOOLEAN DismountPending; /* logical dismount while the owner still holds VPB_LOCKED */
     BOOLEAN Purging;
-    ULONG CacheCleanups;
+    volatile LONG CacheCleanups; /* Can drop to zero without Gate. */
     BOOLEAN Dismounted;
     BOOLEAN Removing;
     PFILE_OBJECT LockOwner;
@@ -110,8 +117,10 @@ typedef struct _F2_VCB {
     struct _F2_LINK_INDEX *LinkIndex;
     ULONG LinkEpoch; /* Changes whenever verification or detach drops the index. */
     struct _F2_NAMES *Names;
+    struct _F2_CHILDREN *Children;
     struct _F2_BLOCKS *Blocks;
     struct _F2_CONTENTS *Contents;
+    EX_PUSH_LOCK ContentsLock; /* Changes need Gate as well. */
     struct _F2_INODE_ROW *Inodes[F2_INODE_BUCKETS];
     PUCHAR InlinePages[F2_INLINE_PAGES];
     ULONG InlinePage, InlineUsed;
@@ -120,6 +129,7 @@ typedef struct _F2_VCB {
 
 /* Gate owns dispatch state. Private readers drop it only after pinning
  * the mount snapshot, and release their pins before reacquiring Gate. */
+VOID F2AcquireGate(F2_VCB *v);
 NTSTATUS F2Status(F2_VCB *v, int code);
 VOID F2DrainReads(F2_VCB *v);
 BOOLEAN F2TryPrivateRead(F2_VCB *v, const F2_NODE *node, uint64_t offset, PUCHAR out,
@@ -151,6 +161,7 @@ static __inline VOID F2CopyParser(F2_VOLUME *fs, const F2_VOLUME *mount, uint8_t
  * lets waiting requests run and repeats the dispatch checks. When *released
  * is set, reload everything that was read from the VCB. */
 #define F2_GATE_SLICE 10000u /* 1 ms */
+#define F2_GATE_POLL 500u /* 50 us */
 NTSTATUS F2YieldGate(F2_VCB *v, const F2_CCB *c, PIRP irp, ULONGLONG *since, BOOLEAN *released);
 VOID F2Trace(F2_VCB *v, PCWSTR action, F2_CCB *c, ULONG detail);
 NTSTATUS F2Mount(PDRIVER_OBJECT driver, PIO_STACK_LOCATION stack);
@@ -165,6 +176,10 @@ NTSTATUS F2OpenListedId(F2_VCB *v, ULONG ino, F2_CCB *c, F2_NODE *node);
 VOID F2IndexParent(F2_VCB *v, const F2_CCB *parent);
 VOID F2DropLinkIndex(F2_VCB *v);
 VOID F2DropNames(F2_VCB *v);
+/* Keep only a name that is spelled as on the disk and was not found before. */
+BOOLEAN F2FindChild(const F2_VCB *v, ULONG parent, BOOLEAN sensitive, PCUNICODE_STRING name, F2_NODE *node);
+VOID F2KeepChild(F2_VCB *v, ULONG parent, BOOLEAN sensitive, PCUNICODE_STRING name, const F2_NODE *node);
+VOID F2DropChildren(F2_VCB *v);
 /* Both take 4 KiB units and return parser codes. F2CachedRead needs PASSIVE_LEVEL. */
 int F2CachedRead(F2_VCB *v, uint64_t block, uint32_t count, uint8_t *out);
 int F2ReadDevice(F2_VCB *v, uint64_t block, uint32_t count, uint8_t *out);
@@ -173,6 +188,9 @@ VOID F2DropBlocks(F2_VCB *v);
 BOOLEAN F2TrySmallRead(F2_VCB *v, const F2_NODE *node, const F2_VERITY *proof, uint64_t offset,
                        PUCHAR out, uint32_t length, uint32_t *done, PIRP irp);
 BOOLEAN F2ReadWhole(F2_VCB *v, const F2_NODE *node, const F2_VERITY *proof, PUCHAR out, PIRP irp);
+/* Needs only a critical region. FALSE if the contents are not in memory. */
+BOOLEAN F2CopyContents(F2_VCB *v, const F2_NODE *node, uint64_t offset, PUCHAR out,
+                       uint32_t length, uint32_t *done);
 VOID F2DropContents(F2_VCB *v);
 VOID F2IndexName(F2_VCB *v, const F2_NODE *dir, uint64_t cursor, uint64_t next,
                  const F2_ENTRY *entry, PCUNICODE_STRING name);
@@ -188,8 +206,15 @@ NTSTATUS F2LinkDirectory(F2_VCB *v, const F2_CCB *parent, const F2_NODE *link, B
 NTSTATUS F2NameKey(const F2_VCB *v, PCUNICODE_STRING name, F2_NAME_KEY *key);
 BOOLEAN F2MatchesKey(const F2_NAME_KEY *key, PCUNICODE_STRING name);
 NTSTATUS F2GetReparse(F2_CCB *c, PVOID buffer, ULONG size, PULONG_PTR written);
-PSECTION_OBJECT_POINTERS F2ReleaseFile(F2_VCB *v, PFILE_OBJECT file, PEPROCESS process, BOOLEAN close);
+/* CLOSE unlinks the handle and perhaps its stream under Gate. Free both after. */
+typedef struct {
+    F2_CCB *Handle;
+    F2_FCB *Stream;
+} F2_CLOSED;
+PSECTION_OBJECT_POINTERS F2ReleaseFile(F2_VCB *v, PFILE_OBJECT file, PEPROCESS process, F2_CLOSED *closed);
+VOID F2FreeClosed(const F2_CLOSED *closed);
 VOID F2DropLocks(F2_VCB *v);
+VOID F2DropKeptStreams(F2_VCB *v);
 VOID F2PurgeIdleStreams(F2_VCB *v, ULONG allowedOpens);
 VOID F2Unlock(F2_VCB *v);
 /* The caller supplies room for F2_NAME_MAX characters. Names that Windows
