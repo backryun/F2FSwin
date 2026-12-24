@@ -18,7 +18,7 @@ Invoke-F2KitBuild -DriverKit -Action {
         '/external:W0',"/external:I$inc\km","/external:I$inc\shared",
         "/Fd$obj\f2fswin-compile.pdb")
     if ($Analyze) { $opts += @('/analyze','/analyze:external-') }
-    $sources = @('f2core','f2verity','f2lz4','f2lzo','f2zstd','f2unicode','path','hardlink','blocks','contents','children','open','ea','query','volume','driver')
+    $sources = @('f2core','f2verity','f2lz4','f2lzo','f2zstd','f2unicode','path','hardlink','blocks','contents','children','open','ea','query','volume','announce','driver')
     $objects = @()
     foreach ($source in $sources) {
         $inputFile = "$native\$source.c"

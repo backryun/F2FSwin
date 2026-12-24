@@ -33,14 +33,34 @@ per-user quotas or mount-time reservations. Caller and volume free space
 are identical. The volume remains write-protected regardless of the
 amount of free space.
 
-## Linux GPT partitions
+## Linux partitions
 
-Windows can expose a Linux filesystem data partition
-(`0fc63daf-8483-4772-8e79-3d69d8477de4`) through `Get-Partition` even when
-`Get-Volume` returns nothing for it. The [drive helper](F2FSwinDrive.ps1)
-lists candidates without opening their file systems. Select a partition
-by its unique GPT ID. A filesystem UUID or a partition type GUID will
-not work. Disconnect duplicate copies before selecting a cloned partition.
+Windows creates a volume for a partition with a Linux type, but registers
+only the interface for hidden volumes. The mount manager and Explorer then
+never hear of it. [The driver](announce.c) watches for hidden volumes and
+reads the superblock of each. If it finds F2FS, it lets Windows mount the
+volume and registers the interface of an ordinary volume on the same
+device. Windows does the rest. It assigns a volume name and a drive
+letter, remembers them for the next time and drops them when the disk is
+unplugged. Other file systems stay hidden.
+
+The driver withdraws the interface when it stops serving the volume, for
+example while it is [paused](#pausing-the-driver). A volume that it refuses
+to mount never gets one. Behind a drive letter that no file system serves,
+Explorer would offer to format the disk.
+
+The [letters test](tests/Test-GuestLetters.ps1) pauses the driver, dismounts
+the volume and takes the disk offline. The letter has to follow each time.
+
+### Drive helper
+
+The [drive helper](F2FSwinDrive.ps1) predates these drive letters. It can
+still report the label and the recovery state of a partition with the type
+`0fc63daf-8483-4772-8e79-3d69d8477de4`, or map a letter of your choice for
+one logon session. It lists candidates without opening their file systems.
+Select a partition by its unique GPT ID. A filesystem UUID or a partition
+type GUID will not work. Disconnect duplicate copies before selecting a
+cloned partition.
 
 The [Win32 helper](F2FSwinDrive.cs) opens the partition root, checks for
 read-only F2FS and resolves the [NT device name](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getfinalpathnamebyhandlew).
@@ -55,7 +75,7 @@ assigns a free letter with [DefineDosDeviceW](https://learn.microsoft.com/en-us/
 and checks the root again through the letter. The assignment is local to
 the caller's logon session. Explorer may not see an elevated session's drive.
 
-The [interactive command](../README.md#open-a-linux-gpt-partition-in-explorer)
+Without a script block, the command opens Explorer. It
 keeps the root handle open and periodically checks the mapping and partition.
 Press Enter before disconnecting the disk. The helper removes its exact
 mapping on exit or when it detects device removal. This does not dismount

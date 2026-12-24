@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
-# Stage the two F2FSwinDrive files, Test-GuestRead.ps1 and the manifest next to this script.
+# Test the drive helper. Test-GuestLetters.ps1 covers the letter that Windows
+# assigns. Stage the two F2FSwinDrive files, Test-GuestRead.ps1 and the manifest
+# next to this script.
 [CmdletBinding()]
 param([Parameter(Mandatory)][guid]$VMId, [ValidatePattern('^[D-Z]$')][string]$Letter = 'T',
       [switch]$Recovery)
@@ -26,7 +28,7 @@ function Assert-Layout {
         $entries[0].Size -ne 16MB -or $entries[1].Size -ne 128MB) { throw 'Unexpected Linux partitions.' }
     $parts = @(Get-Partition -DiskNumber $disk[0].Number | Sort-Object PartitionNumber)
     if ($parts.Count -ne 2 -or $parts[0].Offset -ne 1MB -or $parts[1].Offset -ne 17MB -or
-        @($parts | Where-Object { !$_.IsHidden -or $_.DriveLetter -or $_.AccessPaths }).Count) {
+        @($parts | Where-Object { !$_.IsHidden }).Count -or $parts[0].DriveLetter -or $parts[0].AccessPaths) {
         throw 'Unexpected partition access path or offset.'
     }
 }

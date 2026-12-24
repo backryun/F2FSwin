@@ -82,6 +82,10 @@ and removes it. The driver has a test signature, so Windows needs Secure
 Boot off and test signing on. The manager guides you through both and puts
 them back when you remove it.
 
+F2FS disks then show up in Explorer with a drive letter. This includes
+[partitions with a Linux type](native/README.md#linux-partitions), which
+Windows itself keeps hidden.
+
 ## Build
 
 Install Visual Studio 2026 with the x64 C++ tools, the Windows SDK and the
@@ -98,29 +102,6 @@ pwsh -NoProfile -File .\native\Build.ps1 -Analyze
 `f2fswin.inf` and `f2fswin.cat` to `artifacts/native/`. The [INF](native/f2fswin.inf)
 defines a demand-start service named `F2FSwin`. The build does not sign or
 install the driver.
-
-## Open a Linux GPT partition in Explorer
-
-With the driver running, open a **non-elevated Windows
-PowerShell** window in the same session as Explorer. Keep
-[F2FSwinDrive.ps1](native/F2FSwinDrive.ps1) and
-[F2FSwinDrive.cs](native/F2FSwinDrive.cs) together.
-
-```powershell
-.\native\F2FSwinDrive.ps1 -List
-$id = Read-Host 'PartitionId of the F2FS partition'
-.\native\F2FSwinDrive.ps1 -PartitionId $id -Info
-.\native\F2FSwinDrive.ps1 -PartitionId $id -Letter T
-```
-
-The list includes all Linux filesystem data partitions, including ext4.
-Use the GPT partition ID of your trusted F2FS copy. `-Info` opens only
-that partition and reports its label and recovery state without assigning
-a drive letter. If `Dirty` is true, the disk still needs Linux recovery.
-
-`-Letter T` opens Explorer on a free letter. Close your files and
-press **Enter** in PowerShell to release it. This [temporary mapping](native/README.md#linux-gpt-partitions)
-leaves the GPT unchanged.
 
 ## Test without loading the driver
 

@@ -21,6 +21,7 @@ namespace F2FSwin
         bool working;
         string letters = "";
         uint counted = UInt32.MaxValue;
+        DateTime changed;
 
         public MainForm(bool startRemoving, bool afterSignIn)
         {
@@ -123,11 +124,12 @@ namespace F2FSwin
             bool on = running && control.Paused == 0;
             facts[0].Text = !enabled.HasValue ? get("Not installed", "설치되지 않음") : on ? get("On", "켜짐") : get("Off", "꺼짐");
             uint volumes = on ? control.Volumes : 0;
-            if (volumes != counted)
+            if (volumes != counted) changed = DateTime.UtcNow;
+            // This reads from every disk, so do it only after a change. Drive
+            // letters can follow a few seconds later.
+            if (volumes != counted || DateTime.UtcNow - changed < TimeSpan.FromSeconds(10))
             {
-                // This reads from every disk, so do it only after a change.
-                List<Partition> found = volumes == 0 ? new List<Partition>() : Disks.Find();
-                letters = String.Join(", ", found.Select(p => p.Letters).Where(l => l.Length != 0));
+                letters = String.Join(", ", Disks.Find().Select(p => p.Letters).Where(l => l.Length != 0));
                 counted = volumes;
             }
             facts[1].Text = !on ? "-" : volumes == 0 ? "0" :
@@ -182,15 +184,19 @@ namespace F2FSwin
             else if (on)
             {
                 Say(get("F2FSwin is on", "F2FSwin이 켜져 있습니다"),
-                    get("F2FS volumes can be read. Explorer shows those with a drive letter.\n\nTurning the driver off dismounts them, and it stays off after a restart.",
-                        "F2FS 볼륨을 읽을 수 있습니다. 탐색기에는 드라이브 문자가 있는 볼륨만 나옵니다.\n\n끄면 볼륨 연결을 해제하고, 다시 시작해도 꺼진 상태로 둡니다."));
+                    get("F2FS disks open in Explorer and are read-only.\n\nTurning the driver off dismounts them, and it stays off after a restart.",
+                        "F2FS 디스크를 탐색기에서 읽을 수 있습니다. 디스크에는 쓰지 않습니다.\n\n끄면 볼륨 연결을 해제하고, 다시 시작해도 꺼진 상태로 둡니다."));
                 Offer(main, get("Turn off", "끄기"), () => Work(() => InUse(Driver.TurnOff())));
             }
             else
             {
                 Say(get("F2FSwin is off", "F2FSwin이 꺼져 있습니다"),
-                    get("Windows does not see F2FS disks. Turn the driver on to use them again.",
-                        "지금은 F2FS 디스크를 읽을 수 없습니다. 켜면 바로 다시 연결합니다."));
+                    get("F2FS disks cannot be read. Turn the driver on to use them again.",
+                        "지금은 F2FS 디스크를 읽을 수 없습니다. 켜면 바로 다시 연결합니다.") +
+                    // Only partitions with a Windows type keep their letter now.
+                    (letters.Length == 0 ? "" : "\n\n" + get(
+                        "Windows may offer to format " + letters + " if you open it. That would erase the F2FS disk, so choose Cancel.",
+                        letters + " 드라이브를 열면 Windows가 포맷하라고 할 수 있습니다. 포맷하면 F2FS 디스크의 데이터가 지워지니 취소하세요.")));
                 Offer(main, get("Turn on", "켜기"), () => Work(() => { Driver.TurnOn(); return null; }));
             }
         }
@@ -217,7 +223,9 @@ namespace F2FSwin
             counted = UInt32.MaxValue;
             if (problem != null) MessageBox.Show(this, problem, "F2FSwin", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             else if (then != null) then();
-            if (!IsDisposed && Visible) ShowState();
+            if (IsDisposed || !Visible) return;
+            ShowState();
+            main.Focus(); // Disabling the button moved the focus to the link.
         }
 
         void Install()

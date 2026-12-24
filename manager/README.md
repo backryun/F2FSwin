@@ -47,9 +47,11 @@ from starting with Windows. If a program still has a file open, the driver
 stays on and the window names the volume. **Turn on** mounts the volumes
 again at once.
 
-Explorer shows only volumes with a drive letter. Windows does not assign
-one to a partition with the Linux GPT type. Use the
-[drive helper](../native/README.md#linux-gpt-partitions) for these.
+Disks partitioned on Linux [get a drive letter](../native/README.md#linux-partitions)
+while the driver is on and lose it when you turn the driver off. An F2FS
+partition with a Windows type keeps its letter. If you open it while the
+driver is off, Windows may offer to format it. **Choose Cancel**, since
+formatting erases the disk.
 
 ## Remove
 

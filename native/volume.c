@@ -733,7 +733,8 @@ NTSTATUS F2Mount(PDRIVER_OBJECT driver, PIO_STACK_LOCATION stack)
 {
     InterlockedIncrement(&F2Volumes);
     NTSTATUS status = ReadAcquire(&F2Paused) ? STATUS_UNRECOGNIZED_VOLUME : MountVolume(driver, stack);
-    if (!NT_SUCCESS(status)) InterlockedDecrement(&F2Volumes);
+    if (NT_SUCCESS(status)) F2UpdateVolumes();
+    else InterlockedDecrement(&F2Volumes);
     return status;
 }
 
@@ -878,6 +879,8 @@ VOID F2Detach(F2_VCB *v)
     IoReleaseVpbSpinLock(saved);
     F2Trace(v, L"detach", NULL, 0);
     InterlockedDecrement(&F2Volumes);
+    /* Do not open a device that is about to be removed. */
+    if (!v->Removing) F2UpdateVolumes();
 }
 
 /* Gate serializes the one-way transition. Only this work item can delete

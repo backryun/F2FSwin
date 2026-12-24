@@ -942,7 +942,10 @@ static NTSTATUS ControlRequest(PDEVICE_OBJECT device, PIRP irp, PIO_STACK_LOCATI
             return STATUS_INVALID_DEVICE_REQUEST;
         if (sp->Parameters.DeviceIoControl.OutputBufferLength < sizeof(F2_CONTROL_STATE))
             return STATUS_BUFFER_TOO_SMALL;
-        if (code != F2_CONTROL_QUERY) InterlockedExchange(&F2Paused, code == F2_CONTROL_PAUSE);
+        if (code != F2_CONTROL_QUERY) {
+            InterlockedExchange(&F2Paused, code == F2_CONTROL_PAUSE);
+            F2UpdateVolumes();
+        }
         F2_CONTROL_STATE state = {1, (ULONG)ReadAcquire(&F2Paused), (ULONG)ReadAcquire(&F2Volumes)};
         RtlCopyMemory(irp->AssociatedIrp.SystemBuffer, &state, sizeof(state));
         *written = sizeof(state);
@@ -1008,5 +1011,6 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING servicePath)
         LifetimeProvider = provider;
     ClearFlag(Control->Flags, DO_DEVICE_INITIALIZING);
     IoRegisterFileSystem(Control);
+    F2WatchVolumes(Control);
     return STATUS_SUCCESS;
 }

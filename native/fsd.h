@@ -177,6 +177,9 @@ typedef struct {
     ULONG Volumes; /* Mounted, or being mounted right now. */
 } F2_CONTROL_STATE;
 extern volatile LONG F2Paused, F2Volumes;
+/* Give volumes on Linux partitions a drive letter while they are mounted. */
+VOID F2WatchVolumes(PDEVICE_OBJECT control);
+VOID F2UpdateVolumes(VOID);
 NTSTATUS F2Mount(PDRIVER_OBJECT driver, PIO_STACK_LOCATION stack);
 NTSTATUS F2GetSectors(PDEVICE_OBJECT target, PFILE_FS_SECTOR_SIZE_INFORMATION result);
 NTSTATUS F2Verify(F2_VCB *v, PVPB vpb);
