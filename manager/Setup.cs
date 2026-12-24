@@ -71,6 +71,8 @@ namespace F2FSwin
         {
             return Alone(() =>
             {
+                string problem = Machine.Unsupported;
+                if (problem != null) throw new PlatformNotSupportedException(problem);
                 CopyProgram();
                 if (Get("Installed") == 0)
                 {
@@ -210,8 +212,9 @@ namespace F2FSwin
             if (!String.Equals(self, Program, StringComparison.OrdinalIgnoreCase))
             {
                 Later.MakeRoom(Program);
-                File.Copy(self, Program);
-                File.SetAttributes(Program, FileAttributes.Normal); // A CD marks its files read-only.
+                // Copy the contents only. A download carries a mark that would
+                // bring up a warning on every start, a CD the read-only flag.
+                File.WriteAllBytes(Program, File.ReadAllBytes(self));
             }
             foreach (string name in Assembly.GetExecutingAssembly().GetManifestResourceNames())
             {

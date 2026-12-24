@@ -28,4 +28,9 @@ foreach ($secureBoot in $true, $false) { foreach ($preset in $true, $false) { fo
         Assert ([F2FSwin.Plan]::Restarts('OpenFirmware') -eq 2) 'BitLocker must sit out both restarts'
     }
 } } } }
+$x64 = 0x8664; $arm64 = 0xAA64
+foreach ($case in @(26100, $x64, $true), @(26300, $x64, $true), @(28000, $x64, $true), @(22631, $x64, $false),
+    @(19045, $x64, $false), @(7601, 0, $false), @(26300, $arm64, $false)) {
+    Assert ([F2FSwin.Plan]::Supports($case[0], $case[1]) -eq $case[2]) "build $($case[0]) on $($case[1])"
+}
 'PASS setup steps for every combination of Secure Boot and test signing.'

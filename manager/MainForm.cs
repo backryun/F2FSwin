@@ -23,7 +23,7 @@ namespace F2FSwin
         uint counted = UInt32.MaxValue;
         DateTime changed;
 
-        public MainForm(bool startRemoving, bool afterSignIn)
+        public MainForm(bool startRemoving)
         {
             Text = "F2FSwin";
             Font = SystemFonts.MessageBoxFont;
@@ -76,7 +76,7 @@ namespace F2FSwin
             Controls.Add(about);
 
             timer.Tick += (s, e) => { if (!working) ShowState(); };
-            TopMost = afterSignIn; // Or it opens behind the desktop.
+            TopMost = true; // Or it can open behind other windows, as after a SmartScreen prompt.
             Shown += (s, e) =>
             {
                 TopMost = false;
@@ -161,12 +161,24 @@ namespace F2FSwin
                         "다시 시작했지만 테스트 서명이 켜지지 않았습니다. 회사에서 관리하는 PC라면 정책으로 막혀 있을 수 있습니다. 자세한 내용은 프로그램 폴더의 setup.log에 있습니다."));
                 Offer(main, get("Try again...", "다시 시도..."), Install);
             }
+            else if (!enabled.HasValue && Machine.Unsupported != null)
+            {
+                Say(get("F2FSwin does not run on this PC", "이 PC에서는 F2FSwin을 쓸 수 없습니다"), Machine.Unsupported);
+                Offer(main, null, null);
+            }
             else if (!enabled.HasValue)
             {
                 Say(get("F2FSwin is not installed", "F2FSwin이 설치되어 있지 않습니다"),
                     get("The driver lets Windows read F2FS disks. It never writes to them.\n\nThis preview has a test signature. Windows accepts that only with Secure Boot off and test signing on. Setup guides you through both, and removing F2FSwin restores them.",
                         "Windows에서 F2FS 디스크를 읽게 해 주는 드라이버입니다. 디스크에는 쓰지 않습니다.\n\n미리 보기 버전은 테스트용 서명을 쓰므로 보안 부팅을 끄고 테스트 서명을 켜야 합니다. 설치 과정에서 안내하고, 제거할 때 되돌립니다."));
                 Offer(main, get("Install...", "설치..."), Install);
+            }
+            else if (!running && SystemInformation.BootMode != BootMode.Normal)
+            {
+                Say(get("Windows is in safe mode", "Windows가 안전 모드입니다"),
+                    get("The driver does not run in safe mode. If it causes trouble, you can remove it here.",
+                        "안전 모드에서는 드라이버가 실행되지 않습니다. 드라이버 때문에 문제가 생겼다면 여기에서 제거할 수 있습니다."));
+                Offer(main, null, null);
             }
             else if (!testSigning && !running)
             {

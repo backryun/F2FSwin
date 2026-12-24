@@ -36,7 +36,7 @@ namespace F2FSwin
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             if (command == "/result") Setup.AwaitResult();
-            Application.Run(new MainForm(command == "/remove", command == "/result"));
+            Application.Run(new MainForm(command == "/remove"));
             return Success;
         }
 

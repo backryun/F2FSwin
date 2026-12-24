@@ -17,6 +17,25 @@ namespace F2FSwin
         static extern uint GetFirmwareEnvironmentVariableW(string name, string guid, byte[] data, uint size);
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         static extern bool SetFirmwareEnvironmentVariableW(string name, string guid, byte[] data, uint size);
+        [DllImport("kernel32.dll")]
+        static extern IntPtr GetCurrentProcess();
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool IsWow64Process2(IntPtr process, out ushort emulated, out ushort native);
+
+        // Null if the driver can run here. Ask before changing any boot setting.
+        public static string Unsupported
+        {
+            get
+            {
+                int build = Environment.OSVersion.Version.Build;
+                ushort emulated, native = 0;
+                // Windows on Arm runs this program, but could not load the driver.
+                if (build >= 10586 && !IsWow64Process2(GetCurrentProcess(), out emulated, out native)) throw new Win32Exception();
+                return Plan.Supports(build, native) ? null : Text.Get(
+                    "F2FSwin needs Windows 11 24H2 or later on a PC with a 64-bit Intel or AMD processor.",
+                    "64비트 인텔 또는 AMD 프로세서와 Windows 11 24H2 이상이 필요합니다.");
+            }
+        }
 
         public static bool SecureBoot
         {
@@ -99,7 +118,10 @@ namespace F2FSwin
 
         public static void SetTestSigning(bool on)
         {
-            Run("bcdedit.exe", on ? "/set {current} testsigning on" : "/deletevalue {current} testsigning");
+            if (on) Run("bcdedit.exe", "/set {current} testsigning on");
+            // Windows drops the setting by itself when it starts with Secure Boot on.
+            else if (Run("bcdedit.exe", "/enum {current}").IndexOf("testsigning", StringComparison.OrdinalIgnoreCase) >= 0)
+                Run("bcdedit.exe", "/deletevalue {current} testsigning");
         }
 
         // A nonzero delay also closes programs that do not respond.
@@ -108,7 +130,7 @@ namespace F2FSwin
             Run("shutdown.exe", (firmware ? "/r /fw /t " : "/r /t ") + seconds + (message == null ? "" : " /c \"" + message + "\""));
         }
 
-        public static void Run(string tool, string arguments)
+        public static string Run(string tool, string arguments)
         {
             var start = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, tool), arguments)
             {
@@ -121,6 +143,7 @@ namespace F2FSwin
                 process.WaitForExit();
                 Log.Write(tool + " " + arguments + " = " + process.ExitCode);
                 if (process.ExitCode != 0) throw new IOException(tool + ": " + output.Trim());
+                return output;
             }
         }
     }

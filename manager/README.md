@@ -1,8 +1,19 @@
 # F2FSwin manager
 
 `F2FSwin.exe` installs the driver, turns it on and off, and removes it. It
-is a single file with the driver inside and needs administrator rights. It
-has been tested on Windows 11 26H2 x64 in a virtual machine.
+is a single file with the driver inside and needs administrator rights.
+
+## Before you start
+
+* You need Windows 11 24H2 or later on a PC with a 64-bit Intel or AMD
+  processor. So far, only Windows 11 26H2 in a virtual machine has been
+  tested. Setup stops on other systems before it changes anything.
+* You have to change a setting in the UEFI menu of the PC. On a PC that your
+  company manages, this may not be allowed.
+* If BitLocker is on, find your [recovery key](https://aka.ms/myrecoverykey)
+  first and keep it on another device.
+* This is a preview of a kernel driver. A bug in it can crash Windows, so
+  try it on a PC where that does no harm.
 
 ## Test signing
 
@@ -22,6 +33,11 @@ Compare it before you run the program:
 ```
 
 Setup does not add this certificate to any certificate store.
+
+Windows does not know this publisher. When you open the downloaded file, it
+says "Windows protected your PC". If the thumbprint matches, choose
+**More info** and **Run anyway**. Smart App Control blocks the program and
+[has no exception for single apps](https://support.microsoft.com/en-us/windows/smart-app-control-frequently-asked-questions-285ea03d-fa88-4d56-882e-6698afdb7003).
 
 ## Setup
 
@@ -59,12 +75,34 @@ formatting erases the disk.
 setup turned it on, and opens the UEFI settings if Secure Boot was on
 before. Turn it on there. This takes one restart.
 
+## If Windows does not start
+
+Either of these keeps the driver from loading. Then open F2FSwin from the
+Start menu and choose **Remove**.
+
+* Start Windows in safe mode. After two failed starts Windows offers this
+  under Troubleshoot, Advanced options, Startup Settings.
+* Turn Secure Boot back on in the UEFI menu. Windows then drops the test
+  signing setting and refuses the driver.
+
+If the driver crashed, please [open an issue](https://github.com/backryun/F2FSwin/issues)
+with the stop code and the F2FSwin version. A dump from `C:\Windows\Minidump`
+helps, but it can contain parts of what was in memory. Do not attach it if
+that worries you.
+
 ## Scripts
 
 `F2FSwin.exe /quiet install|remove|on|off|status` does the same without a
 window. It returns 0, 170 if a volume is in use, or 3010 if a restart is
 needed. With `/restart` it restarts by itself. Setup writes to `setup.log`
 in the program folder.
+
+PowerShell does not wait for the program by itself. Run commands that depend
+on each other like this:
+
+```powershell
+(Start-Process .\F2FSwin.exe '/quiet off' -Wait -PassThru).ExitCode
+```
 
 ## Build
 

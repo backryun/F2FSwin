@@ -77,10 +77,14 @@ documents how the driver handles individual flags (in Korean).
 
 ## Install
 
-The [manager](manager/README.md) installs the driver, turns it on and off
-and removes it. The driver has a test signature, so Windows needs Secure
-Boot off and test signing on. The manager guides you through both and puts
-them back when you remove it.
+Get `F2FSwin.exe` from the [releases page](https://github.com/backryun/F2FSwin/releases).
+It installs the driver, turns it on and off and removes it. You need Windows
+11 24H2 or later on an x64 PC.
+
+The driver has a test signature, so Windows needs Secure Boot off and test
+signing on. The program guides you through both and puts them back when you
+remove it. Read the [guide](manager/README.md) before you start. It explains
+the risks and how to repair a PC that no longer starts.
 
 F2FS disks then show up in Explorer with a drive letter. This includes
 [partitions with a Linux type](native/README.md#linux-partitions), which
