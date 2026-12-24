@@ -1,6 +1,6 @@
 # Linux 7.4 F2FS와 Windows 읽기 전용 드라이버
 
-2026년 12월 20일에 나온 정식판 **Linux 7.4**를 기준으로 고정했다. 이전 기준인 7.3.8의 목록은 [v0.3.0 태그](https://github.com/backryun/F2FSwin/tree/v0.3.0/docs/linux-7.3.8)에 남아 있다. Windows 측 대상은 [native](../../native) 아래 x64 커널 드라이버다. 기존 WinFsp 프로그램의 기능을 이 드라이버의 실적으로 합산하지 않는다.
+2026년 12월 20일에 나온 정식판 **Linux 7.4**를 기준으로 고정했다. 이전 기준인 7.3.8의 목록은 [이전 커밋](https://github.com/backryun/F2FSwin/tree/0a7d6c1f1adf2ea6277bd96771cdcb903168c2425557593f2eda21bd3f80f9e9/docs/linux-7.3.8)에 남아 있다. Windows 측 대상은 [native](../../native) 아래 x64 커널 드라이버다. 기존 WinFsp 프로그램의 기능을 이 드라이버의 실적으로 합산하지 않는다.
 
 ## 7.3.8에서 달라진 점
 
