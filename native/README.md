@@ -241,7 +241,7 @@ This includes arbitrary renames and logged updates involving encryption,
 compression or fs-verity. Files already in the checkpoint retain their
 usual support.
 
-Linux 7.3.8 selects a checkpoint for compressed files in
+Linux, still in 7.4, selects a checkpoint for compressed files in
 `need_do_checkpoint()` in `fs/f2fs/file.c`. In the
 [multi-segment reset image](../tests/fixtures/replay-7.3.8.txt), the
 updated Zstd file and a rename were visible even with `ro,norecovery`.
