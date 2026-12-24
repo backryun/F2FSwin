@@ -225,28 +225,60 @@ static VOID ReleaseCacheWork(PVOID context)
     FsRtlExitFileSystem();
 }
 
-/* Always take the IRP path, which checks locks and media state. A cached
- * file object has a PrivateCacheMap, and NtReadFile then calls FastIoRead
- * without checking for a missing table or routine. */
-static _Success_(return) FAST_IO_READ DeclineFastRead;
-_Use_decl_annotations_
-static BOOLEAN DeclineFastRead(PFILE_OBJECT file, PLARGE_INTEGER offset, ULONG length, BOOLEAN wait,
-                               ULONG key, PVOID buffer, PIO_STATUS_BLOCK iosb, PDEVICE_OBJECT device)
+/* Checks for FastRead without Gate. Its file object keeps the CCB, the FCB,
+ * the VPB and the volume device, but not f->Locks. Verification, removal and
+ * byte-range locks can start at any time. */
+static BOOLEAN CanReadFast(const volatile F2_VCB *v, const volatile F2_CCB *c)
 {
-    UNREFERENCED_PARAMETER(file);
-    UNREFERENCED_PARAMETER(offset);
-    UNREFERENCED_PARAMETER(length);
+    const volatile F2_FCB *f = c->Fcb;
+    return !f->RangeLocked &&
+        !f->CacheDisabled && !f->CacheStarting && !c->Cleaned &&
+        !v->Dismounted && !v->DismountPending && !v->Removing && !v->LockOwner &&
+        !FlagOn(*(const volatile ULONG *)&v->Vpb->RealDevice->Flags, DO_VERIFY_VOLUME);
+}
+
+/* Copy data that is already resident. Everything else takes the IRP path,
+ * which can be cancelled while it waits and reports errors and end of file.
+ * CLEANUP waits for CachedReads before it releases the cache map. */
+static _Success_(return) FAST_IO_READ FastRead;
+_Use_decl_annotations_
+static BOOLEAN FastRead(PFILE_OBJECT file, PLARGE_INTEGER offset, ULONG length, BOOLEAN wait,
+                        ULONG key, PVOID buffer, PIO_STATUS_BLOCK iosb, PDEVICE_OBJECT device)
+{
     UNREFERENCED_PARAMETER(wait);
     UNREFERENCED_PARAMETER(key);
-    UNREFERENCED_PARAMETER(buffer);
-    UNREFERENCED_PARAMETER(iosb);
-    UNREFERENCED_PARAMETER(device);
-    return FALSE;
+    F2_CCB *c = file->FsContext2;
+    if (device == Control || !c || !file->PrivateCacheMap || !FlagOn(file->Flags, FO_CACHE_SUPPORTED) ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL || IoGetTopLevelIrp() ||
+        !length || length > F2_CACHE_READ_LIMIT ||
+        offset->QuadPart < 0 || (ULONGLONG)offset->QuadPart >= c->Fcb->Node.size) return FALSE;
+    const F2_VCB *v = device->DeviceExtension;
+    ULONG bytes = (ULONG)min(length, c->Fcb->Node.size - (uint64_t)offset->QuadPart);
+    BOOLEAN copied = FALSE;
+    FsRtlEnterFileSystem();
+    if (ExAcquireRundownProtection(&c->CachedReads)) {
+        if (CanReadFast(v, c)) {
+            IoSetTopLevelIrp((PIRP)FSRTL_FAST_IO_TOP_LEVEL_IRP);
+            __try {
+                copied = CcCopyRead(file, offset, bytes, FALSE, buffer, iosb);
+            } __except (FsRtlIsNtstatusExpected(GetExceptionCode()) ?
+                        EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+                copied = FALSE;
+            }
+            IoSetTopLevelIrp(NULL);
+            copied = copied && NT_SUCCESS(iosb->Status) && iosb->Information == bytes && CanReadFast(v, c);
+        }
+        ExReleaseRundownProtection(&c->CachedReads);
+    }
+    FsRtlExitFileSystem();
+    if (copied && FlagOn(file->Flags, FO_SYNCHRONOUS_IO))
+        file->CurrentByteOffset.QuadPart = offset->QuadPart + bytes;
+    return copied;
 }
 
 static FAST_IO_DISPATCH FastIo = {
     .SizeOfFastIoDispatch = sizeof(FastIo),
-    .FastIoRead = DeclineFastRead
+    .FastIoRead = FastRead
 };
 
 static CACHE_MANAGER_CALLBACKS CacheCallbacks = {
@@ -576,6 +608,7 @@ static NTSTATUS Pnp(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp, PULONG_PTR writt
 static NTSTATUS LockControl(F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp, PBOOLEAN transferred)
 {
     F2_FCB *f = c->Fcb;
+    BOOLEAN unlock = (BOOLEAN)(sp->MinorFunction != IRP_MN_LOCK);
     if (c->Volume || f->Node.kind != F2_FILE) return STATUS_INVALID_PARAMETER;
     if (!FlagOn(c->Access, FILE_READ_DATA)) return STATUS_ACCESS_DENIED;
     switch (sp->MinorFunction) {
@@ -584,6 +617,7 @@ static NTSTATUS LockControl(F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp, PBOOLEAN
             f->Locks = FsRtlAllocateFileLock(NULL, NULL);
             if (!f->Locks) return STATUS_INSUFFICIENT_RESOURCES;
         }
+        f->RangeLocked = TRUE; /* Before the lock can be granted. */
         break;
     case IRP_MN_UNLOCK_SINGLE:
     case IRP_MN_UNLOCK_ALL:
@@ -596,6 +630,7 @@ static NTSTATUS LockControl(F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp, PBOOLEAN
     /* FsRtl owns completion, including errors and cancellable waiters.
      * Neither the IRP nor its stack location may be touched on return. */
     NTSTATUS status = FsRtlProcessFileLock(f->Locks, irp, NULL);
+    if (unlock) F2UpdateRangeLocked(f);
     *transferred = TRUE;
     return status;
 }

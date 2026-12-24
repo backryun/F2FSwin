@@ -159,8 +159,10 @@ PSECTION_OBJECT_POINTERS F2ReleaseFile(F2_VCB *v, PFILE_OBJECT file, PEPROCESS p
         if (v->LockOwner == file) F2Unlock(v);
         IoRemoveShareAccess(file, &f->Share);
         c->Cleaned = TRUE;
-        if (f->Locks && process)
+        if (f->Locks && process) {
             (void)FsRtlFastUnlockAll(f->Locks, file, process, NULL);
+            F2UpdateRangeLocked(f);
+        }
         NT_ASSERT(v->ActiveOpens != 0 && f->ActiveOpens != 0);
         --v->ActiveOpens;
         --f->ActiveOpens;

@@ -31,9 +31,17 @@ typedef struct _F2_FCB {
     ULONG ActiveOpens;
     BOOLEAN CacheDisabled; /* Do not reuse cached bytes across media verification. */
     BOOLEAN CacheStarting;
+    BOOLEAN RangeLocked; /* A byte-range lock may be held. Changes under Gate. */
     F2_NODE Node;
     F2_VERITY *Verity; /* Optional trailing allocation, shared by hard links. */
 } F2_FCB;
+
+/* FsRtl leaves FastIoIsQuestionable set after the last unlock. Call this
+ * with Gate held after locks were released, which can also grant a waiter. */
+static __inline VOID F2UpdateRangeLocked(F2_FCB *f)
+{
+    f->RangeLocked = (BOOLEAN)(FsRtlGetNextFileLock(f->Locks, TRUE) != NULL);
+}
 
 typedef struct _F2_CCB {
     F2_FCB *Fcb;

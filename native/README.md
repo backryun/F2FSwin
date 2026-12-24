@@ -731,12 +731,18 @@ for random access. Read-ahead still in progress after the last close
 can delay a volume lock. The [read-ahead test](tests/Test-GuestReadAhead.ps1)
 uses random access as its control on the `--scattered` disk.
 
+The driver's `FastIoRead` routine copies data that is already resident.
+It needs neither an IRP nor the volume lock, so threads reading cached
+data do not wait for each other. The routine declines and leaves the
+request to the IRP path if it would have to wait for the disk, if a
+byte-range lock is held anywhere in the file, or if the volume is being
+verified, removed or dismounted. The [Fast I/O test](tests/Test-GuestFastRead.ps1)
+holds a byte-range lock to time the IRP path for comparison.
+
 Unbuffered I/O, larger requests and mounts with replay or orphan records
-bypass this cache path. Write-behind is disabled. The driver's
-`FastIoRead` routine always declines, so every read takes the IRP path.
-Small uncached requests, inline data, compressed files and fs-verity
-still use the locked parser. It also handles requests when all private
-readers are busy or unavailable.
+bypass the cache. Write-behind is disabled. Small uncached requests,
+inline data, compressed files and fs-verity still use the locked parser.
+It also handles requests when all private readers are busy or unavailable.
 
 Allocation queries use the same pool for address walks covering at least
 4 MiB of a file. This includes sparse and compressed storage sizes and
