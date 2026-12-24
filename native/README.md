@@ -872,6 +872,9 @@ volumes. Opening the device needs the privilege to load drivers. The
 [manager](../manager/README.md) uses this to turn the driver off, and the
 [pause test](tests/Test-GuestPause.ps1) covers it.
 
+In safe mode the driver refuses to start. Windows would load it there like
+any file system, and a PC on which it crashes could not be repaired.
+
 ## Cancellation and dismount
 
 The parser checks for cancellation

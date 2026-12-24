@@ -990,9 +990,14 @@ static NTSTATUS Dispatch(PDEVICE_OBJECT device, PIRP irp)
 }
 
 _Use_decl_annotations_
+extern PULONG InitSafeBootMode; /* Not in the headers. */
+
 NTSTATUS DriverEntry(PDRIVER_OBJECT driver, PUNICODE_STRING servicePath)
 {
     UNREFERENCED_PARAMETER(servicePath);
+    /* Windows starts file systems even in safe mode. Stay out of it, so that
+     * a PC on which this driver crashes can still be repaired. */
+    if (*InitSafeBootMode) return STATUS_NOT_SAFE_MODE_DRIVER;
     /* The filesys service already owns \FileSystem\F2FSwin as a driver
      * object. Its control device must have a distinct object name. */
     UNICODE_STRING name = RTL_CONSTANT_STRING(L"\\FileSystem\\F2FSwinControl");
