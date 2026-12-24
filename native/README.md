@@ -842,6 +842,16 @@ take most of the time.
 The [parallel test](tests/Test-GuestParallel.ps1) opens, queries and reads
 files from eight threads while the volume is dismounted repeatedly.
 
+## Pausing the driver
+
+The driver has no unload routine. To take it out of use without a restart,
+a program opens `\FileSystem\F2FSwinControl` and asks it to pause. A paused
+driver refuses to mount but keeps serving volumes that are mounted, so the
+caller dismounts those itself. Every answer includes the number of mounted
+volumes. Opening the device needs the privilege to load drivers. The
+[manager](../manager/README.md) uses this to turn the driver off, and the
+[pause test](tests/Test-GuestPause.ps1) covers it.
+
 ## Cancellation and dismount
 
 The parser checks for cancellation

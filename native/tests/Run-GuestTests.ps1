@@ -25,7 +25,7 @@ $boot = (Get-WinEvent -MaxEvents 1 -FilterHashtable @{
 $plan = [ordered]@{
     ''                     = 'Read', 'Times', 'Sparse', 'Dirty', 'Space', 'Extents', 'Locks -Modern'
     '-Sample'              = 'Dismount', 'Dismount -MappedView', 'Sample', 'Cancel', 'Cancel -Cached',
-                             'Extents -Sample', 'Locks -Sample', 'FastRead', 'Programs', 'Open', 'Parallel'
+                             'Extents -Sample', 'Locks -Sample', 'FastRead', 'Programs', 'Open', 'Parallel', 'Pause'
     '-Links'               = 'Links', 'Locks', 'Stat'
     '-Lookup'              = 'Lookup', 'Lookup -Filtered', 'Lookup -ListedId'
     '-Casefold'            = 'Casefold', 'Stat -Casefold'

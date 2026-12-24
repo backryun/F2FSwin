@@ -923,6 +923,40 @@ static NTSTATUS DispatchVolume(PDEVICE_OBJECT device, PIRP irp, PIO_STACK_LOCATI
     return status;
 }
 
+/* Only a caller that may load drivers can open the control device. */
+static NTSTATUS ControlRequest(PDEVICE_OBJECT device, PIRP irp, PIO_STACK_LOCATION sp, PULONG_PTR written)
+{
+    switch (sp->MajorFunction) {
+    case IRP_MJ_CREATE:
+        if (sp->FileObject->FileName.Length || sp->FileObject->RelatedFileObject) return STATUS_OBJECT_NAME_NOT_FOUND;
+        if (!SeSinglePrivilegeCheck(RtlConvertUlongToLuid(SE_LOAD_DRIVER_PRIVILEGE), irp->RequestorMode))
+            return STATUS_PRIVILEGE_NOT_HELD;
+        *written = FILE_OPENED;
+        return STATUS_SUCCESS;
+    case IRP_MJ_FILE_SYSTEM_CONTROL:
+        return sp->MinorFunction == IRP_MN_MOUNT_VOLUME ?
+            F2Mount(device->DriverObject, sp) : STATUS_INVALID_DEVICE_REQUEST;
+    case IRP_MJ_DEVICE_CONTROL: {
+        ULONG code = sp->Parameters.DeviceIoControl.IoControlCode;
+        if (code != F2_CONTROL_QUERY && code != F2_CONTROL_PAUSE && code != F2_CONTROL_RESUME)
+            return STATUS_INVALID_DEVICE_REQUEST;
+        if (sp->Parameters.DeviceIoControl.OutputBufferLength < sizeof(F2_CONTROL_STATE))
+            return STATUS_BUFFER_TOO_SMALL;
+        if (code != F2_CONTROL_QUERY) InterlockedExchange(&F2Paused, code == F2_CONTROL_PAUSE);
+        F2_CONTROL_STATE state = {1, (ULONG)ReadAcquire(&F2Paused), (ULONG)ReadAcquire(&F2Volumes)};
+        RtlCopyMemory(irp->AssociatedIrp.SystemBuffer, &state, sizeof(state));
+        *written = sizeof(state);
+        return STATUS_SUCCESS;
+    }
+    case IRP_MJ_CLEANUP:
+    case IRP_MJ_CLOSE:
+    case IRP_MJ_SHUTDOWN:
+        return STATUS_SUCCESS;
+    default:
+        return STATUS_INVALID_DEVICE_REQUEST;
+    }
+}
+
 _Use_decl_annotations_
 static NTSTATUS Dispatch(PDEVICE_OBJECT device, PIRP irp)
 {
@@ -938,12 +972,7 @@ static NTSTATUS Dispatch(PDEVICE_OBJECT device, PIRP irp)
         BOOLEAN top = (IoGetTopLevelIrp() == NULL);
         if (top) IoSetTopLevelIrp(irp);
         if (device == Control) {
-            if (sp->MajorFunction == IRP_MJ_FILE_SYSTEM_CONTROL &&
-                sp->MinorFunction == IRP_MN_MOUNT_VOLUME)
-                status = F2Mount(device->DriverObject, sp);
-            else if (sp->MajorFunction == IRP_MJ_CLEANUP || sp->MajorFunction == IRP_MJ_CLOSE ||
-                     sp->MajorFunction == IRP_MJ_SHUTDOWN)
-                status = STATUS_SUCCESS;
+            status = ControlRequest(device, irp, sp, &written);
         } else {
             status = DispatchVolume(device, irp, sp, &written, &transferred);
         }

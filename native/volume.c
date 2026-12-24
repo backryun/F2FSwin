@@ -625,7 +625,7 @@ static VOID EnableReadBatches(F2_VCB *v)
     v->Fs.read_buffer = bounce;
 }
 
-NTSTATUS F2Mount(PDRIVER_OBJECT driver, PIO_STACK_LOCATION stack)
+static NTSTATUS MountVolume(PDRIVER_OBJECT driver, PIO_STACK_LOCATION stack)
 {
     PDEVICE_OBJECT target = stack->Parameters.MountVolume.DeviceObject;
     PVPB vpb = stack->Parameters.MountVolume.Vpb;
@@ -724,6 +724,17 @@ NTSTATUS F2Mount(PDRIVER_OBJECT driver, PIO_STACK_LOCATION stack)
     /* The I/O manager sets VPB_MOUNTED and transfers the target device
      * reference to this file system after a successful mount. */
     return STATUS_SUCCESS;
+}
+
+volatile LONG F2Paused, F2Volumes;
+
+/* Count first. A pause then either stops this mount or sees it. */
+NTSTATUS F2Mount(PDRIVER_OBJECT driver, PIO_STACK_LOCATION stack)
+{
+    InterlockedIncrement(&F2Volumes);
+    NTSTATUS status = ReadAcquire(&F2Paused) ? STATUS_UNRECOGNIZED_VOLUME : MountVolume(driver, stack);
+    if (!NT_SUCCESS(status)) InterlockedDecrement(&F2Volumes);
+    return status;
 }
 
 NTSTATUS F2Verify(F2_VCB *v, PVPB vpb)
@@ -866,6 +877,7 @@ VOID F2Detach(F2_VCB *v)
     }
     IoReleaseVpbSpinLock(saved);
     F2Trace(v, L"detach", NULL, 0);
+    InterlockedDecrement(&F2Volumes);
 }
 
 /* Gate serializes the one-way transition. Only this work item can delete

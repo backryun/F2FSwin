@@ -164,6 +164,19 @@ static __inline VOID F2CopyParser(F2_VOLUME *fs, const F2_VOLUME *mount, uint8_t
 #define F2_GATE_POLL 500u /* 50 us */
 NTSTATUS F2YieldGate(F2_VCB *v, const F2_CCB *c, PIRP irp, ULONGLONG *since, BOOLEAN *released);
 VOID F2Trace(F2_VCB *v, PCWSTR action, F2_CCB *c, ULONG detail);
+/* A driver without an unload routine stays loaded until Windows restarts.
+ * While paused it refuses to mount. The caller dismounts what is mounted.
+ * Each request on the control device returns the state after it. */
+#define F2_CONTROL(function) CTL_CODE(FILE_DEVICE_DISK_FILE_SYSTEM, function, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define F2_CONTROL_QUERY F2_CONTROL(0x800)
+#define F2_CONTROL_PAUSE F2_CONTROL(0x801)
+#define F2_CONTROL_RESUME F2_CONTROL(0x802)
+typedef struct {
+    ULONG Interface; /* 1 */
+    ULONG Paused;
+    ULONG Volumes; /* Mounted, or being mounted right now. */
+} F2_CONTROL_STATE;
+extern volatile LONG F2Paused, F2Volumes;
 NTSTATUS F2Mount(PDRIVER_OBJECT driver, PIO_STACK_LOCATION stack);
 NTSTATUS F2GetSectors(PDEVICE_OBJECT target, PFILE_FS_SECTOR_SIZE_INFORMATION result);
 NTSTATUS F2Verify(F2_VCB *v, PVPB vpb);
