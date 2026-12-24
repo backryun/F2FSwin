@@ -2,7 +2,7 @@
 
 `F2FSwin.exe` installs the driver, turns it on and off, and removes it. It
 is a single file with the driver inside and needs administrator rights. It
-has been tested on Windows 11 24H2 x64 in a virtual machine.
+has been tested on Windows 11 26H2 x64 in a virtual machine.
 
 ## Test signing
 
