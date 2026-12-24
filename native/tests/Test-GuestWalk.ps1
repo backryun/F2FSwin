@@ -254,7 +254,9 @@ namespace F2FSwinTests
                 double total = walk.Clock.Elapsed.TotalMilliseconds;
                 Console.WriteLine("{0}: walk {1:F0} ms, {2} other opens, slowest {3:F1} ms", text, total, opens, slowest);
                 Console.WriteLine("    {0} queries, average {1:F2} ms, slowest {2:F1} ms", queries, sum / queries, worst);
-                if (opens < 5 || slowest > total / 3) throw new IOException("The walk held up other requests.");
+                // A walk through cached blocks can end before five opens.
+                if (total > 1000 ? opens < 5 || slowest > total / 3 : opens == 0 || slowest > 100)
+                    throw new IOException("The walk held up other requests.");
             }
         }
 

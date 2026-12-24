@@ -302,6 +302,16 @@ and original UTF-8 bytes to match. A miss falls back to the directory
 cursor. Small and inline directories use the cursor directly. A read
 error stops the lookup.
 
+Resolving one path takes about 17 blocks of inodes, directories and
+allocation tables. [A cache](blocks.c) below the parser keeps up to
+16 MiB of such blocks per volume in paged pool. It holds raw copies, and
+the parser checks them like blocks from the disk. A miss reads the
+surrounding 64 KiB, and neighbors that nobody asked for are replaced
+first. If that read fails, only the requested block is read again. File
+data and requests above `PASSIVE_LEVEL` bypass the cache.
+Verification and dismount discard it. The [lookup test](tests/Test-GuestOpen.ps1)
+checks that a repeated lookup never reaches the disk.
+
 For ordinary directories, a different Windows spelling can select a
 different bucket. During a full scan [the driver](path.c) can index one
 large directory per volume using Windows case-insensitive hashes. It

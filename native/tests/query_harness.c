@@ -2308,6 +2308,93 @@ static void ExtendedAttributes(void)
     puts("PASS WDK EA visibility, escaping, list validation, aligned sizes, continuation, indexing and errors.");
 }
 
+static uint64_t deviceFault;
+static ULONG deviceCalls, deviceUnits;
+
+int F2ReadDevice(F2_VCB *v, uint64_t block, uint32_t count, uint8_t *out)
+{
+    Check(count && block + count <= v->Fs.bytes / F2_BLOCK && (count == 1 || count <= v->Io.BounceBlocks));
+    ++deviceCalls;
+    deviceUnits += count;
+    if (deviceFault >= block && deviceFault < block + count) return count > 1 ? F2_BATCH_IO : F2_IO;
+    for (uint32_t i = 0; i < count * (F2_BLOCK / 8); ++i)
+        ((uint64_t *)out)[i] = (block + i / (F2_BLOCK / 8)) * 1000 + i % (F2_BLOCK / 8);
+    return F2_OK;
+}
+
+static void CachedBlock(uint64_t block, uint32_t count, uint8_t *out, ULONG calls)
+{
+    ULONG before = deviceCalls;
+    Check(F2CachedRead(&volume, block, count, out) == F2_OK && deviceCalls - before == calls);
+    for (uint32_t i = 0; i < count * (F2_BLOCK / 8); ++i)
+        Check(((uint64_t *)out)[i] == (block + i / (F2_BLOCK / 8)) * 1000 + i % (F2_BLOCK / 8));
+}
+
+static void CachedBlocks(void)
+{
+    static DECLSPEC_ALIGN(8) uint8_t bounce[32 * F2_BLOCK], out[4 * F2_BLOCK];
+    uint64_t bytes = volume.Fs.bytes;
+    deviceFault = MAXULONGLONG;
+    volume.Io.Bounce = bounce;
+    volume.Io.BounceBlocks = 32;
+    volume.Fs.bytes = 37 * F2_BLOCK + 100;
+    CachedBlock(5, 1, out, 1);
+    Check(deviceUnits == 16);
+    for (uint64_t i = 0; i < 16; ++i) CachedBlock(i, 1, out, 0);
+    /* The transfer buffer as destination must not spoil the neighbors. */
+    CachedBlock(29, 1, bounce, 1);
+    for (uint64_t i = 16; i < 32; ++i) CachedBlock(i, 1, out, 0);
+    CachedBlock(26, 1, bounce, 0);
+    deviceUnits = 0;
+    CachedBlock(36, 1, out, 1); /* The group ends with the volume. */
+    Check(deviceUnits == 5);
+    CachedBlock(32, 4, out, 0);
+
+    /* Report an error only for the requested block, and keep nothing. */
+    volume.Fs.bytes = (uint64_t)1 << 40;
+    deviceFault = 58;
+    CachedBlock(57, 1, out, 2);
+    CachedBlock(57, 1, out, 2);
+    Check(F2CachedRead(&volume, 58, 1, out) == F2_IO);
+    Check(F2CachedRead(&volume, 56, 4, out) == F2_BATCH_IO);
+    deviceFault = MAXULONGLONG;
+    CachedBlock(56, 4, out, 1);
+    CachedBlock(60, 4, bounce, 0);
+    volume.Io.BounceBlocks = 1;
+    CachedBlock(72, 1, out, 1);
+    CachedBlock(72, 1, out, 1);
+    volume.Io.BounceBlocks = 32;
+
+    /* Three times the capacity. A block in constant use stays, and blocks
+     * that were asked for outlast the neighbors read with them. */
+    for (uint64_t i = 128; i < 128 + 3 * 4096; i += 16) {
+        CachedBlock(i + i / 16 % 16, 1, out, 1);
+        CachedBlock(5, 1, out, 0);
+        if (i >= 128 + 4096 + 2048) {
+            uint64_t old = i - 4096 - 512;
+            CachedBlock(old + old / 16 % 16, 1, out, 0);
+        }
+    }
+    CachedBlock(((uint64_t)1 << 28) - 1, 1, out, 1);
+    Check(allocations == 257);
+    F2DropBlocks(&volume);
+    F2DropBlocks(&volume);
+    Check(!allocations && !volume.Blocks);
+
+    /* Without memory for the index, a chunk or more chunks, reads still work. */
+    for (ULONG i = 1; i <= 4; ++i) {
+        failAllocation = i;
+        for (uint64_t n = 0; n < 512; ++n) Check(F2CachedRead(&volume, n * 5 % 512, 1, out) == F2_OK && *(uint64_t *)out == n * 5 % 512 * 1000);
+        Check(!failAllocation);
+        F2DropBlocks(&volume);
+        Check(!allocations);
+    }
+    volume.Io.Bounce = NULL;
+    volume.Io.BounceBlocks = 0;
+    volume.Fs.bytes = bytes;
+    puts("PASS cached blocks, read-around, shared transfer buffer, errors, eviction and low memory.");
+}
+
 int main(void)
 {
     static F2_SCRATCH scratch;
@@ -2323,6 +2410,7 @@ int main(void)
     Paths();
     Casefold();
     ExtendedAttributes();
+    CachedBlocks();
     puts("PASS  WDK query object and NTDLL string routines. UTF-8, name filtering, directory flags, case, pagination, boundary lengths, SEH and file/volume attributes.");
     return 0;
 }

@@ -151,19 +151,37 @@ static int64_t timestamp(const uint8_t *p, const uint8_t *fraction)
     return seconds * 10000000LL + (ns < 1000000000u ? ns / 100u : 0);
 }
 
+/* Eight bytes at a time. Every inode carries a checksum over its whole
+ * block, so this dominates opening a path whose blocks are cached. */
+static uint32_t crc_table[8][256];
+
+/* Each mount writes the same values, even while another volume uses them. */
+static void crc_init(void)
+{
+    for (uint32_t i = 0; i < 256; ++i) {
+        uint32_t crc = i;
+        for (unsigned bit = 0; bit < 8; ++bit)
+            crc = (crc >> 1) ^ ((crc & 1) ? 0xedb88320u : 0);
+        crc_table[0][i] = crc;
+    }
+    for (unsigned k = 1; k < 8; ++k) {
+        for (unsigned i = 0; i < 256; ++i) {
+            uint32_t crc = crc_table[k - 1][i];
+            crc_table[k][i] = (crc >> 8) ^ crc_table[0][crc & 255];
+        }
+    }
+}
+
 static uint32_t crc32(uint32_t crc, const uint8_t *p, uint32_t size)
 {
-    static const uint32_t table[16] = {
-        0x00000000u, 0x1db71064u, 0x3b6e20c8u, 0x26d930acu,
-        0x76dc4190u, 0x6b6b51f4u, 0x4db26158u, 0x5005713cu,
-        0xedb88320u, 0xf00f9344u, 0xd6d6a3e8u, 0xcb61b38cu,
-        0x9b64c2b0u, 0x86d3d2d4u, 0xa00ae278u, 0xbdbdf21cu
-    };
-    for (uint32_t i = 0; i < size; ++i) {
-        crc ^= p[i];
-        crc = (crc >> 4) ^ table[crc & 15];
-        crc = (crc >> 4) ^ table[crc & 15];
+    for (; size >= 8; size -= 8, p += 8) {
+        uint32_t a = crc ^ le32(p), b = le32(p + 4);
+        crc = crc_table[7][a & 255] ^ crc_table[6][(a >> 8) & 255] ^
+              crc_table[5][(a >> 16) & 255] ^ crc_table[4][a >> 24] ^
+              crc_table[3][b & 255] ^ crc_table[2][(b >> 8) & 255] ^
+              crc_table[1][(b >> 16) & 255] ^ crc_table[0][b >> 24];
     }
+    while (size--) crc = (crc >> 8) ^ crc_table[0][(crc ^ *p++) & 255];
     return crc;
 }
 
@@ -746,6 +764,7 @@ static int recover_view(F2_VOLUME *v, const uint8_t *head, F2_GROW grow, uint8_t
 int f2_mount(F2_VOLUME *v, F2_READ_BLOCK read_block, void *context, uint64_t capacity,
              F2_RESERVE reserve, F2_SCRATCH *scratch, F2_GROW grow)
 {
+    crc_init();
     memset(v, 0, sizeof(*v));
     if (capacity < 2u * F2_BLOCK)
         return F2_NOT_F2FS;
@@ -2419,7 +2438,9 @@ int f2_read_listed(F2_VOLUME *v, const F2_NODE *node, uint64_t offset, uint8_t *
         } else if (block == 0) {
             memset(out + copied, 0, take);
         } else {
+            v->reading_data = 1;
             status = load_page(v, block, PAYLOAD_PAGE);
+            v->reading_data = 0;
             if (status != F2_OK)
                 return status;
             if (cancel && *cancel)

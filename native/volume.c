@@ -150,15 +150,33 @@ static int TransferBlocks(const F2_VCB *v, F2_BLOCK_IO *io, BOOLEAN verifying,
     return F2_OK;
 }
 
+int F2ReadDevice(F2_VCB *v, uint64_t block, uint32_t count, uint8_t *out)
+{
+    return TransferBlocks(v, &v->Io, v->Verifying, block, count, out);
+}
+
+/* The parser reads its metadata one filesystem block at a time. File data
+ * would only push it out, since Windows caches that itself. Mounting and
+ * verification must see the disk. */
+static int ReadMetadata(F2_VCB *v, uint64_t block, uint32_t count, uint8_t *out)
+{
+    if (v->Verifying || v->Fs.reading_data || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return F2ReadDevice(v, block, count, out);
+    return F2CachedRead(v, block, count, out);
+}
+
 static int ReadBlocks(void *context, uint64_t block, uint32_t count, uint8_t *out)
 {
     F2_VCB *v = context;
-    return TransferBlocks(v, &v->Io, v->Verifying, block, count, out);
+    /* A single 16 KiB block arrives here as four units. Other runs carry
+     * file data or a listing that has its own cache. */
+    if (count > 1 && count == v->Fs.block_size / F2_BLOCK) return ReadMetadata(v, block, count, out);
+    return F2ReadDevice(v, block, count, out);
 }
 
 static int ReadBlock(void *context, uint64_t block, uint8_t *out)
 {
-    return ReadBlocks(context, block, 1, out);
+    return ReadMetadata(context, block, 1, out);
 }
 
 /* Only the first two slots can grow. This bounds additional nonpaged
@@ -515,6 +533,7 @@ static VOID FreeReadBuffers(F2_VCB *v)
     F2DropLinkIndex(v);
     F2DropNames(v);
     F2DropInodes(v);
+    F2DropBlocks(v);
     FreeWorkspace(v);
     FreeRecovery(&v->Fs);
     if (v->Scratch) ExFreePoolWithTag(v->Scratch, F2_TAG);
@@ -675,6 +694,7 @@ NTSTATUS F2Verify(F2_VCB *v, PVPB vpb)
     F2DropLinkIndex(v);
     F2DropNames(v);
     F2DropInodes(v);
+    F2DropBlocks(v);
     F2_VOLUME *check = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*check), F2_TAG);
     if (!check) return STATUS_INSUFFICIENT_RESOURCES;
     ULONGLONG capacity = 0;

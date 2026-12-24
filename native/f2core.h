@@ -136,6 +136,7 @@ typedef struct {
     uint32_t mapped_nodes; /* Slots with a validated checkpoint mapping. */
     uint32_t last_data; /* Previous checked physical address, for SSA read-ahead only. */
     uint8_t summary_next; /* Rotate individual refills across the summary buffer. */
+    uint8_t reading_data; /* Set while a single block of file contents is read, for a metadata cache. */
     uint8_t node_version[F2_CACHE_KEYS];
     uint8_t (*scratch)[F2_MAX_BLOCK];
     /* Plain reads and cluster decoding never need the address array together. */

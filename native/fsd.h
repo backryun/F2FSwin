@@ -110,6 +110,7 @@ typedef struct _F2_VCB {
     struct _F2_LINK_INDEX *LinkIndex;
     ULONG LinkEpoch; /* Changes whenever verification or detach drops the index. */
     struct _F2_NAMES *Names;
+    struct _F2_BLOCKS *Blocks;
     struct _F2_INODE_ROW *Inodes[F2_INODE_BUCKETS];
     PUCHAR InlinePages[F2_INLINE_PAGES];
     ULONG InlinePage, InlineUsed;
@@ -163,6 +164,10 @@ NTSTATUS F2OpenListedId(F2_VCB *v, ULONG ino, F2_CCB *c, F2_NODE *node);
 VOID F2IndexParent(F2_VCB *v, const F2_CCB *parent);
 VOID F2DropLinkIndex(F2_VCB *v);
 VOID F2DropNames(F2_VCB *v);
+/* Both take 4 KiB units and return parser codes. F2CachedRead needs PASSIVE_LEVEL. */
+int F2CachedRead(F2_VCB *v, uint64_t block, uint32_t count, uint8_t *out);
+int F2ReadDevice(F2_VCB *v, uint64_t block, uint32_t count, uint8_t *out);
+VOID F2DropBlocks(F2_VCB *v);
 VOID F2IndexName(F2_VCB *v, const F2_NODE *dir, uint64_t cursor, uint64_t next,
                  const F2_ENTRY *entry, PCUNICODE_STRING name);
 VOID F2DropInodes(F2_VCB *v);
