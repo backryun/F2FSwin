@@ -293,8 +293,8 @@ includes.
 
 `f2_write` writes to a regular file and lets it grow, and `f2_resize` sets
 its size. `f2_create`, `f2_remove` and `f2_rename` change the names of files
-and directories. `f2_commit` makes all changes since the last commit durable
-at once:
+and directories, and `f2_set_status` changes times and permissions.
+`f2_commit` makes all changes since the last commit durable at once:
 
 1. Data and names go to free blocks as they arrive. A block that is new
    since the last commit can still change in place. Changed nodes stay in
@@ -303,6 +303,10 @@ at once:
    with the journals of the old checkpoint merged in.
 3. The new checkpoint goes over the older pack, without its last block.
 4. After a flush, the last block follows, and then another flush.
+
+Reading the volume shows every change at once. The parser asks the engine
+for the current version of a node and for the owner of a data block, and
+uses the checkpoint for all other nodes.
 
 Until step 4 completes, the disk still holds the previous checkpoint and
 everything it refers to. A segment that becomes empty is not taken again
@@ -337,7 +341,7 @@ verity, pinned, immutable or append-only files, and does not delete
 compressed ones. On a volume with quota files it only replaces blocks that
 exist, because it does not update the quota. Folders with a default access
 control list take no new files. New files in a compressed folder are not
-compressed. Links, attributes, permissions and times cannot be changed yet.
+compressed. Links and extended attributes cannot be created or changed yet.
 
 The [write tests](tests/test_write.py) compare files and names with a
 separate model after each commit. They also follow every address and every

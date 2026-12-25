@@ -35,11 +35,16 @@ typedef struct {
 typedef struct F2_WRITER F2_WRITER;
 
 /* The volume must be mounted, cleanly unmounted before that, and stay
- * valid until close. It keeps showing the last checkpoint, so changes
- * become readable with the commit. The owner serializes both objects. */
+ * valid until close. It shows every change at once, but an F2_NODE is a
+ * snapshot: read it again after a change to that inode and after a commit.
+ * The owner serializes both objects and all copies of the volume. */
 int f2_writer_open(F2_VOLUME *v, const F2_WRITE_OPS *ops, F2_WRITER **writer);
-/* Drops everything since the last commit. */
-void f2_writer_close(F2_WRITER *w);
+/* Drops everything since the last commit. Without F2_OK, the volume could
+ * not be read any more. */
+int f2_writer_close(F2_WRITER *w);
+/* Whether an inode changed since the last commit, or anything for zero. */
+int f2_is_changed(const F2_WRITER *w, uint32_t ino);
+uint64_t f2_free_blocks(const F2_WRITER *w);
 /* Write to a regular file, which grows when the data ends past its size.
  * A gap before the data reads as zero and takes no space. *done counts the
  * bytes accepted before an error. F2_FULL and F2_UNSUPPORTED leave the
@@ -50,6 +55,13 @@ int f2_write(F2_WRITER *w, uint32_t ino, uint64_t offset, const uint8_t *data,
  * the smaller of both sizes are freed, preallocated ones as well. After
  * F2_FULL and F2_UNSUPPORTED the size is the old one and the writer usable. */
 int f2_resize(F2_WRITER *w, uint32_t ino, uint64_t size, const F2_TIME *now);
+/* Set what is not NULL. The creation time is ignored on volumes that do not
+ * store it. */
+typedef struct {
+    const F2_TIME *accessed, *modified, *changed, *created;
+    const uint32_t *permissions;
+} F2_STATUS;
+int f2_set_status(F2_WRITER *w, uint32_t ino, const F2_STATUS *status);
 /* Names are UTF-8 without a terminator, and parents are the inode numbers
  * of directories. When one of these functions does not return F2_OK, no
  * name has changed. F2_END means that there is no such name. After F2_FULL,

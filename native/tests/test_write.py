@@ -54,6 +54,11 @@ class Owner(c.Structure):
     _fields_ = [("uid", c.c_uint32), ("gid", c.c_uint32), ("mode", c.c_uint32)]
 
 
+class Status(c.Structure):
+    _fields_ = [(name, c.POINTER(Time)) for name in ("accessed", "modified", "changed", "created")] + \
+               [("permissions", c.POINTER(c.c_uint32))]
+
+
 def fold(name):
     """The key of a name in a casefolded directory, set by bind_writer."""
     raise NotImplementedError
@@ -80,7 +85,15 @@ def bind_writer(dll):
     dll.open_writer.argtypes = [c.c_void_p, WRITE, FLUSH, c.POINTER(c.c_void_p)]
     dll.open_writer.restype = c.c_int
     dll.f2_writer_close.argtypes = [c.c_void_p]
-    dll.f2_writer_close.restype = None
+    dll.f2_writer_close.restype = c.c_int
+    dll.f2_set_status.argtypes = [c.c_void_p, c.c_uint32, c.POINTER(Status)]
+    dll.f2_set_status.restype = c.c_int
+    dll.f2_is_changed.argtypes = [c.c_void_p, c.c_uint32]
+    dll.f2_is_changed.restype = c.c_int
+    dll.root_node.argtypes = [c.c_void_p, c.POINTER(Node)]
+    dll.root_node.restype = None
+    dll.f2_free_blocks.argtypes = [c.c_void_p]
+    dll.f2_free_blocks.restype = c.c_uint64
     dll.f2_write.argtypes = [c.c_void_p, c.c_uint32, c.c_uint64, c.c_char_p, c.c_uint32,
                              c.POINTER(Time), c.POINTER(c.c_uint32)]
     dll.f2_write.restype = c.c_int
@@ -267,6 +280,9 @@ def describe(volume, node):
 
 def tree(volume):
     """All entries by path."""
+    root = Node()
+    volume.dll.root_node(volume.handle, c.byref(root))
+    assert bytes(root) == bytes(volume.inode(3)), "copy of the root"
     result = {b"/": describe(volume, volume.inode(3))}
     pending = [(b"", volume.inode(3))]
     while pending:
@@ -797,6 +813,9 @@ class Tree(Model):
         return OK
 
     def check(self, volume):
+        root = Node()
+        volume.dll.root_node(volume.handle, c.byref(root))
+        assert bytes(root) == bytes(volume.inode(3)), "copy of the root"
         pending, seen = [3], set()
         while pending:
             parent = pending.pop()
@@ -904,7 +923,9 @@ def test_changes(dll, name):
         commit(dll, disk, writer)
         for step in range(5):
             random_changes(dll, writer, disk, model, rng, 25, NOW + step)
+            model.check(volume)  # Changes are visible before the commit.
             commit(dll, disk, writer)
+            model.check(volume)
             check_disk(dll, disk, model)
 
 
@@ -988,6 +1009,7 @@ def test_names(dll, name):
         for step in range(8):
             for what, count in random_names(dll, writer, model, rng, 60, NOW + step).items():
                 results[what] = results.get(what, 0) + count
+            model.check(volume)
             commit(dll, disk, writer)
             check_disk(dll, disk, model)
     expected = {(action, OK) for action in ("create", "folder", "write", "remove", "rename", "replace")}
@@ -1011,6 +1033,7 @@ def test_many_names(dll, name):
                 text = f"file {step} {i} {'n' * rng.randrange(60)}".encode()
                 ino = create(dll, writer, folder, text, now=NOW + step)
                 model.create(folder, text, ino, 0o100644, NOW + step)
+            model.check(volume)
             usage = commit(dll, disk, writer)
             check_disk(dll, disk, model)
             # A block of names changes in place until the commit.
@@ -1042,6 +1065,67 @@ def test_many_names(dll, name):
         usage = commit(dll, disk, writer)
         check_disk(dll, disk, model)
         assert usage.valid == before.valid + (usage.blocks[3] - before.blocks[3]) and len(usage.nat) == len(before.nat)
+
+
+def test_status(dll, name):
+    """Times and permissions, and what a closed writer leaves behind."""
+    disk = Disk(load(name))
+    with writing(dll, disk) as (volume, writer):
+        model = Tree(volume)
+        commit(dll, disk, writer)
+        ino = create(dll, writer, 3, b"new folder", 0o40755)
+        model.create(3, b"new folder", ino, 0o40755, NOW)
+        for step, ino in enumerate(sorted(model.info)):
+            info, fields = model.info[ino], {}
+            for bit, field in enumerate(("accessed", "modified", "changed", "created")):
+                if step + 1 >> bit & 1:
+                    fields[field] = Time(NOW + 10 * step + bit, 300)
+            mode = c.c_uint32(0o7000 + step % 0o777)
+            status = Status(*(c.pointer(fields[f]) if f in fields else None for f, _ in Status._fields_[:4]),
+                            c.pointer(mode) if step % 3 else None)
+            result = dll.f2_set_status(writer, ino, c.byref(status))
+            assert result == OK, (ino, result)
+            for field, shown in (("accessed", "atime"), ("modified", "mtime"), ("changed", "ctime"), ("created", "birth")):
+                if field in fields and (field != "created" or model.creation_times):
+                    info[shown] = fields[field].seconds * 10_000_000 + 3
+            if not model.creation_times:
+                model.loose[ino].add("birth")
+            if step % 3:
+                info["mode"] = info["mode"] & 0xF000 | mode.value
+        assert dll.f2_is_changed(writer, 3) and dll.f2_is_changed(writer, 0)
+        model.check(volume)
+        commit(dll, disk, writer)
+        assert not dll.f2_is_changed(writer, 0)
+        check_disk(dll, disk, model)
+        # A block of names that was just listed changes in place.
+        folder = create(dll, writer, 3, b"listed", 0o40755)
+        model.create(3, b"listed", folder, 0o40755, NOW)
+        if b"reserved.bin" in model.folders[3]:  # It takes most of the user's blocks.
+            remove(dll, writer, 3, b"reserved.bin")
+            model.remove(3, b"reserved.bin")
+        count = 830 if disk.bytes_at(1040, 1)[0] == 14 else 200
+        for i in range(count):
+            model.create(folder, b"%d" % i, create(dll, writer, folder, b"%d" % i), 0o100644, NOW)
+            if i % 40 == 0 or i > count - 15:
+                node, cursor, names = volume.inode(folder), c.c_uint64(0), set()
+                while (entry := volume.next_entry(node, cursor))[0] == OK:
+                    names.add(bytes(entry[1].name[:entry[1].length]))
+                assert names == model.folders[folder].keys(), i
+        assert not volume.inode(folder).inline_data
+        commit(dll, disk, writer)
+        check_disk(dll, disk, model)
+        # The space that programs may count on goes down and comes back.
+        free, before = dll.f2_free_blocks(writer), tree(volume)
+        data = bytes(1 << 20)
+        ino = create(dll, writer, 3, b"space", now=NOW + 999)
+        write(dll, writer, ino, 0, data)
+        assert 0 < dll.f2_free_blocks(writer) <= free - len(data) // (1 << u32(disk.data, 1040))
+        assert volume.inode(3).block and b"space" in tree(volume)
+        # Without a commit, the volume shows the last one again.
+        assert dll.f2_writer_close(writer) == OK
+        writer.value = None
+        assert tree(volume) == before
+    assert read_tree(dll, disk)[1] == before
 
 
 def test_remove_all(dll, name):
@@ -1296,6 +1380,7 @@ def test_edges(dll, name):
                     write(dll, writer, ino, at, data, now=NOW + step)
                     model.write(ino, at, data, NOW + step)
                     at += len(data)
+                model.check(volume)
                 if step % 3 == 2:
                     commit(dll, disk, writer)
                     check_disk(dll, disk, model)
@@ -1312,6 +1397,7 @@ def test_edges(dll, name):
                 for at in (mark + 1, mark, max(0, mark - 1)):
                     resize(dll, writer, ino, at, now=NOW + 100 + step)
                     model.resize(ino, at, NOW + 100 + step)
+                model.check(volume)
                 if step % 3 == 1:
                     commit(dll, disk, writer)
                     check_disk(dll, disk, model)
@@ -1340,6 +1426,7 @@ def test_inline(dll, name):
             def both(change, *args, inline):
                 change(dll, writer, node.ino, *args, now=NOW + step)
                 getattr(model, change.__name__)(node.ino, *args, NOW + step)
+                model.check(volume)
                 usage = commit(dll, disk, writer)
                 check_disk(dll, disk, model)
                 assert bool(volume.inode(node.ino).inline_data) == inline
@@ -1591,6 +1678,7 @@ def test_segments(dll, name):
         while fill(model.files[node.ino][1].size, NOW + 5):
             full = commit(dll, disk, writer)
         write(dll, writer, node.ino, 0, b"x", FULL)
+        assert dll.f2_free_blocks(writer) < BLOCKS_PER_SEGMENT
         # The logs for names may have a little room left.
         ino = c.c_uint32()
         owner, when = c.byref(Owner(0, 0, 0o100644)), c.byref(Time(NOW + 5, 700))
@@ -1750,6 +1838,7 @@ def commits(dll, disk, names, steps=3, changes=8):
             if step % 2:
                 resize(dll, writer, ino, 5000, now=NOW + step)
                 model.resize(ino, 5000, NOW + step)
+            model.check(volume)
             commit(dll, disk, writer)
             check_disk(dll, disk, model)
             disks.append(disk.copy())
@@ -1887,6 +1976,8 @@ def main():
          "names are created, moved and removed like in the model"),
         ("test_many_names", ["linux-7.3.8", "casefold-7.3.8", "sector-16384-4096", "sizes-16384-7.4"],
          "a folder grows over several levels and empties again"),
+        ("test_status", ["links-7.3.8", "xattr-7.3.8", *sizes, *sealed],
+         "times and permissions change, and a closed writer leaves nothing"),
         ("test_remove_all", [n for n in CLEAN if n not in SMALL], "every kind of file can go, except compressed ones"),
         ("test_name_rules", [*sizes, *sealed], "new inodes take over the right settings, and the rest is refused"),
         ("test_spelling", ["casefold-7.3.8", "names-7.3.8"], "folders that ignore case keep one name per key"),

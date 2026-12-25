@@ -72,6 +72,7 @@ struct F2_WRITER {
     uint32_t available, reserved, keep; /* The current request leaves keep segments free. */
     uint32_t cursor, next_nid;
     uint32_t pending[LOGS]; /* Blocks that the commit takes from each log. */
+    F2_PENDING view; /* Lets the parser read what is not committed yet. */
     uint64_t blocks; /* Allocated and reserved, as counted by the checkpoint. */
     uint32_t nodes, inodes;
     uint32_t taken; /* Node numbers that are not free before the next commit. */
@@ -99,6 +100,9 @@ static void put64(uint8_t *p, uint64_t value)
 static int write_fs_block(F2_WRITER *w, uint32_t address, const uint8_t *data)
 {
     uint32_t units = w->v->block_size / F2_BLOCK;
+    /* The parser may still hold what the block had before. */
+    for (uint32_t slot = 0; slot < F2_CACHE_KEYS; ++slot)
+        if (w->v->scratch_address[slot] == address) w->v->scratch_valid &= ~(1u << slot);
     return w->ops.write(w->ops.context, (uint64_t)address * units, units, data) == F2_OK ? F2_OK : F2_IO;
 }
 
@@ -264,9 +268,9 @@ static int drop_block(F2_WRITER *w, uint32_t address, int is_node)
 
 /* Before a data block is read or dropped, its reverse mapping must name
  * the same address slot. Covers blocks written since the commit as well. */
-static int check_owned(F2_WRITER *w, uint32_t address, uint32_t nid, uint8_t version, uint32_t slot)
+static int check_owned(const F2_WRITER *w, F2_VOLUME *v, uint32_t address, uint32_t nid,
+                       uint8_t version, uint32_t slot)
 {
-    F2_VOLUME *v = w->v;
     if (!is_main(v, address)) return F2_BAD;
     uint32_t segment = (address - v->main_blk) / BLOCKS_PER_SEGMENT;
     uint32_t bit = (address - v->main_blk) % BLOCKS_PER_SEGMENT;
@@ -439,7 +443,7 @@ static int drop_node(F2_WRITER *w, F2_DIRTY node)
 static int drop_data(F2_WRITER *w, uint32_t address, const F2_DIRTY *node, uint32_t slot)
 {
     if (address != UINT32_MAX) {
-        int status = check_owned(w, address, node->nid, node->version, slot);
+        int status = check_owned(w, w->v, address, node->nid, node->version, slot);
         if (status == F2_OK) status = drop_block(w, address, 0);
         if (status != F2_OK) return status;
     }
@@ -555,7 +559,7 @@ static int replace_page(F2_WRITER *w, const F2_NODE *node, uint64_t page, uint32
     if (status != F2_OK) return status;
     status = find_page(w, node, page, &at);
     if (status == F2_OK && is_written(at.address))
-        status = check_owned(w, at.address, at.nid[at.depth], at.version, at.slot);
+        status = check_owned(w, v, at.address, at.nid[at.depth], at.version, at.slot);
     if (status != F2_OK) return status;
     if (is_written(at.address) && is_fresh(w, at.address)) {
         if (bytes != v->block_size) {
@@ -869,7 +873,7 @@ static int read_names(F2_WRITER *w, const F2_NODE *dir, uint64_t page)
     if (page * w->v->block_size >= dir->size) return F2_OK;
     int status = find_page(w, dir, page, &at);
     if (status != F2_OK || !is_written(at.address)) return status;
-    status = check_owned(w, at.address, at.nid[at.depth], at.version, at.slot);
+    status = check_owned(w, w->v, at.address, at.nid[at.depth], at.version, at.slot);
     return status == F2_OK ? read_fs_block(w->v, at.address, w->block) : status;
 }
 
@@ -1405,9 +1409,20 @@ static int rename_name(F2_WRITER *w, uint32_t old_parent, const uint8_t *old_tex
     return F2_OK;
 }
 
+/* The parser starts every path at its copy of the root directory. */
+static int refresh_root(F2_WRITER *w)
+{
+    const F2_DIRTY *root = find_dirty(w, 3);
+    return root ? parse_inode(w->v, 3, root->block, root->page, 0, &w->v->root) : F2_OK;
+}
+
 static int finish_request(F2_WRITER *w, int status)
 {
     w->failed = status != F2_OK && status != F2_END && status != F2_UNSUPPORTED && status < F2_FULL;
+    if (!w->failed && refresh_root(w) != F2_OK) {
+        w->failed = 1;
+        status = F2_BAD;
+    }
     return status;
 }
 
@@ -1426,6 +1441,37 @@ int f2_resize(F2_WRITER *w, uint32_t ino, uint64_t size, const F2_TIME *now)
     /* Without cleaning, a full volume gets space back only this way. */
     w->keep = w->reserved / 2;
     return finish_request(w, resize_file(w, ino, size, now));
+}
+
+static int set_status(F2_WRITER *w, uint32_t ino, const F2_STATUS *new)
+{
+    F2_NODE node;
+    const uint8_t *look;
+    uint8_t *p = NULL;
+    int status = look_inode(w, ino, &node, &look);
+    if (status != F2_OK) return status;
+    if (le32(look + 80) & INODE_FIXED) return F2_UNSUPPORTED;
+    status = check_name_room(w, 0);
+    if (status == F2_OK) status = change_inode(w, ino, &p);
+    if (status != F2_OK) return status;
+    if (new->accessed) touch(p, 0, new->accessed);
+    if (new->changed) touch(p, 1, new->changed);
+    if (new->modified) touch(p, 2, new->modified);
+    if (new->created && (w->v->features & FEATURE_INODE_CRTIME) && (p[3] & INODE_FLAG_EXTRA) &&
+        le16(p + INODE_ADDR_START) >= 24) {
+        put64(p + 372, (uint64_t)new->created->seconds);
+        put32(p + 380, new->created->nanoseconds);
+    }
+    if (new->permissions) put16(p, (node.mode & 0xf000u) | (*new->permissions & 0xfffu));
+    seal_inode(w->v, p);
+    return F2_OK;
+}
+
+int f2_set_status(F2_WRITER *w, uint32_t ino, const F2_STATUS *status)
+{
+    if (w->failed) return F2_IO;
+    w->keep = w->reserved / 2;
+    return finish_request(w, set_status(w, ino, status));
 }
 
 int f2_create(F2_WRITER *w, uint32_t parent, const uint8_t *name, uint32_t length,
@@ -1599,8 +1645,7 @@ static int write_pack(F2_WRITER *w)
     v->scratch_valid = v->mapped_nodes = 0;
     v->decoded = v->previous = NULL;
     status = checkpoint_copy(v, address, CP_FIRST_PAGE);
-    if (status == F2_OK) status = parse_checkpoint(v, address, CP_FIRST_PAGE);
-    return status == F2_OK ? f2_inode(v, 3, &v->root) : status;
+    return status == F2_OK ? parse_checkpoint(v, address, CP_FIRST_PAGE) : status;
 }
 
 static int commit(F2_WRITER *w, F2_NAT_UPDATE *updates)
@@ -1635,8 +1680,42 @@ int f2_commit(F2_WRITER *w)
     if (status != F2_OK) return status;
     drop_dirty(w);
     find_free_segments(w);
-    w->failed = 0;
-    return F2_OK;
+    status = f2_inode(w->v, 3, &w->v->root);
+    w->failed = status != F2_OK;
+    return status;
+}
+
+int f2_is_changed(const F2_WRITER *w, uint32_t ino)
+{
+    return ino ? find_dirty(w, ino) != NULL : w->dirty_count != 0;
+}
+
+/* What Windows may promise to programs. Without cleaning, the free segments
+ * matter as much as the user's share of the blocks. */
+uint64_t f2_free_blocks(const F2_WRITER *w)
+{
+    uint64_t share = le64(w->pack + 8), room = 0, kept = w->reserved + LOGS;
+    share = share > w->blocks ? share - w->blocks : 0;
+    if (w->available > kept) room = (w->available - kept) * BLOCKS_PER_SEGMENT;
+    if (room && w->log[WARM_DATA].alloc == ALLOC_LFS) room += BLOCKS_PER_SEGMENT - w->log[WARM_DATA].next;
+    return share < room ? share : room;
+}
+
+static int pending_node(void *writer, uint32_t nid, uint32_t *owner, const uint8_t **page,
+                        uint32_t *block, uint8_t *version)
+{
+    const F2_DIRTY *node = find_dirty(writer, nid);
+    if (!node) return F2_END;
+    *owner = node->ino;
+    *page = node->page;
+    *block = node->block;
+    *version = node->version;
+    return node->page ? F2_OK : F2_BAD;
+}
+
+static int pending_data(void *writer, F2_VOLUME *v, uint32_t block, uint32_t nid, uint8_t version, uint32_t slot)
+{
+    return check_owned(writer, v, block, nid, version, slot);
 }
 
 /* Moving a block of a section with several segments has further rules. */
@@ -1725,14 +1804,24 @@ static int load_volume(F2_WRITER *w)
     return F2_OK;
 }
 
-void f2_writer_close(F2_WRITER *w)
+static void free_writer(F2_WRITER *w)
 {
-    if (!w) return;
     F2_WRITE_OPS ops = w->ops;
     drop_dirty(w);
     if (w->dirty) ops.release(ops.context, w->dirty);
     if (w->pack) ops.release(ops.context, w->pack);
     ops.release(ops.context, w);
+}
+
+int f2_writer_close(F2_WRITER *w)
+{
+    if (!w) return F2_OK;
+    F2_VOLUME *v = w->v;
+    /* Back to what the last checkpoint says. */
+    v->pending = NULL;
+    v->scratch_valid = v->mapped_nodes = 0;
+    free_writer(w);
+    return f2_inode(v, 3, &v->root);
 }
 
 int f2_writer_open(F2_VOLUME *v, const F2_WRITE_OPS *ops, F2_WRITER **writer)
@@ -1758,7 +1847,14 @@ int f2_writer_open(F2_VOLUME *v, const F2_WRITE_OPS *ops, F2_WRITER **writer)
         w->state = w->sit + (size_t)segments * SIT_RECORD_SIZE;
         status = load_volume(w);
     }
-    if (status == F2_OK) *writer = w;
-    else f2_writer_close(w);
-    return status;
+    if (status != F2_OK) {
+        free_writer(w);
+        return status;
+    }
+    w->view.node = pending_node;
+    w->view.data = pending_data;
+    w->view.writer = w;
+    v->pending = &w->view;
+    *writer = w;
+    return F2_OK;
 }

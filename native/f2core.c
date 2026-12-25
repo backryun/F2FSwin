@@ -970,6 +970,20 @@ static int map_node(F2_VOLUME *v, uint32_t nid, uint32_t owner, uint32_t node_of
     unsigned slot, uint32_t *block, uint8_t *version)
 {
     if (is_orphan(v, owner)) return F2_BAD;
+    if (v->pending) {
+        const uint8_t *page;
+        uint32_t found;
+        uint8_t current;
+        int status = v->pending->node(v->pending->writer, nid, &found, &page, block, &current);
+        if (status == F2_OK) {
+            if (found != owner || !valid_footer(v, page, nid, owner, node_offset)) return F2_BAD;
+            v->scratch_valid &= ~(1u << slot);
+            v->mapped_nodes &= ~(1u << slot);
+            memcpy(cache_page(v, slot), page, v->block_size);
+            if (version) *version = current;
+        }
+        if (status != F2_END) return status;
+    }
     /* The read path installs read_blocks only after mount. Keep the NAT
      * version with the verified page, never across replacement or replay.
      * A different logical path may still refer to the same nid. */
@@ -1252,7 +1266,7 @@ int f2_list_inode(F2_VOLUME *v, uint32_t ino, F2_NODE *out, F2_STORE_INODE store
 int f2_inode_batch(F2_VOLUME *v, uint32_t ino, uint8_t *buffer, uint32_t units,
                    F2_STORE_INODE store, void *context)
 {
-    if (!v->read_blocks || !buffer || !store || v->recovery.count || v->recovery.orphan_count)
+    if (!v->read_blocks || !buffer || !store || v->recovery.count || v->recovery.orphan_count || v->pending)
         return F2_END;
     uint32_t stride = v->block_size / F2_BLOCK;
     if (units > v->read_limit) units = v->read_limit;
@@ -1634,10 +1648,11 @@ static int validate_data_block(F2_VOLUME *v, const F2_NODE *node, uint32_t paren
             *address = block;
             return F2_OK;
         }
-        int status = check_live_block(v, block, 0);
+        int status = v->pending ? v->pending->data(v->pending->writer, v, block, parent_nid, parent_version,
+                                                   parent_offset) : check_live_block(v, block, 0);
         if (status != F2_OK)
             return status;
-        if (!(v->features & FEATURE_RO)) {
+        if (!v->pending && !(v->features & FEATURE_RO)) {
             status = check_data_owner(v, block, parent_nid, parent_offset, parent_version);
             if (status != F2_OK)
                 return status;
@@ -1926,7 +1941,8 @@ static int load_inode_page(F2_VOLUME *v, const F2_NODE *node, uint8_t *version)
             (codec != MODE_LZ4 && codec != MODE_ZSTD && codec != MODE_LZO && codec != MODE_LZORLE))
             return F2_BAD;
     }
-    if (!is_main(v, node->block) || node->data_start < INODE_ADDR_START ||
+    /* A new inode has no block before the next checkpoint. */
+    if ((!is_main(v, node->block) && (node->block || !v->pending)) || node->data_start < INODE_ADDR_START ||
         node->data_start > INODE_NIDS(v) || (!pages && !node->addresses) ||
         node->addresses > (INODE_NIDS(v) - node->data_start) / 4)
         return F2_BAD;

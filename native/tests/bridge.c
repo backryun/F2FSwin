@@ -169,6 +169,11 @@ TEST_API void inspect_volume(const F2_VOLUME *volume, uint64_t values[6], uint16
     memcpy(label, volume->label, sizeof(volume->label));
 }
 
+TEST_API void root_node(const F2_VOLUME *volume, F2_NODE *node)
+{
+    *node = volume->root;
+}
+
 TEST_API uint64_t free_blocks(const F2_VOLUME *volume)
 {
     return volume->free_blocks;

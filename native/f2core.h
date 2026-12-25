@@ -112,7 +112,20 @@ typedef struct {
     uint32_t node_segment[3], run_count, replacements;
 } F2_RECOVERY;
 
+typedef struct F2_VOLUME F2_VOLUME;
+
+/* Changes that no checkpoint has yet, from the write engine. node returns
+ * the current page of a changed node, or F2_END if the checkpoint is right
+ * about it. data checks the owner of every data block instead of the SIT and
+ * SSA of the checkpoint. Neither may run while the engine changes something. */
 typedef struct {
+    int (*node)(void *writer, uint32_t nid, uint32_t *owner, const uint8_t **page,
+                uint32_t *block, uint8_t *version);
+    int (*data)(void *writer, F2_VOLUME *v, uint32_t block, uint32_t nid, uint8_t version, uint32_t slot);
+    void *writer;
+} F2_PENDING;
+
+struct F2_VOLUME {
     F2_READ_BLOCK read_block;
     F2_RESERVE reserve; /* Shared by the RO mount check, decompression and verified reads. */
     F2_DECODE_ZSTD decode_zstd;
@@ -160,7 +173,8 @@ typedef struct {
     F2_DATA_RUN *runs;
     uint32_t *by_block; /* Trailing index into runs, ordered by physical block. */
     F2_RECOVERY recovery;
-} F2_VOLUME;
+    const F2_PENDING *pending; /* NULL on a read-only volume. */
+};
 
 typedef struct {
     uint32_t ino;
