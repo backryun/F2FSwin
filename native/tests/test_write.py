@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""Write to copies of the Linux images and read them back.
+"""Change copies of the Linux images and read them back.
 
 Every write and flush is recorded, so a power cut can be simulated at any
 point: the volume must then hold the old or the new checkpoint, complete.
@@ -21,7 +21,7 @@ from test_core import (
     Image, Node, bind, checkpoint, fixture, opened, rewrite_checkpoint, rewrite_inode, rewrite_super, u32,
 )
 
-FULL = 11
+FULL, EXISTS, NOT_EMPTY = 11, 12, 13
 WRITE = c.CFUNCTYPE(c.c_int, c.c_void_p, c.c_uint64, c.c_uint32, c.POINTER(c.c_uint8))
 FLUSH = c.CFUNCTYPE(c.c_int, c.c_void_p)
 NOW = 1_800_000_000
@@ -37,6 +37,9 @@ CLEAN = [
     "plain-ssa", "packed-ssa", "combined-7.3.8", "combined4k-7.4", "wide-7.3.8", "wide-7.4",
     "sector-4096-512", "sector-16384-4096", "sizes-4096-7.4", "sizes-16384-7.4",
 ]
+# sload.f2fs left four free segments here and every log in slack reuse mode.
+# Names need more logs than file contents, so these are full right away.
+SMALL = ["plain-ssa", "packed-ssa"]
 REFUSED = [
     "readonly-7.3.8", "readonly16-7.3.8", "replay-7.3.8", "recovery-7.3.8", "remount-7.3.8",
     "orphans-4096-7.3.8", "orphans-16384-7.3.8", "fsync-4096-7.3.8", "fsync-16384-7.3.8",
@@ -47,8 +50,33 @@ class Time(c.Structure):
     _fields_ = [("seconds", c.c_int64), ("nanoseconds", c.c_uint32)]
 
 
+class Owner(c.Structure):
+    _fields_ = [("uid", c.c_uint32), ("gid", c.c_uint32), ("mode", c.c_uint32)]
+
+
+def fold(name):
+    """The key of a name in a casefolded directory, set by bind_writer."""
+    raise NotImplementedError
+
+
 def bind_writer(dll):
+    global fold
     bind(dll)
+    dll.f2_fold_utf8.argtypes = [c.c_char_p, c.c_uint32, c.c_char_p]
+    dll.f2_fold_utf8.restype = c.c_int
+
+    def fold(name):
+        key = c.create_string_buffer(255)
+        length = dll.f2_fold_utf8(name, len(name), key)
+        return key.raw[:length] if length > 0 else name
+
+    names = [c.c_uint32, c.c_char_p, c.c_uint32]
+    dll.f2_create.argtypes = [c.c_void_p, *names, c.POINTER(Owner), c.POINTER(Time), c.POINTER(c.c_uint32)]
+    dll.f2_create.restype = c.c_int
+    dll.f2_remove.argtypes = [c.c_void_p, *names, c.POINTER(Time)]
+    dll.f2_remove.restype = c.c_int
+    dll.f2_rename.argtypes = [c.c_void_p, *names, *names, c.c_int, c.POINTER(Time)]
+    dll.f2_rename.restype = c.c_int
     dll.open_writer.argtypes = [c.c_void_p, WRITE, FLUSH, c.POINTER(c.c_void_p)]
     dll.open_writer.restype = c.c_int
     dll.f2_writer_close.argtypes = [c.c_void_p]
@@ -133,6 +161,13 @@ class Disk(Image):
     def copy(self):
         return Disk(self.data, self.modified)
 
+    def flat(self):
+        """The same contents for the helpers that change the original."""
+        data = bytearray(self.data)
+        for block, raw in self.modified.items():
+            data[block * BLOCK_SIZE:(block + 1) * BLOCK_SIZE] = raw
+        return Disk(bytes(data))
+
     def bytes_at(self, offset, count):
         """Read across the changed blocks, for checks that bypass the parser."""
         first, last = offset // BLOCK_SIZE, (offset + count - 1) // BLOCK_SIZE
@@ -170,6 +205,25 @@ def write(dll, writer, ino, offset, data, expected=OK, now=NOW):
 def resize(dll, writer, ino, size, expected=OK, now=NOW):
     status = dll.f2_resize(writer, ino, size, c.byref(Time(now, 700)))
     assert status == expected, ("resize", ino, size, status)
+
+
+def create(dll, writer, parent, name, mode=0o100644, expected=OK, now=NOW, uid=1000, gid=100):
+    ino = c.c_uint32(0xFFFFFFFF)
+    status = dll.f2_create(writer, parent, name, len(name), c.byref(Owner(uid, gid, mode)), c.byref(Time(now, 700)),
+                           c.byref(ino))
+    assert status == expected and bool(ino.value) == (status == OK), ("create", parent, name, status, expected)
+    return ino.value
+
+
+def remove(dll, writer, parent, name, expected=OK, now=NOW):
+    status = dll.f2_remove(writer, parent, name, len(name), c.byref(Time(now, 700)))
+    assert status == expected, ("remove", parent, name, status, expected)
+
+
+def rename(dll, writer, parent, name, new_parent, new_name, replace=False, expected=OK, now=NOW):
+    status = dll.f2_rename(writer, parent, name, len(name), new_parent, new_name, len(new_name), replace,
+                           c.byref(Time(now, 700)))
+    assert status == expected, ("rename", parent, name, new_parent, new_name, replace, status, expected)
 
 
 def allocated(volume, node):
@@ -260,6 +314,32 @@ class Geometry:
         self.capacity = 4 * self.slots - 4  # Of contents inside the inode.
 
 
+def geometry(disk, node):
+    """The same for a node that may be too new to be on the disk."""
+    size, features = 1 << u32(disk.data, 1040), u32(disk.data, 1024 + 2180)
+    raw = bytearray(disk.bytes_at(node.block * size, size) if node else size)
+    if not node:
+        raw[3] = 1 | (0x20 if features & 8 else 0)
+        struct.pack_into("<HH", raw, 360, 36 if features & 8 else 0, 50 if features & 8 else 0)
+    return Geometry(raw, features)
+
+
+def name_hash(name):
+    """TEA over 16 bytes at a time, as Linux does it for ext4 as well."""
+    a, b = 0x67452301, 0xEFCDAB89
+    for at in range(0, len(name), 16):
+        left, part = (len(name) - at) & 0xFF, name[at:at + 16]
+        # Each word starts with four copies of the length and shifts in its bytes.
+        words = [int.from_bytes(bytes([left] * 4) + part[i:i + 4], "big") & 0xFFFFFFFF for i in range(0, 16, 4)]
+        x, y, total = a, b, 0
+        for _ in range(16):
+            total = (total + 0x9E3779B9) & 0xFFFFFFFF
+            x = (x + (((y << 4) + words[0]) ^ (y + total) ^ ((y >> 5) + words[1]))) & 0xFFFFFFFF
+            y = (y + (((x << 4) + words[2]) ^ (x + total) ^ ((x >> 5) + words[3]))) & 0xFFFFFFFF
+        a, b = (a + x) & 0xFFFFFFFF, (b + y) & 0xFFFFFFFF
+    return a
+
+
 class Usage:
     """Follow every address of the newest checkpoint and compare it with NAT,
     SIT, SSA and all counters, the way fsck does."""
@@ -281,9 +361,12 @@ class Usage:
             assert not any(self.summary_block(log)[self.summary_size() // 8 * 7:-5]), "journal"
         self.read_nat(word(84))
         self.blocks, self.data, self.reserved, self.compressed = {}, {}, 0, False
+        self.inodes, self.names, self.folders = {}, {}, {}
         for nid, (_, ino, _) in sorted(self.nat.items()):
             if nid == ino:
                 self.blocks[ino] = self.follow_inode(ino)
+        assert len(self.inodes) == u32(head, 148), "number of inodes"
+        self.check_links()
         assert not self.unseen, ("nodes without a parent", sorted(self.unseen)[:5])
         assert not self.unused, ("blocks without an owner", sorted(self.unused)[:5])
         self.valid = struct.unpack_from("<Q", head, 16)[0]
@@ -369,7 +452,7 @@ class Usage:
         assert any(raw[self.size - 12:self.size - 4]) or kind == self.kinds[segment], ("node log", nid, kind)
         return raw
 
-    def count_data(self, raw, start, count, nid, ino):
+    def count_data(self, raw, start, count, nid, ino, page):
         """Returns how many blocks these addresses count for."""
         result = 0
         for slot, at in enumerate(struct.unpack_from(f"<{count}I", raw, start)):
@@ -382,18 +465,20 @@ class Usage:
             assert at in self.unused, ("data block", nid, slot, at)
             self.unused.remove(at)
             self.data[ino] += 1
+            if not self.cold:
+                self.read_folder(ino, page + slot, self.read_block(at))
             segment, bit = divmod(at - self.main, BLOCKS_PER_SEGMENT)
             entry = struct.unpack_from("<IBH", self.summary(segment), bit * 7)
             assert entry == (nid, self.nat[nid][0], slot) and self.summary(segment)[-5] == 0, ("reverse mapping", at)
         return result
 
-    def follow(self, nid, ino, offset, level):
+    def follow(self, nid, ino, offset, level, page):
         raw = self.node(nid, ino, offset, 5 if level else None)
         assert raw[self.size - 16] & 1 == self.cold, ("node of a directory", nid)
         if not level:
-            return 1 + self.count_data(raw, 0, self.pointers, nid, ino)
+            return 1 + self.count_data(raw, 0, self.pointers, nid, ino, page)
         width = self.pointers + 1 if level == 2 else 1
-        return 1 + sum(self.follow(child, ino, offset + 1 + i * width, level - 1)
+        return 1 + sum(self.follow(child, ino, offset + 1 + i * width, level - 1, page + i * self.pointers ** level)
                        for i, child in enumerate(struct.unpack_from(f"<{self.pointers}I", raw)) if child)
 
     def follow_inode(self, ino):
@@ -401,14 +486,20 @@ class Usage:
         place, blocks = Geometry(raw, self.features), 1
         self.data[ino], self.cold = 0, raw[self.size - 16] & 1
         assert self.cold == (raw[1] & 0xF0 != 0x40), ("inode in the wrong log", ino)
+        self.inodes[ino] = raw
+        if not self.cold:
+            self.folders[ino] = {}
+            if place.inline:
+                self.read_folder(ino, 0, raw[place.start + 4:place.start + 4 + place.capacity])
         if struct.unpack_from("<H", raw)[0] & 0xF000 not in (0x4000, 0x8000, 0xA000):
             return blocks  # A device number, not addresses.
         if not place.inline:
-            blocks += self.count_data(raw, place.start, place.slots, ino, ino)
-        n = self.pointers
+            blocks += self.count_data(raw, place.start, place.slots, ino, ino, 0)
+        n, page = self.pointers, place.slots
         for i, (offset, level) in enumerate(((1, 0), (2, 0), (3, 1), (4 + n, 1), (5 + 2 * n, 2))):
             child = u32(raw, place.nids + 4 * i)
-            blocks += self.follow(child, ino, offset, level) if child else 0
+            blocks += self.follow(child, ino, offset, level, page) if child else 0
+            page += n ** (level + 1)
         if u32(raw, 76):
             self.node(u32(raw, 76), ino, XATTR_NODE)
             blocks += 1
@@ -416,6 +507,65 @@ class Usage:
         self.compressed |= compressed
         assert compressed or struct.unpack_from("<Q", raw, 24)[0] == blocks, ("i_blocks", ino, blocks)
         return blocks
+
+
+    def read_folder(self, ino, page, raw):
+        """Every name must be where its hash says and stand for an inode."""
+        inode, folder = self.inodes[ino], self.folders[ino]
+        inside = len(raw) != self.size
+        slots = len(raw) * 8 // (19 * 8 + 1)
+        names = len(raw) - 8 * slots
+        records, depth, bias = names - 11 * slots, u32(inode, 72), inode[347]
+        assert inside or (page + 1) * self.size <= struct.unpack_from("<Q", inode, 16)[0], ("folder size", ino)
+        level = first = 0
+        while not inside:
+            buckets = 1 << min(level + bias, 30)
+            width = (2 if level < 31 else 4) * buckets
+            if page < first + width:
+                break
+            first, level = first + width, level + 1
+        assert inside or level < depth, ("folder depth", ino, page, depth)
+        used = [bool(raw[i // 8] >> i % 8 & 1) for i in range(slots)]
+        slot = count = 0
+        while slot < slots:
+            if not used[slot]:
+                slot += 1
+                continue
+            code, child, length, kind = struct.unpack_from("<IIHB", raw, records + 11 * slot)
+            name = raw[names + 8 * slot:names + 8 * slot + length]
+            last = slot + (length + 7) // 8
+            assert 0 < length < 256 and last <= slots and all(used[slot:last]), ("slots", ino, page, slot)
+            assert name not in folder, ("two names", ino, name)
+            folder[name] = child, kind
+            if name in (b".", b".."):
+                assert code == 0 and page == 0 and slot == len(name) - 1, ("dots", ino)
+            else:
+                assert code == name_hash(fold(name) if u32(inode, 80) & 0x40000000 else name), ("hash", ino, name)
+                assert inside or (page - first) // (2 if level < 31 else 4) == code % buckets, ("bucket", ino, name)
+                self.names.setdefault(child, []).append((ino, name))
+            slot, count = last, count + 1
+        assert inside or count, ("empty block", ino, page)
+
+    def check_links(self):
+        kinds = {0x1: 5, 0x2: 3, 0x4: 2, 0x6: 4, 0x8: 1, 0xA: 7, 0xC: 6}
+        for ino, raw in self.inodes.items():
+            links, places = u32(raw, 12), self.names.pop(ino, [])
+            for parent, name in places:
+                assert self.folders[parent][name][1] == kinds[raw[1] >> 4], ("type", ino, name)
+            if ino in self.folders:
+                assert len(places) == (ino != 3), ("names of a folder", ino, places)
+                folder = self.folders[ino]
+                below = sum(kind == 2 for name, (_, kind) in folder.items() if name not in (b".", b".."))
+                parent = places[0][0] if places else ino
+                assert folder[b"."] == (ino, 2) and folder[b".."] == (parent, 2), ("dots", ino)
+                assert links == 2 + below, ("links of a folder", ino, links, below)
+            assert len(places) == links or ino in self.folders, ("links", ino, links, places)
+            # The way back, which Linux needs when it recovers an fsync.
+            if places and (len(places) == 1 and not raw[2] & 2 or ino in self.folders):
+                parent, name = places[0]
+                assert u32(raw, 84) == parent, ("parent", ino, name)
+                assert raw[2] & 2 or raw[92:92 + u32(raw, 88)] == name, ("own name", ino, name)
+        assert not self.names, ("names without an inode", list(self.names.items())[:3])
 
 
 def commit(dll, disk, writer):
@@ -448,9 +598,10 @@ def test_refused(dll, name):
 class Contents:
     """The expected contents of one file: 4 KiB pages, missing ones are zero."""
 
-    def __init__(self, volume, node):
-        self.size, self.pages, self.inline = node.size, {}, bool(node.inline_data)
-        for at, data in allocated(volume, node):
+    def __init__(self, volume=None, node=None):
+        """Without a node, the contents of a new file."""
+        self.size, self.pages, self.inline = node.size if node else 0, {}, bool(not node or node.inline_data)
+        for at, data in allocated(volume, node) if node else ():
             for i in range(0, len(data), BLOCK_SIZE):
                 self.pages[(at + i) // BLOCK_SIZE] = data[i:i + BLOCK_SIZE].ljust(BLOCK_SIZE, b"\0")
 
@@ -528,6 +679,155 @@ class Model:
             assert new["inline_data"] <= old["inline_data"], path
 
 
+class Tree(Model):
+    """The same with names that come, go and move."""
+
+    def __init__(self, volume):
+        super().__init__(volume)
+        self.creation_times = bool(volume.volume_info()[0][1] & 0x100)
+        self.info, self.loose, self.digests = {}, {}, {}
+        self.folders = {3: {}}
+        paths = {b"": 3}
+        for path, (fields, data) in sorted(self.tree.items(), key=lambda item: item[0].count(b"/")):
+            info = dict(zip(FIELD_NAMES, fields))
+            ino = info["ino"]
+            self.info[ino], self.digests[ino] = info, data
+            self.loose[ino] = set()
+            if path == b"/":
+                continue
+            parent, _, name = path.rpartition(b"/")
+            self.folders[paths[parent]][name] = ino
+            if info["kind"] == DIR:
+                paths[path] = ino
+                self.folders[ino] = {}
+
+    def lookup(self, parent, name):
+        """The name as it is stored, or None."""
+        if not self.info[parent]["casefold"]:
+            return name if name in self.folders[parent] else None
+        return next((n for n in self.folders[parent] if fold(n) == fold(name)), None)
+
+    def touch(self, ino, now, fields=("mtime", "ctime")):
+        for field in fields:
+            self.info[ino][field] = now * 10_000_000 + 7
+        if ino in self.folders:
+            self.loose[ino] |= {"size", "inline_data", "data_start", "addresses"}
+        if not self.creation_times:
+            self.loose[ino].add("birth")  # The time of the last change is shown instead.
+
+    def write(self, ino, offset, data, now=NOW):
+        super().write(ino, offset, data, now)
+        if data:
+            self.touch(ino, now)
+
+    def resize(self, ino, size, now=NOW):
+        super().resize(ino, size, now)
+        self.touch(ino, now)
+
+    def create(self, parent, name, ino, mode, now, uid=1000, gid=100):
+        above = self.info[parent]
+        if above["mode"] & 0o2000:
+            gid = above["gid"]
+            mode |= 0o2000 if mode & 0xF000 == 0x4000 else 0
+        folder = mode & 0xF000 == 0x4000
+        self.info[ino] = dict(ino=ino, kind=DIR if folder else FILE, mode=mode, uid=uid, gid=gid, xattr_nid=0,
+                              xattr_words=50, atime=now * 10_000_000 + 7, birth=now * 10_000_000 + 7,
+                              casefold=above["casefold"] if folder else 0, unsupported=0, verity=0, cluster_pages=0)
+        self.loose[ino] = set()
+        self.touch(ino, now)
+        self.touch(parent, now)
+        self.folders[parent][name] = ino
+        if folder:
+            self.folders[ino] = {}
+        else:
+            self.files[ino] = [None, Contents(), now]
+
+    def names(self, ino):
+        return sum(ino == child for folder in self.folders.values() for child in folder.values())
+
+    def forget(self, ino, now):
+        """One name less."""
+        if self.names(ino):
+            self.touch(ino, now, ("ctime",))
+            return
+        for known in (self.info, self.folders, self.files):
+            known.pop(ino, None)
+
+    def remove(self, parent, name, now=NOW):
+        ino = self.folders[parent].pop(self.lookup(parent, name))
+        self.touch(parent, now)
+        self.forget(ino, now)
+
+    def below(self, ino, top):
+        """Whether a folder is another one or somewhere in it."""
+        while ino not in (top, 3):
+            ino = next(parent for parent, folder in self.folders.items() if ino in folder.values())
+        return ino == top
+
+    def removable(self, ino):
+        if ino in self.folders:
+            return NOT_EMPTY if self.folders[ino] else OK
+        return UNSUPPORTED if self.names(ino) == 1 and self.info[ino]["cluster_pages"] else OK
+
+    def rename(self, parent, name, new_parent, new_name, replace, now=NOW):
+        """Returns the expected status and changes the tree if it is OK."""
+        old = self.lookup(parent, name)
+        if old is None:
+            return END
+        ino, there = self.folders[parent][old], self.lookup(new_parent, new_name)
+        if ino in self.folders and self.below(new_parent, ino):
+            return UNSUPPORTED
+        taken = self.folders[new_parent].get(there)
+        if there is not None and taken == ino and (parent, old) != (new_parent, there) or \
+                (parent, old) == (new_parent, new_name):
+            return OK  # Two names of one file, or no change.
+        if there is not None and taken != ino:
+            if not replace or (taken in self.folders) != (ino in self.folders):
+                return EXISTS
+            if (status := self.removable(taken)) != OK:
+                return status
+            new_name = there
+        del self.folders[parent][old]
+        self.folders[new_parent][new_name] = ino
+        if taken not in (None, ino):
+            self.forget(taken, now)
+        self.touch(parent, now)
+        self.touch(new_parent, now)
+        self.touch(ino, now, ("ctime",))
+        return OK
+
+    def check(self, volume):
+        pending, seen = [3], set()
+        while pending:
+            parent = pending.pop()
+            cursor, found = c.c_uint64(0), {}
+            folder = volume.inode(parent)
+            while True:
+                status, entry = volume.next_entry(folder, cursor)
+                if status == END:
+                    break
+                assert status == OK, ("folder", parent, status)
+                found[bytes(entry.name[:entry.length])] = entry.ino
+            assert found == self.folders[parent], ("names", parent)
+            pending += [ino for ino in found.values() if ino in self.folders]
+            for ino in {parent, *found.values()} - seen:
+                seen.add(ino)
+                node, info = volume.inode(ino), self.info[ino]
+                links = self.names(ino)
+                if ino in self.folders:
+                    links = 2 + sum(child in self.folders for child in self.folders[ino].values())
+                assert node.links == links, ("links", ino, node.links, links)
+                skip = self.loose[ino] | {"links", "sparse"}
+                if ino in self.files:
+                    self.files[ino][1].check(volume, node)
+                    skip |= {"size", "inline_data", "data_start", "addresses"}
+                elif ino not in self.folders and info["kind"] == FILE and self.digests.get(ino) != "verity":
+                    assert digest(volume, node) == self.digests[ino], ("contents", ino)
+                for field, value in info.items():
+                    assert field in skip or getattr(node, field) == value, (field, ino, getattr(node, field), value)
+        assert seen == self.info.keys(), ("inodes", sorted(seen ^ self.info.keys())[:5])
+
+
 def end_of_file(volume, node, size):
     """What the last block holds past the end of the file."""
     page, start, used = (c.c_int64 * 2)(), c.c_uint64(node.size // size), c.c_uint32()
@@ -568,9 +868,8 @@ def largest_size(size):
 def edges(disk, node):
     """Sizes where the next byte needs another kind of node or the inode
     has no room for the contents."""
-    size = 1 << u32(disk.data, 1040)
-    raw, n = disk.bytes_at(node.block * size, size), (size - 24) // 4
-    place = Geometry(raw, u32(disk.data, 1024 + 2180))
+    size, place = 1 << u32(disk.data, 1040), geometry(disk, node)
+    n = (size - 24) // 4
     pages = [0, 1, n, 2 * n, 3 * n, n * n + 2 * n, n * n + 4 * n, 2 * n * n + 2 * n, 2 * n * n + 3 * n,
              3 * n * n + 2 * n]
     return sorted({0, place.capacity, size, *((place.slots + p) * size for p in pages)})
@@ -611,8 +910,373 @@ def test_changes(dll, name):
 
 def largest(model):
     """A file in blocks and without holes."""
-    dense = [n for n, _, _ in model.files.values() if n.size and not n.sparse and not n.inline_data]
+    dense = [n for n, _, _ in model.files.values() if n and n.size and not n.sparse and not n.inline_data]
     return max(dense, key=lambda n: n.size)
+
+
+WORDS = ["a", "readme", "Übung", "straße", "한글이름", "ｆｕｌｌ", "x" * 40, "Quarterly Report", "éè", "ÅNGSTRÖM", "ß",
+         "i̇", "файл"]
+
+
+def random_name(rng):
+    """Names of 1 to 255 bytes, some of which only differ in case."""
+    end = rng.choice(["", ".txt", f"-{rng.randrange(400)}", f" ({rng.randrange(30)})"])
+    text = rng.choice(WORDS) + end * rng.randrange(3)
+    text = rng.choice([text, text.upper(), text.lower(), text * 5])
+    raw = text.encode()[:rng.choice((20, 100, 255))]
+    return raw.decode(errors="ignore").encode()
+
+
+def random_names(dll, writer, model, rng, count, now):
+    """Create, write, remove and rename. The model says what must happen,
+    but any of it may find the volume full and then changes nothing."""
+    results, when, done = {}, c.byref(Time(now, 700)), c.c_uint32()
+    for _ in range(count):
+        folders = sorted(i for i in model.folders if not model.info[i]["unsupported"])
+        parent, other = rng.choice(folders), rng.choice(folders)
+        known = sorted(model.folders[parent])
+        name = rng.choice(known) if known and rng.random() < 0.8 else random_name(rng)
+        action = rng.choice(("create", "create", "folder", "write", "remove", "rename", "rename", "replace"))
+        if action in ("create", "folder"):
+            name = name if rng.random() < 0.1 else random_name(rng)
+            mode = rng.choice((0o100644, 0o100755)) if action == "create" else rng.choice((0o40755, 0o42770))
+            status = EXISTS if model.lookup(parent, name) is not None else OK
+            number = c.c_uint32()
+            result = dll.f2_create(writer, parent, name, len(name), c.byref(Owner(1000, 100, mode)), when,
+                                   c.byref(number))
+            assert result in (status, FULL), ("create", parent, name, result, status)
+            ino, status = number.value, result
+            if status == OK:
+                assert ino not in model.info
+                model.create(parent, name, ino, mode, now)
+                if action == "create" and rng.random() < 0.5:
+                    data = rng.randbytes(rng.choice((10, 3000, 9000, 50000)))
+                    assert dll.f2_write(writer, ino, 0, data, len(data), when, c.byref(done)) in (OK, FULL)
+                    model.write(ino, 0, data[:done.value], now)
+        elif action == "remove":
+            stored = model.lookup(parent, name)
+            status = END if stored is None else model.removable(model.folders[parent][stored])
+            remove(dll, writer, parent, name, status, now)
+            if status == OK:
+                model.remove(parent, name, now)
+        elif action == "write":
+            ino = model.folders[parent].get(name)
+            status = OK
+            if ino in model.files:
+                at, data = rng.randrange(model.files[ino][1].size + 5000), rng.randbytes(rng.choice((5, 5000)))
+                assert dll.f2_write(writer, ino, at, data, len(data), when, c.byref(done)) in (OK, FULL)
+                model.write(ino, at, data[:done.value], now)
+        else:
+            there = sorted(model.folders[other])
+            new_name = rng.choice(there) if there and rng.random() < 0.3 else random_name(rng)
+            if rng.random() < 0.1:
+                new_name = name.decode().swapcase().encode()[:255].decode(errors="ignore").encode()
+            replace = action == "replace"
+            result = dll.f2_rename(writer, parent, name, len(name), other, new_name, len(new_name), replace, when)
+            status = FULL if result == FULL else model.rename(parent, name, other, new_name, replace, now)
+            assert result == status, ("rename", parent, name, other, new_name, action, result, status)
+        results[action, status] = results.get((action, status), 0) + 1
+    return results
+
+
+def test_names(dll, name):
+    disk, rng = Disk(load(name)), random.Random(name)
+    results = {}
+    with writing(dll, disk) as (volume, writer):
+        model = Tree(volume)
+        commit(dll, disk, writer)
+        for step in range(8):
+            for what, count in random_names(dll, writer, model, rng, 60, NOW + step).items():
+                results[what] = results.get(what, 0) + count
+            commit(dll, disk, writer)
+            check_disk(dll, disk, model)
+    expected = {(action, OK) for action in ("create", "folder", "write", "remove", "rename", "replace")}
+    assert results.keys() >= expected, expected - results.keys()
+
+
+def test_many_names(dll, name):
+    """A folder that leaves its inode, gets more levels and becomes empty."""
+    disk, rng = Disk(load(name)), random.Random(4)
+    with writing(dll, disk) as (volume, writer):
+        model = Tree(volume)
+        if b"reserved.bin" in model.folders[3]:  # It takes most of the user's blocks.
+            remove(dll, writer, 3, b"reserved.bin")
+            model.remove(3, b"reserved.bin")
+        before = commit(dll, disk, writer)
+        large = before.units > 1
+        folder = create(dll, writer, 3, b"many", 0o40755)
+        model.create(3, b"many", folder, 0o40755, NOW)
+        for step, count in enumerate((30, 700, 700, 100) if large else (30, 200, 1500, 1500)):
+            for i in range(count):
+                text = f"file {step} {i} {'n' * rng.randrange(60)}".encode()
+                ino = create(dll, writer, folder, text, now=NOW + step)
+                model.create(folder, text, ino, 0o100644, NOW + step)
+            usage = commit(dll, disk, writer)
+            check_disk(dll, disk, model)
+            # A block of names changes in place until the commit.
+            written = {block // usage.units for block, _ in filter(None, disk.log)}
+            assert len(written) < count + 150, ("blocks for names", len(written), count)
+            disk.log.clear()
+            assert bool(volume.inode(folder).inline_data) == (step == 0)
+            assert u32(usage.inodes[folder], 72) >= ((1, 2, 3, 3) if large else (1, 1, 4, 5))[step]
+        names = sorted(model.folders[folder])
+        # A rename inside and one out of the folder keep working at this size.
+        for text in rng.sample(names, 40):
+            assert model.rename(folder, text, folder, b"new " + text, False, NOW + 9) == OK
+            rename(dll, writer, folder, text, folder, b"new " + text, now=NOW + 9)
+        remove(dll, writer, 3, b"many", NOT_EMPTY)
+        rest = sorted(model.folders[folder])
+        rng.shuffle(rest)
+        for step, part in enumerate((rest[:1000], rest[1000:])):
+            for text in part:
+                remove(dll, writer, folder, text, now=NOW + 20 + step)
+                model.folders[folder].pop(text)
+            for ino in set(model.info) - {3, folder} - {i for f in model.folders.values() for i in f.values()}:
+                del model.info[ino], model.files[ino]
+            model.touch(folder, NOW + 20 + step)
+            usage = commit(dll, disk, writer)
+            check_disk(dll, disk, model)
+        assert usage.data[folder] == 1, "empty blocks of names stay"
+        remove(dll, writer, 3, b"many", now=NOW + 30)
+        model.remove(3, b"many", NOW + 30)
+        usage = commit(dll, disk, writer)
+        check_disk(dll, disk, model)
+        assert usage.valid == before.valid + (usage.blocks[3] - before.blocks[3]) and len(usage.nat) == len(before.nat)
+
+
+def test_remove_all(dll, name):
+    """Every kind of file that Linux made, name by name."""
+    disk = Disk(load(name))
+    with writing(dll, disk) as (volume, writer):
+        model = Tree(volume)
+        commit(dll, disk, writer)
+        while True:
+            names = [(parent, text) for parent, folder in model.folders.items() for text, ino in folder.items()
+                     if model.removable(ino) == OK]
+            if not names:
+                break
+            for parent, text in names:
+                if model.removable(model.folders[parent][text]) == OK:
+                    remove(dll, writer, parent, text)
+                    model.remove(parent, text)
+            usage = commit(dll, disk, writer)
+            check_disk(dll, disk, model)
+        kept = [ino for ino in model.info if ino != 3 and ino not in model.folders]
+        assert all(model.info[ino]["cluster_pages"] for ino in kept)
+        assert kept or usage.valid == usage.blocks[3] and len(usage.nat) == 1
+
+
+def inode_field(disk, volume, ino, at, form="<I"):
+    size = 1 << u32(disk.data, 1040)
+    return struct.unpack(form, disk.bytes_at(volume.inode(ino).block * size + at, struct.calcsize(form)))[0]
+
+
+def test_name_rules(dll, name):
+    """What new inodes take over, and what is refused without a change."""
+    data = load(name)
+    size, features = 1 << u32(data, 1040), u32(data, 1024 + 2180)
+    with opened(dll, Disk(data)) as volume:
+        root = volume.inode(3)
+        node = largest(Model(volume))
+        stored = next(path for path, (fields, _) in tree(volume).items() if fields[FIELD_NAMES.index("ino")] == node.ino)
+
+    disk = Disk(data)
+    with writing(dll, disk) as (volume, writer):
+        model = Tree(volume)
+        for bad in (b"", b".", b"..", b"a/b", b"a\0b", b"x" * 256):
+            create(dll, writer, 3, bad, expected=UNSUPPORTED)
+            remove(dll, writer, 3, bad, UNSUPPORTED)
+            rename(dll, writer, 3, stored, 3, bad, expected=UNSUPPORTED)
+        for mode in (0o644, 0o120777, 0o020600, 0o010600, 0o140600, 0o060600):  # No type, a link and so on.
+            create(dll, writer, 3, b"other", mode, UNSUPPORTED)
+        create(dll, writer, node.ino, b"in a file", expected=UNSUPPORTED)
+        remove(dll, writer, node.ino, b"in a file", UNSUPPORTED)
+        rename(dll, writer, 3, stored, node.ino, b"in a file", expected=UNSUPPORTED)
+        remove(dll, writer, 3, b"missing", END)
+        rename(dll, writer, 3, b"missing", 3, b"new", expected=END)
+        assert not disk.log
+        commit(dll, disk, writer)
+        check_disk(dll, disk, model)
+
+        def make(parent, text, mode, now=NOW, **owner):
+            ino = create(dll, writer, parent, text, mode, now=now, **owner)
+            model.create(parent, text, ino, mode, now, **owner)
+            return ino
+
+        def move(*args, replace=False, now=NOW):
+            status = model.rename(*args, replace, now)
+            rename(dll, writer, *args, replace, status, now)
+            return status
+
+        # The group of a folder with the setgid bit goes to everything in it.
+        shared = make(3, b"shared", 0o42775, uid=5, gid=77)
+        inner = make(shared, b"inner", 0o40700, uid=6, gid=8)
+        file = make(inner, "\u00fcber.txt".encode(), 0o100600, uid=9, gid=10)
+        assert model.info[file]["gid"] == 77 and model.info[inner]["mode"] == 0o42700
+        # The longest name, and a folder that moves with everything in it.
+        make(inner, b"n" * 255, 0o100644)
+        plain = make(3, b"plain", 0o40755)
+        assert move(3, b"shared", plain, b"moved") == OK
+        commit(dll, disk, writer)
+        check_disk(dll, disk, model)
+        assert inode_field(disk, volume, shared, 84) == plain
+        # Not below itself, and not over a folder with names or a file.
+        assert move(3, b"plain", inner, b"loop") == move(3, b"plain", plain, b"loop") == UNSUPPORTED
+        empty = make(3, b"empty", 0o40755)
+        assert move(3, b"empty", 3, b"plain", replace=True) == NOT_EMPTY
+        assert move(3, b"empty", inner, b"n" * 255, replace=True) == EXISTS
+        assert move(plain, b"moved", 3, b"empty") == EXISTS
+        assert move(plain, b"moved", 3, b"empty", replace=True) == OK and empty not in model.info
+        assert move(3, b"empty", 3, b"empty", replace=True) == OK
+        # A file over another one, whose blocks come back.
+        over = make(3, b"over", 0o100644)
+        write(dll, writer, over, 0, b"o" * 100000)
+        model.write(over, 0, b"o" * 100000)
+        assert move(inner, b"n" * 255, 3, b"over", replace=True, now=NOW + 1) == OK
+        commit(dll, disk, writer)
+        check_disk(dll, disk, model)
+        assert volume.inode(3).mtime == (NOW + 1) * 10_000_000 + 7
+
+    def flagged(change, action, status=UNSUPPORTED, ino=3):
+        disk = Disk(data)
+        rewrite_inode(disk, root if ino == 3 else node, change, size)
+        with writing(dll, disk) as (volume, writer):
+            model = Tree(volume)
+            commit(dll, disk, writer)
+            result = action(writer, status)
+            commit(dll, disk, writer)
+            if status != OK:
+                check_disk(dll, disk, model)
+            return disk, result
+
+    actions = [lambda w, s: create(dll, w, 3, b"new", expected=s), lambda w, s: remove(dll, w, 3, stored, s),
+               lambda w, s: rename(dll, w, 3, stored, 3, b"new", expected=s)]
+    for action in actions:
+        flagged(lambda raw: raw.__setitem__(80, raw[80] | 0x10), action)  # Immutable folder.
+        flagged(lambda raw: raw.__setitem__(80, raw[80] | 0x20), action)  # Append only.
+    for flag in ((80, 0x10), (80, 0x20), (83, 0x80)):  # The same for the file, or a device alias.
+        for action in actions[1:]:
+            flagged(lambda raw: raw.__setitem__(flag[0], raw[flag[0]] | flag[1]), action, ino=node.ino)
+
+    def access_list(raw, kind):
+        raw[3] |= 1  # The folder from mkfs.f2fs has no room for attributes yet.
+        if features & 0x40:
+            struct.pack_into("<H", raw, 362, 50)
+        at = size - 44 - 200
+        struct.pack_into("<IIIIII", raw, at, 0xF2F52011, 1, 0, 0, 0, 0)
+        struct.pack_into("<BBH4sI", raw, at + 24, kind, 0, 4, b"\1\0\0\0", 0)
+
+    for action in actions:
+        flagged(lambda raw: access_list(raw, 2), action, OK)
+    flagged(lambda raw: access_list(raw, 3), actions[0])  # A default list for new files.
+    for action in actions[1:]:
+        flagged(lambda raw: access_list(raw, 3), action, OK)
+
+    # Flags for new files, and those that only folders pass on.
+    def inherit(raw):
+        struct.pack_into("<I", raw, 80, u32(raw, 80) | 0x200100C8)
+        struct.pack_into("<I", raw, 364, 4321)
+
+    for mode, flags in ((0o100644, 0xC8), (0o40755, 0x200110C8)):
+        disk, ino = flagged(inherit, lambda w, s: create(dll, w, 3, b"new", mode, s), OK)
+        with opened(dll, disk.copy()) as volume:
+            assert inode_field(disk, volume, ino, 80) == flags
+            assert inode_field(disk, volume, ino, 364) == (4321 if mode == 0o40755 else 0)
+    flagged(inherit, actions[2])  # The file has another project than the folder.
+    # With more buckets on the first level, the names could not stay where they
+    # are when they leave the inode.
+    for bias in (0, 2):
+        disk = Disk(data)
+        with writing(dll, disk) as (volume, writer):
+            folder = create(dll, writer, 3, b"folder", 0o40755)
+            assert dll.f2_commit(writer) == OK
+            node = volume.inode(folder)
+        disk = disk.flat()
+
+        def change(raw):
+            raw[347] = bias
+            access_list(raw, 2)
+
+        attributes = lambda: disk.bytes_at((volume.inode(folder).block + 1) * size - 244, 200)
+        rewrite_inode(disk, node, change, size)
+        with writing(dll, disk) as (volume, writer):
+            model = Tree(volume)
+            before = attributes()
+            for i in range(300):
+                text, ino = b"%0200d" % i, c.c_uint32()
+                status = dll.f2_create(writer, folder, text, 200, c.byref(Owner(1000, 100, 0o100644)),
+                                       c.byref(Time(NOW, 700)), c.byref(ino))
+                if status != OK:
+                    break
+                model.create(folder, text, ino.value, 0o100644, NOW)
+            assert status == (UNSUPPORTED if bias else OK) and i > 5, (bias, status, i)
+            commit(dll, disk, writer)
+            check_disk(dll, disk, model)
+            assert any(before) and attributes() == before
+    # A device has its number where other files have the address of a block.
+    disk = Disk(data)
+    with writing(dll, disk) as (volume, writer):
+        clean = commit(dll, disk, writer)
+        ino = create(dll, writer, 3, b"device")
+        commit(dll, disk, writer)
+        node = volume.inode(ino)
+
+    def device(raw):
+        struct.pack_into("<H", raw, 0, 0o020600)
+        raw[3] &= ~2
+        struct.pack_into("<I", raw, node.data_start - 4, 0x0103)
+
+    disk = disk.flat()
+    rewrite_inode(disk, node, device, size)
+    with writing(dll, disk) as (volume, writer):
+        remove(dll, writer, 3, b"device")
+        assert commit(dll, disk, writer).valid == clean.valid
+    disk = Disk(data)
+    rewrite_super(disk, 2180, u32(data, 1024 + 2180) | 0x80, size)  # Quota files.
+    with writing(dll, disk) as (volume, writer):
+        for action in actions:
+            action(writer, UNSUPPORTED)
+
+
+def test_spelling(dll, name):
+    """Folders that ignore case, with every combination of names."""
+    for flags in (0, 1, 2) if name == "casefold-7.3.8" else (0,):
+        disk = Disk(load(name))
+        rewrite_super(disk, 2760, u32(disk.data, 1024 + 2760) & ~0xFFFF | flags, 1 << u32(disk.data, 1040))
+        spelling(dll, disk, bool(flags & 1))
+
+
+def spelling(dll, disk, strict):
+    with writing(dll, disk) as (volume, writer):
+        model = Tree(volume)
+        parent = next(ino for ino in model.folders if model.info[ino]["casefold"])
+        inner = create(dll, writer, parent, b"Folder", 0o40755)
+        model.create(parent, b"Folder", inner, 0o40755, NOW)
+        assert model.info[inner]["casefold"]
+        for count in (0, 400):  # In the inode, and in blocks.
+            for i in range(count):
+                text = b"Filler %d" % i
+                model.create(inner, text, create(dll, writer, inner, text), 0o100644, NOW)
+            big, small, sharp = "\u00c4PFEL.TXT".encode(), "\u00e4pfel.txt".encode(), "STRASSE".encode()
+            for text in (big, "Stra\u00dfe".encode()):
+                model.create(inner, text, create(dll, writer, inner, text), 0o100644, NOW)
+            create(dll, writer, inner, small, expected=EXISTS)
+            create(dll, writer, inner, sharp, expected=EXISTS)
+            for args in ((inner, small, inner, small, False), (inner, small, inner, big, False),
+                         (inner, sharp, inner, big, False), (inner, sharp, inner, small, True),
+                         (inner, big, inner, sharp, False)):
+                status = model.rename(*args)
+                rename(dll, writer, *args, status)
+                commit(dll, disk, writer)
+                check_disk(dll, disk, model)
+            remove(dll, writer, inner, b"strasse")
+            model.remove(inner, b"strasse")
+            commit(dll, disk, writer)
+            check_disk(dll, disk, model)
+            create(dll, writer, inner, b"\xff\xfe", expected=UNSUPPORTED if strict else OK)
+            if not strict:
+                remove(dll, writer, inner, b"\xff\xfe")
+                model.touch(inner, NOW)
 
 
 def test_edges(dll, name):
@@ -818,6 +1482,7 @@ def test_limits(dll, name):
                 far = edges(disk, node)[-1]
                 # Three nodes and the data itself need four blocks.
                 write(dll, writer, node.ino, far, b"x", FULL)
+                create(dll, writer, 3, b"new", expected=FULL)
                 write(dll, writer, node.ino, 0, b"y")
                 model.write(node.ino, 0, b"y")
                 end = -(-node.size // size) * size
@@ -887,7 +1552,7 @@ def test_segments(dll, name):
     disk, rng = Disk(load(name)), random.Random(1)
     disk.log = None
     with writing(dll, disk) as (volume, writer):
-        model = Model(volume)
+        model = Tree(volume)
         node = largest(model)
         size = min(node.size, 4 << 20)
         assert size >= 1 << 16, size
@@ -908,21 +1573,56 @@ def test_segments(dll, name):
 
         rounds = 0
         for step in range(3):
-            while fill(0, NOW + step) == size:
+            while fill(rounds * size, NOW + step) == size:
                 rounds += 1
                 assert rounds < 5000, "the volume never fills up"
             # Blocks of the last checkpoint and of this one are both in use
             # until the commit, which must still have room for its nodes.
             commit(dll, disk, writer)
             check_disk(dll, disk, model)
-        assert rounds > 3, rounds
+            assert rounds > 1, rounds
+            rounds = 0
+            resize(dll, writer, node.ino, size, now=NOW + step)
+            model.resize(node.ino, size, NOW + step)
+            commit(dll, disk, writer)
 
         # Grow until a commit does not bring any segment back either.
         full = commit(dll, disk, writer)
         while fill(model.files[node.ino][1].size, NOW + 5):
             full = commit(dll, disk, writer)
         write(dll, writer, node.ino, 0, b"x", FULL)
+        # The logs for names may have a little room left.
+        ino = c.c_uint32()
+        owner, when = c.byref(Owner(0, 0, 0o100644)), c.byref(Time(NOW + 5, 700))
+        status = dll.f2_create(writer, 3, b"new", 3, owner, when, c.byref(ino))
+        assert status in (OK, FULL)
+        if status == OK:
+            model.create(3, b"new", ino.value, 0o100644, NOW + 5, 0, 0)
+            remove(dll, writer, 3, b"new", now=NOW + 5)
+            model.remove(3, b"new", NOW + 5)
         reserve = u32(checkpoint_head(disk), 24)
+        # Names fit until their logs need a segment. The commit still works
+        # and leaves the reserve alone.
+        names = []
+        for i in range(2000):
+            text, ino = b"full %d" % i, c.c_uint32()
+            status = dll.f2_create(writer, 3, text, len(text), owner, when, c.byref(ino))
+            if status != OK:
+                break
+            names.append(text)
+            model.create(3, text, ino.value, 0o100644, NOW + 5, 0, 0)
+        assert status == FULL, status
+        full = commit(dll, disk, writer)
+        check_disk(dll, disk, model)
+        assert full.free >= reserve, (full.free, reserve)
+        # Removing them one by one is possible then, too.
+        disk.live = set()
+        for text in names:
+            remove(dll, writer, 3, text, now=NOW + 5)
+            model.remove(3, text, NOW + 5)
+            assert dll.f2_commit(writer) == OK
+        full = commit(dll, disk, writer)
+        check_disk(dll, disk, model)
         # The file can still give its blocks back, in many small steps. What
         # they write needs more than a segment, which the reserve provides.
         end = model.files[node.ino][1].size
@@ -934,13 +1634,18 @@ def test_segments(dll, name):
         model.resize(node.ino, end, NOW + 6)
         usage = check_disk(dll, disk, model)
         assert usage.free <= reserve <= full.free, (usage.free, reserve, full.free)
-        inside = [n for n, _, _ in model.files.values() if n.inline_data]
+        inside = sorted((n for n, _, _ in model.files.values() if n and n.inline_data), key=lambda n: -n.size)
         if inside:
+            assert inside[0].size
             keep_inline(dll, writer, disk, model, inside[0], inside[1], node)
         resize(dll, writer, node.ino, 5000, now=NOW + 7)
         model.resize(node.ino, 5000, NOW + 7)
         assert commit(dll, disk, writer).free > reserve
-        assert fill(0, NOW + 8) == size
+        ino = create(dll, writer, 3, b"new")
+        model.create(3, b"new", ino, 0o100644, NOW)
+        remove(dll, writer, 3, b"new")
+        model.remove(3, b"new")
+        assert ino and fill(0, NOW + 8) == size
         commit(dll, disk, writer)
         check_disk(dll, disk, model)
 
@@ -1012,32 +1717,39 @@ def test_full_log(dll, name):
             head = checkpoint_head(disk)
             segment, used = u32(head, 88), struct.unpack_from("<H", head, 118)[0]
             assert 0 < used < BLOCKS_PER_SEGMENT
+            end = -(-model.files[node.ino][1].size // size) * size
             for i in range(BLOCKS_PER_SEGMENT - used):
-                write(dll, writer, node.ino, i % 8 * size, b"y", now=NOW + step)
-                model.write(node.ino, i % 8 * size, b"y", NOW + step)
+                write(dll, writer, node.ino, end + i * size, b"y", now=NOW + step)
+                model.write(node.ino, end + i * size, b"y", NOW + step)
             commit(dll, disk, writer)
             head = checkpoint_head(disk)
             assert u32(head, 88) != segment and struct.unpack_from("<H", head, 118)[0] == 0
             check_disk(dll, disk, model)
 
 
-def commits(dll, disk, steps=3, changes=8):
+def commits(dll, disk, names, steps=3, changes=8):
     """Several transactions. Returns the tree after each of them."""
     rng, disks = random.Random(7), [disk.copy()]
     with writing(dll, disk) as (volume, writer):
-        model = Model(volume)
-        node = largest(model)
+        model = Tree(volume)
+        ino = largest(model).ino
         for step in range(steps):
+            if names:
+                random_names(dll, writer, model, rng, 4 * changes, NOW + step)
             random_changes(dll, writer, disk, model, rng, changes, NOW + step)
-            data, far = rng.randbytes(300 << 10), edges(disk, node)[-1]
+            if ino not in model.files:
+                text = b"again %d" % step
+                ino = create(dll, writer, 3, text, now=NOW + step)
+                model.create(3, text, ino, 0o100644, NOW + step)
+            data, far = rng.randbytes(300 << 10), edges(disk, model.files[ino][0])[-1]
             # Growing twice and shrinking in between frees many nodes and
             # takes their numbers again in the next transaction.
             for offset, raw in ((0, data), (far, b"far")) if step % 2 == 0 else ((0, data),):
-                write(dll, writer, node.ino, offset, raw, now=NOW + step)
-                model.write(node.ino, offset, raw, NOW + step)
+                write(dll, writer, ino, offset, raw, now=NOW + step)
+                model.write(ino, offset, raw, NOW + step)
             if step % 2:
-                resize(dll, writer, node.ino, 5000, now=NOW + step)
-                model.resize(node.ino, 5000, NOW + step)
+                resize(dll, writer, ino, 5000, now=NOW + step)
+                model.resize(ino, 5000, NOW + step)
             commit(dll, disk, writer)
             check_disk(dll, disk, model)
             disks.append(disk.copy())
@@ -1047,7 +1759,7 @@ def commits(dll, disk, steps=3, changes=8):
 def test_power_cut(dll, name):
     base = load(name)
     disk = Disk(base)
-    states = commits(dll, disk)
+    states = commits(dll, disk, name not in SMALL)
     log, rng, checked = disk.log, random.Random(3), 0
     cuts_per_epoch = 2 if name == "sample" else 12
     assert log.count(None) == 2 * (len(states) - 1)
@@ -1099,7 +1811,9 @@ def test_power_cut(dll, name):
     end = len(log) - 1 - log[::-1].index(None, 1)
     cut, state = check(dict(item for item in log[:end] if item), {len(states) - 2})
     with writing(dll, cut) as (volume, writer):
-        model = Model(volume)
+        model = Tree(volume)
+        if name not in SMALL:
+            random_names(dll, writer, model, rng, 20, NOW + 50)
         random_changes(dll, writer, cut, model, rng, 10, NOW + 50)
         commit(dll, cut, writer)
         check_disk(dll, cut, model)
@@ -1110,10 +1824,11 @@ def test_io_errors(dll, name):
     """Fail each read, write and flush in turn. The writer stops, the volume stays."""
     base = load(name)
     with opened(dll, Disk(base)) as volume:
-        model = Model(volume)
+        model = Tree(volume)
         node = largest(model)
         far = edges(Disk(base), node)[-1]
         inside = [n.ino for n, _, _ in model.files.values() if n.inline_data][:1]
+        parent, stored = next((i, n) for i, f in model.folders.items() for n, child in f.items() if child == node.ino)
     version, before = read_tree(dll, Disk(base))
     when, done = c.byref(Time(NOW, 700)), c.c_uint32()
     data = random.Random(7).randbytes(40 << 10)
@@ -1123,8 +1838,18 @@ def test_io_errors(dll, name):
             disk.fail_after = fail
             requests = [lambda: dll.f2_write(writer, node.ino, 10, data, len(data), when, c.byref(done)),
                         lambda: dll.f2_write(writer, node.ino, far, data, len(data), when, c.byref(done))]
-            requests += [lambda ino=ino: dll.f2_write(writer, ino, 0, data, len(data), when, c.byref(done)) for ino in inside]
-            requests += [lambda: dll.f2_resize(writer, node.ino, 5000, when), lambda: dll.f2_commit(writer)]
+            requests += [lambda ino=ino: dll.f2_write(writer, ino, 0, data, len(data), when, c.byref(done))
+                         for ino in inside]
+            owner, folder = c.byref(Owner(0, 0, 0o40755)), c.c_uint32()
+            requests += [lambda: dll.f2_resize(writer, node.ino, 5000, when)]
+            requests += [] if name in SMALL else [
+                lambda: dll.f2_create(writer, 3, b"io file", 7, c.byref(Owner(0, 0, 0o100644)), when, c.byref(done)),
+                lambda: dll.f2_create(writer, 3, b"io folder", 9, owner, when, c.byref(folder)),
+                lambda: dll.f2_rename(writer, parent, stored, len(stored), folder, b"moved", 5, 0, when),
+                lambda: dll.f2_rename(writer, 3, b"io folder", 9, 3, b"new name", 8, 0, when),
+                lambda: dll.f2_remove(writer, 3, b"io file", 7, when),
+            ]
+            requests += [lambda: dll.f2_commit(writer)]
             status = next((s for s in (request() for request in requests) if s != OK), OK)
             if status == OK:
                 break
@@ -1132,6 +1857,9 @@ def test_io_errors(dll, name):
             assert dll.f2_commit(writer) == IO
             write(dll, writer, node.ino, 0, b"x", IO)
             resize(dll, writer, node.ino, 0, IO)
+            create(dll, writer, 3, b"x", expected=IO)
+            remove(dll, writer, parent, stored, IO)
+            rename(dll, writer, parent, stored, 3, b"x", expected=IO)
         disk.fail_after = None
         now, after = read_tree(dll, disk)
         # Once the last block is on the disk, only its flush and the reads
@@ -1155,6 +1883,13 @@ def main():
         ("test_empty_commit", CLEAN, "new checkpoints keep every file"),
         ("test_refused", REFUSED, "volumes without SSA or with a pending replay are refused"),
         ("test_changes", CLEAN, "random writes and sizes match the model after each commit"),
+        ("test_names", [n for n in CLEAN if n != "lookup-7.3.8"],
+         "names are created, moved and removed like in the model"),
+        ("test_many_names", ["linux-7.3.8", "casefold-7.3.8", "sector-16384-4096", "sizes-16384-7.4"],
+         "a folder grows over several levels and empties again"),
+        ("test_remove_all", [n for n in CLEAN if n not in SMALL], "every kind of file can go, except compressed ones"),
+        ("test_name_rules", [*sizes, *sealed], "new inodes take over the right settings, and the rest is refused"),
+        ("test_spelling", ["casefold-7.3.8", "names-7.3.8"], "folders that ignore case keep one name per key"),
         ("test_edges", ["linux-7.3.8", "xattr-7.3.8", "packed-ssa", *sizes],
          "files grow to the largest size and shrink to nothing"),
         ("test_inline", ["linux-7.3.8", "modern", *sizes], "contents leave the inode when they no longer fit"),

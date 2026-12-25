@@ -291,11 +291,14 @@ support and works on image files only. `Build.ps1` does not compile it.
 The core tests build it in place of `f2core.c`, whose private helpers it
 includes.
 
-`f2_write` writes to a regular file and lets it grow. `f2_resize` sets its
-size. `f2_commit` makes all changes since the last commit durable at once:
+`f2_write` writes to a regular file and lets it grow, and `f2_resize` sets
+its size. `f2_create`, `f2_remove` and `f2_rename` change the names of files
+and directories. `f2_commit` makes all changes since the last commit durable
+at once:
 
-1. Data goes to free blocks as it arrives. Changed nodes stay in memory
-   and are written once, at the commit.
+1. Data and names go to free blocks as they arrive. A block that is new
+   since the last commit can still change in place. Changed nodes stay in
+   memory and are written once, at the commit.
 2. The NAT and SIT blocks that change are written to their unused copies,
    with the journals of the old checkpoint merged in.
 3. The new checkpoint goes over the older pack, without its last block.
@@ -310,8 +313,8 @@ Logs only append. If Linux left one in slack reuse mode, the engine moves
 on to a free segment. There is no cleaning: once the free segments fall to
 the reserve in the checkpoint, writing ends with `F2_FULL`, even if `df`
 still shows space. The commit always keeps the segments it needs.
-`f2_resize` may use half of the reserve, because on a full volume only
-shrinking files gives space back.
+`f2_resize` and `f2_remove` may use half of the reserve, because on a full
+volume only shrinking and deleting files gives space back.
 
 Contents stay in the inode as long as they fit, like in Linux. After that
 they get a block and never return. A gap in front of new data takes no
@@ -320,18 +323,29 @@ its old end are cleared or freed first. That includes preallocated blocks.
 A freed node number is taken again only after the commit, with a higher
 version. Files can grow to 16 TiB, or 3.94 TiB with 4 KiB blocks.
 
+Names get the hash, bucket and slots that Linux would use, also in folders
+that ignore case. A folder leaves its inode when it no longer fits and then
+grows level by level. New inodes take over the group, flags, case folding
+and project from the folder like in Linux. The engine checks that there is
+enough space before it changes a name, so a refused request changes nothing.
+A file goes with its last name, together with all its blocks. There is no
+orphan list, so the caller must not remove a file that is still open.
+
 The engine refuses volumes that need recovery, `ro` images and sections of
 more than one segment. It does not write to compressed, encrypted,
-verity, pinned, immutable or append-only files. On a volume with quota files
-it only replaces blocks that exist, because it does not update the quota.
-Creating and deleting files are not implemented.
+verity, pinned, immutable or append-only files, and does not delete
+compressed ones. On a volume with quota files it only replaces blocks that
+exist, because it does not update the quota. Folders with a default access
+control list take no new files. New files in a compressed folder are not
+compressed. Links, attributes, permissions and times cannot be changed yet.
 
-The [write tests](tests/test_write.py) compare the files with a separate
-model after each commit. They also follow every address in the volume and
-compare the result with the NAT, SIT, SSA and all counters. They stop the
-recorded writes at many points, drop some of the unflushed blocks, tear the
-last block within its sectors and fail each read, write and flush in turn. No
-write may touch a block that the last checkpoint uses. Two
+The [write tests](tests/test_write.py) compare files and names with a
+separate model after each commit. They also follow every address and every
+name in the volume and compare the result with the NAT, SIT, SSA, link
+counts and all other counters. They stop the recorded writes at many
+points, drop some of the unflushed blocks, tear the last block within its
+sectors and fail each read, write and flush in turn. No write may touch a
+block that the last checkpoint uses. Two
 [images from Linux 7.4](../tests/fixtures/sizes-7.4.txt) have files with
 preallocated blocks and with every kind of address node. The results were
 also checked with `fsck.f2fs` 1.17.0. Linux 7.4 mounted them read-write, read

@@ -9,6 +9,8 @@
 #include "f2core.h"
 
 #define F2_FULL 11 /* No free segments left without cleaning. */
+#define F2_EXISTS 12
+#define F2_NOT_EMPTY 13
 
 typedef struct {
     /* Synchronous. Blocks are 4 KiB units, like in the read callbacks. */
@@ -24,6 +26,11 @@ typedef struct {
     int64_t seconds; /* Since 1970-01-01 UTC. */
     uint32_t nanoseconds;
 } F2_TIME;
+
+typedef struct {
+    uint32_t uid, gid;
+    uint32_t mode; /* Linux file type and permission bits. */
+} F2_OWNER;
 
 typedef struct F2_WRITER F2_WRITER;
 
@@ -43,6 +50,22 @@ int f2_write(F2_WRITER *w, uint32_t ino, uint64_t offset, const uint8_t *data,
  * the smaller of both sizes are freed, preallocated ones as well. After
  * F2_FULL and F2_UNSUPPORTED the size is the old one and the writer usable. */
 int f2_resize(F2_WRITER *w, uint32_t ino, uint64_t size, const F2_TIME *now);
+/* Names are UTF-8 without a terminator, and parents are the inode numbers
+ * of directories. When one of these functions does not return F2_OK, no
+ * name has changed. F2_END means that there is no such name. After F2_FULL,
+ * F2_EXISTS, F2_NOT_EMPTY and F2_UNSUPPORTED the writer is usable, too.
+ *
+ * Create an empty regular file or a directory. */
+int f2_create(F2_WRITER *w, uint32_t parent, const uint8_t *name, uint32_t length,
+              const F2_OWNER *owner, const F2_TIME *now, uint32_t *ino);
+/* Remove a name. The last one takes the file along, so nobody may have it
+ * open. A directory must be empty. */
+int f2_remove(F2_WRITER *w, uint32_t parent, const uint8_t *name, uint32_t length, const F2_TIME *now);
+/* Move a file or a directory to another name. An existing file or empty
+ * directory of that name is only replaced on request. */
+int f2_rename(F2_WRITER *w, uint32_t old_parent, const uint8_t *old_name, uint32_t old_length,
+              uint32_t new_parent, const uint8_t *new_name, uint32_t new_length,
+              int replace, const F2_TIME *now);
 /* Write a checkpoint, also when nothing has changed. After an error the
  * disk holds the old or the new checkpoint and the writer is unusable. */
 int f2_commit(F2_WRITER *w);

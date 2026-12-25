@@ -4,6 +4,7 @@
 #include "f2core.c"
 #include "f2write.h"
 
+#define HOT_DATA 0u
 #define WARM_DATA 1u
 #define HOT_NODE_LOG DATA_SUMMARIES
 #define LOGS (DATA_SUMMARIES + NODE_SUMMARIES)
@@ -13,20 +14,30 @@
 #define FOOTER_MARKS (LOG_FSYNC | LOG_DENTRY)
 #define SEGMENT_BUSY 1u /* In use by the last checkpoint or taken since. */
 #define SEGMENT_DIRTY 2u /* The record differs from the SIT block. */
+#define SEGMENT_FRESH 4u /* Taken since the last checkpoint. */
 #define INODE_PINNED 0x40u
 #define INODE_INLINE_DATA 0x02u
+#define INODE_INLINE_NAMES 0x04u
 #define INODE_DATA_EXIST 0x08u
 #define INODE_FIXED (0x10u | 0x20u | 0x80000000u) /* Immutable, append only, device alias. */
+#define INODE_INDEX 0x1000u /* Linux sets it for every directory. */
+#define INODE_PROJECT 0x20000000u /* Project numbers go to all in the directory. */
+#define INODE_DIRECTORY_ONLY (0x10000u | INODE_PROJECT | INODE_CASEFOLD)
+#define INODE_INHERITED (0x08u | 0x40u | 0x80u | INODE_DIRECTORY_ONLY) /* With sync, no dump, no atime. */
+#define DEFAULT_XATTR_WORDS 50u
+#define XATTR_DEFAULT_ACL 3u
 #define INODE_EXTENT 348u /* The largest mapping, a hint that Linux reads through. */
 #define FEATURE_QUOTA 0x0080u
 #define CP_RESERVED_SEGMENTS 24u
 #define CP_FREE_SEGMENTS 32u
 #define CP_NODES 144u
+#define CP_INODES 148u
 #define CP_NEXT_NID 152u
 #define CP_ELAPSED 168u
 
 typedef struct {
     uint32_t segment, next;
+    uint32_t start_segment, start; /* Where the log was at the last checkpoint. */
     uint8_t alloc;
     uint8_t *summary; /* One block: the entries, an empty journal and the footer. */
 } F2_LOG;
@@ -62,7 +73,8 @@ struct F2_WRITER {
     uint32_t cursor, next_nid;
     uint32_t pending[LOGS]; /* Blocks that the commit takes from each log. */
     uint64_t blocks; /* Allocated and reserved, as counted by the checkpoint. */
-    uint32_t nodes;
+    uint32_t nodes, inodes;
+    uint32_t taken; /* Node numbers that are not free before the next commit. */
     int failed;
 };
 
@@ -111,6 +123,11 @@ static const F2_LOG *log_of_segment(const F2_WRITER *w, uint32_t segment)
  * because the last checkpoint still refers to its contents. */
 static void find_free_segments(F2_WRITER *w)
 {
+    for (unsigned i = 0; i < LOGS; ++i) {
+        w->log[i].start_segment = w->log[i].segment;
+        w->log[i].start = w->log[i].alloc == ALLOC_LFS ? w->log[i].next : BLOCKS_PER_SEGMENT;
+    }
+    w->taken = w->nodes;
     w->available = 0;
     for (uint32_t i = 0; i < main_segments(w->v); ++i) {
         if (segment_blocks(w, i) || log_of_segment(w, i)) {
@@ -122,6 +139,18 @@ static void find_free_segments(F2_WRITER *w)
     }
 }
 
+/* No checkpoint refers to a block that was written after the last one, so
+ * its contents may still change in place. */
+static int is_fresh(const F2_WRITER *w, uint32_t address)
+{
+    uint32_t segment = (address - w->v->main_blk) / BLOCKS_PER_SEGMENT;
+    if (w->state[segment] & SEGMENT_FRESH) return 1;
+    for (unsigned i = 0; i < LOGS; ++i)
+        if (w->log[i].start_segment == segment)
+            return (address - w->v->main_blk) % BLOCKS_PER_SEGMENT >= w->log[i].start;
+    return 0;
+}
+
 /* How many segments a log still has to take for this many blocks. It may
  * not end on a full one, because a checkpoint names its next free block. */
 static uint32_t new_segments(const F2_LOG *log, uint32_t blocks)
@@ -130,13 +159,15 @@ static uint32_t new_segments(const F2_LOG *log, uint32_t blocks)
     return log->alloc == ALLOC_LFS ? (log->next + blocks) / BLOCKS_PER_SEGMENT : 1 + blocks / BLOCKS_PER_SEGMENT;
 }
 
-/* Checked before each step that changes something. Besides one block of
- * data, a step changes the inode and at most three nodes below it, two of
- * which only point to others. The commit needs room for all of them.
- * Linux also expects its reserve to be free, to clean the volume later. */
-static int check_room(const F2_WRITER *w)
+/* What one write to a file can change at most: a block of data, the inode
+ * and three nodes below it, two of which only point to others. */
+static const uint8_t data_step[LOGS] = { [WARM_DATA] = 1, [WARM_NODE_LOG] = 2, [COLD_NODE_LOG] = 2 };
+
+/* Checked before each step, which then does not run out of segments. The
+ * commit needs room for all changed nodes. Linux also expects its reserve
+ * to be free, to clean the volume later. */
+static int check_room(const F2_WRITER *w, const uint8_t step[LOGS])
 {
-    static const uint8_t step[LOGS] = { [WARM_DATA] = 1, [WARM_NODE_LOG] = 2, [COLD_NODE_LOG] = 2 };
     uint64_t needed = w->keep;
     for (unsigned i = 0; i < LOGS; ++i) needed += new_segments(&w->log[i], w->pending[i] + step[i]);
     return w->available >= needed ? F2_OK : F2_FULL;
@@ -182,7 +213,7 @@ static int next_segment(F2_WRITER *w, unsigned index)
         w->cursor = (w->cursor + 1) % main_segments(v);
     } while (w->state[w->cursor] & SEGMENT_BUSY);
     --w->available;
-    w->state[w->cursor] = SEGMENT_BUSY | SEGMENT_DIRTY;
+    w->state[w->cursor] = SEGMENT_BUSY | SEGMENT_DIRTY | SEGMENT_FRESH;
     uint8_t *record = segment_record(w, w->cursor);
     put16(record, index << SIT_TYPE_SHIFT);
     memcpy(record + 2 + SIT_MAP_BYTES, w->pack + CP_ELAPSED, 8);
@@ -351,8 +382,8 @@ static int count_block(F2_WRITER *w, uint32_t ino, int more)
 }
 
 /* A number that the last checkpoint still uses is not taken again before
- * the next one. */
-static int new_node(F2_WRITER *w, uint32_t ino, uint32_t offset, F2_DIRTY **out)
+ * the next one. Without an owner, the node is a new inode. */
+static int new_node(F2_WRITER *w, uint32_t ino, uint32_t offset, int cold, F2_DIRTY **out)
 {
     F2_VOLUME *v = w->v;
     F2_DIRTY node = {0};
@@ -365,16 +396,20 @@ static int new_node(F2_WRITER *w, uint32_t ino, uint32_t offset, F2_DIRTY **out)
     }
     if (block) return F2_FULL;
     node.nid = w->next_nid;
-    node.ino = ino;
-    uint8_t *footer = w->block + NODE_FOOTER(v);
-    memset(w->block, 0, v->block_size);
+    node.ino = ino ? ino : node.nid;
+    uint8_t *footer = w->spare + NODE_FOOTER(v);
+    memset(w->spare, 0, v->block_size);
     put32(footer, node.nid);
-    put32(footer + 4, ino);
-    put32(footer + 8, offset << 3 | (le32(find_dirty(w, ino)->page + NODE_FOOTER(v) + 8) & FOOTER_COLD));
-    int status = add_dirty(w, node, w->block, out);
+    put32(footer + 4, node.ino);
+    put32(footer + 8, offset << 3 | (cold ? FOOTER_COLD : 0));
+    int status = add_dirty(w, node, w->spare, out);
     if (status != F2_OK) return status;
     ++w->nodes;
-    return count_block(w, ino, 1);
+    ++w->taken;
+    if (ino) return count_block(w, ino, 1);
+    ++w->inodes;
+    ++w->blocks;
+    return F2_OK;
 }
 
 /* The number becomes free with the commit. A higher version then tells
@@ -383,7 +418,14 @@ static int drop_node(F2_WRITER *w, F2_DIRTY node)
 {
     F2_DIRTY *known = find_dirty(w, node.nid);
     int status = known ? F2_OK : add_dirty(w, node, NULL, &known);
+    if (status == F2_OK && node.nid != node.ino) status = count_block(w, node.ino, 0);
     if (status != F2_OK) return status;
+    if (node.nid == node.ino) {
+        /* All other blocks of the file are gone by now. */
+        if (!known->page || le64(known->page + 24) != 1 || w->blocks <= 1) return F2_BAD;
+        --w->blocks;
+        --w->inodes;
+    }
     if (known->page) {
         w->ops.release(w->ops.context, known->page);
         known->page = NULL;
@@ -391,7 +433,7 @@ static int drop_node(F2_WRITER *w, F2_DIRTY node)
     }
     if (known->block) ++known->version;
     --w->nodes;
-    return count_block(w, node.ino, 0);
+    return F2_OK;
 }
 
 static int drop_data(F2_WRITER *w, uint32_t address, const F2_DIRTY *node, uint32_t slot)
@@ -501,19 +543,29 @@ static int read_page(F2_WRITER *w, const F2_NODE *node, uint64_t page, uint32_t 
     return status;
 }
 
-/* Replace part of one page. The old block stays as it is on the disk. */
+/* Replace part of one page. A block that the last checkpoint uses stays as
+ * it is on the disk. For names, the caller has checked the room. */
 static int replace_page(F2_WRITER *w, const F2_NODE *node, uint64_t page, uint32_t within,
                         const uint8_t *data, uint32_t bytes)
 {
     F2_VOLUME *v = w->v;
     F2_PLACE at;
     F2_DIRTY *leaf;
-    int status = check_room(w);
+    int status = node->kind == F2_DIR ? F2_OK : check_room(w, data_step);
     if (status != F2_OK) return status;
     status = find_page(w, node, page, &at);
     if (status == F2_OK && is_written(at.address))
         status = check_owned(w, at.address, at.nid[at.depth], at.version, at.slot);
     if (status != F2_OK) return status;
+    if (is_written(at.address) && is_fresh(w, at.address)) {
+        if (bytes != v->block_size) {
+            status = read_page(w, node, page, at.address);
+            if (status != F2_OK) return status;
+            memcpy(w->block + within, data, bytes);
+            data = w->block;
+        }
+        return write_fs_block(w, at.address, data);
+    }
     if (!at.address) {
         if (v->features & FEATURE_QUOTA) return F2_UNSUPPORTED;
         if (w->blocks + at.depth - at.found >= le64(w->pack + 8)) return F2_FULL;
@@ -522,7 +574,7 @@ static int replace_page(F2_WRITER *w, const F2_NODE *node, uint64_t page, uint32
     status = change_node(w, at.nid[at.found], node->ino, at.offset[at.found], &leaf);
     for (uint32_t i = at.found; status == F2_OK && i < at.depth; ++i) {
         uint8_t *parent = leaf->page;
-        status = new_node(w, node->ino, at.offset[i + 1], &leaf);
+        status = new_node(w, node->ino, at.offset[i + 1], node->kind != F2_DIR, &leaf);
         if (status == F2_OK) put32(parent + at.position[i], leaf->nid);
     }
     if (status != F2_OK) return status;
@@ -533,7 +585,7 @@ static int replace_page(F2_WRITER *w, const F2_NODE *node, uint64_t page, uint32
         data = w->block;
     }
     uint32_t address;
-    status = take_block(w, WARM_DATA, leaf->nid, leaf->version, at.slot, &address);
+    status = take_block(w, node->kind == F2_DIR ? HOT_DATA : WARM_DATA, leaf->nid, leaf->version, at.slot, &address);
     if (status == F2_OK) status = write_fs_block(w, address, data);
     if (status == F2_OK && is_written(at.address)) status = drop_block(w, at.address, 0);
     if (status == F2_OK && !at.address) status = count_block(w, node->ino, 1);
@@ -631,7 +683,7 @@ static int open_file(F2_WRITER *w, uint32_t ino, F2_NODE *node, uint8_t **page)
     if (node->kind != F2_FILE || node->unsupported || node->verity || node->cluster_pages ||
         (inode.page[3] & INODE_PINNED) || (le32(inode.page + 80) & INODE_FIXED))
         return F2_UNSUPPORTED;
-    status = check_room(w);
+    status = check_room(w, data_step);
     if (status != F2_OK) return status;
     status = change_node(w, ino, ino, 0, &changed);
     if (status == F2_OK) *page = changed->page;
@@ -651,7 +703,7 @@ static int leave_inode(F2_WRITER *w, F2_NODE *node, uint8_t *p)
     if (v->features & FEATURE_QUOTA) return F2_UNSUPPORTED;
     if (w->blocks >= le64(w->pack + 8)) return F2_FULL;
     /* Once the contents are out of the inode, the block has to work out. */
-    int status = check_room(w);
+    int status = check_room(w, data_step);
     if (status != F2_OK) return status;
     memcpy(w->spare, p + node->data_start, bytes);
     /* The addresses start one word earlier than inline contents. */
@@ -724,9 +776,638 @@ static int resize_file(F2_WRITER *w, uint32_t ino, uint64_t size, const F2_TIME 
     return status;
 }
 
+/* The three arrays in a block of names, or in the contents of an inode.
+ * Bits in front tell which slots are in use. */
+typedef struct {
+    uint32_t slots, records, names;
+} F2_LAYOUT;
+
+static F2_LAYOUT name_layout(uint32_t bytes)
+{
+    F2_LAYOUT at = { DIR_SLOT_COUNT(bytes), 0, 0 };
+    at.names = bytes - NAME_SLOT * at.slots;
+    at.records = at.names - DIRENT_SIZE * at.slots;
+    return at;
+}
+
+static uint32_t name_slots(uint32_t length)
+{
+    return (length + NAME_SLOT - 1) / NAME_SLOT;
+}
+
+/* A name and, in a casefolded directory, what other spellings fold to. */
+typedef struct {
+    const uint8_t *name;
+    uint32_t length, hash, folded;
+    uint8_t key[F2_KEY_BYTES];
+} F2_NAME;
+
+static int set_name(const F2_VOLUME *v, const F2_NODE *dir, const uint8_t *name, uint32_t length, F2_NAME *out)
+{
+    if (!length || length > 255 || (name[0] == '.' && (length == 1 || (length == 2 && name[1] == '.'))))
+        return F2_UNSUPPORTED;
+    for (uint32_t i = 0; i < length; ++i)
+        if (!name[i] || name[i] == '/') return F2_UNSUPPORTED;
+    out->name = name;
+    out->length = length;
+    out->folded = 0;
+    if (dir->casefold) {
+        int folded = f2_fold_utf8(name, length, out->key);
+        if (folded < 0 && (v->encoding_flags & F2_ENCODING_STRICT)) return F2_UNSUPPORTED;
+        if (folded > 0) out->folded = (uint32_t)folded;
+    }
+    out->hash = out->folded ? directory_hash(out->key, out->folded) : directory_hash(name, length);
+    return F2_OK;
+}
+
+/* A slot in one page of a directory. Contents in the inode are page 0. */
+#define NO_SLOT UINT32_MAX
+typedef struct {
+    uint64_t page;
+    uint32_t slot, level, ino;
+} F2_SPOT;
+
+/* Find a name in one page, and the first gap that is wide enough for it.
+ * exact asks for this spelling only. */
+static int scan_names(const uint8_t *p, uint32_t bytes, const F2_NAME *name, int exact,
+                      F2_SPOT *found, uint32_t *gap)
+{
+    F2_LAYOUT at = name_layout(bytes);
+    uint32_t free = 0;
+    *gap = NO_SLOT;
+    for (uint32_t i = 0, length; i < at.slots; i += name_slots(length)) {
+        length = 1;
+        if (!entry_bit(p, i)) {
+            if (++free == name_slots(name->length) && *gap == NO_SLOT) *gap = i + 1 - free;
+            continue;
+        }
+        free = 0;
+        const uint8_t *record = p + at.records + i * DIRENT_SIZE;
+        const uint8_t *text = p + at.names + i * NAME_SLOT;
+        length = le16(record + 8);
+        if (!length || length > 255 || name_slots(length) > at.slots - i) return F2_BAD;
+        int same = length == name->length && !memcmp(text, name->name, length);
+        if (!same && !exact && name->folded) {
+            uint8_t key[F2_KEY_BYTES];
+            int folded = f2_fold_utf8(text, length, key);
+            same = folded > 0 && (uint32_t)folded == name->folded && !memcmp(key, name->key, name->folded);
+        }
+        if (same) {
+            found->slot = i;
+            found->ino = le32(record + 4);
+            return F2_OK;
+        }
+    }
+    return F2_END;
+}
+
+/* Read a page of names in its current state. A missing one has no names. */
+static int read_names(F2_WRITER *w, const F2_NODE *dir, uint64_t page)
+{
+    F2_PLACE at;
+    memset(w->block, 0, w->v->block_size);
+    if (page * w->v->block_size >= dir->size) return F2_OK;
+    int status = find_page(w, dir, page, &at);
+    if (status != F2_OK || !is_written(at.address)) return status;
+    status = check_owned(w, at.address, at.nid[at.depth], at.version, at.slot);
+    return status == F2_OK ? read_fs_block(w->v, at.address, w->block) : status;
+}
+
+static uint64_t name_pages(const F2_VOLUME *v, const F2_NODE *dir)
+{
+    return dir->inline_data ? 1 : (dir->size + v->block_size - 1) / v->block_size;
+}
+
+/* Each level has more buckets than the one before, and the hash picks one
+ * of each. room is where Linux would put the name, if it is new. */
+static int find_name(F2_WRITER *w, const F2_NODE *dir, const uint8_t *inode, const F2_NAME *name, int exact,
+                     F2_SPOT *found, F2_SPOT *room)
+{
+    F2_VOLUME *v = w->v;
+    uint32_t depth = le32(inode + 72), gap = NO_SLOT;
+    uint64_t first = 0, pages = name_pages(v, dir);
+    memset(found, 0, sizeof(*found));
+    memset(room, 0, sizeof(*room));
+    room->slot = NO_SLOT;
+    if (dir->inline_data)
+        return scan_names(inode + dir->data_start, dir->addresses * 4, name, exact, found, &room->slot);
+    if (!depth || depth > 63) return F2_BAD;
+    /* A name that finds no room below gets another level. */
+    for (uint32_t level = 0; level < depth || (level == depth && level < 63 && room->slot == NO_SLOT); ++level) {
+        uint32_t shift = level + inode[347], width = level < 31 ? 2 : 4;
+        uint32_t buckets = 1u << (shift < 31 ? shift : 30u);
+        uint64_t page = first + (uint64_t)(name->hash % buckets) * width;
+        for (uint64_t end = page + width; page < end; ++page) {
+            int status = read_names(w, dir, page);
+            if (status == F2_OK) status = scan_names(w->block, v->block_size, name, exact, found, &gap);
+            found->page = page;
+            if (status != F2_END) return status;
+            if (gap == NO_SLOT || room->slot != NO_SLOT || (page + 1) * v->block_size > DIR_MAX_BYTES) continue;
+            room->page = page;
+            room->slot = gap;
+            room->level = level;
+        }
+        first += (uint64_t)buckets * width;
+        if (first * v->block_size > DIR_MAX_BYTES) break;
+    }
+    /* Older kernels folded some characters differently. Unless the volume
+     * rules them out, Linux looks for their names everywhere. */
+    if (!dir->casefold || (v->encoding_flags & F2_ENCODING_NO_COMPAT_FALLBACK)) return F2_END;
+    for (uint64_t page = 0; page < pages; ++page) {
+        int status = read_names(w, dir, page);
+        if (status == F2_OK) status = scan_names(w->block, v->block_size, name, exact, found, &gap);
+        found->page = page;
+        if (status != F2_END) return status;
+    }
+    return F2_END;
+}
+
+static void put_name(uint8_t *p, uint32_t bytes, uint32_t slot, const F2_NAME *name, uint32_t ino, uint8_t type)
+{
+    F2_LAYOUT at = name_layout(bytes);
+    uint8_t *record = p + at.records + slot * DIRENT_SIZE;
+    put32(record, name->hash);
+    put32(record + 4, ino);
+    put16(record + 8, name->length);
+    record[10] = type;
+    memcpy(p + at.names + slot * NAME_SLOT, name->name, name->length);
+    for (uint32_t i = slot; i < slot + name_slots(name->length); ++i) {
+        p[i / 8] |= (uint8_t)(1u << (i % 8));
+        if (i > slot) put16(p + at.records + i * DIRENT_SIZE + 8, 0);
+    }
+}
+
+/* Store the page of names in the transfer buffer, or just the inode. */
+static int store_names(F2_WRITER *w, const F2_NODE *dir, uint8_t *inode, uint64_t page)
+{
+    int status = dir->inline_data ? F2_OK : replace_page(w, dir, page, 0, w->block, w->v->block_size);
+    seal_inode(w->v, inode);
+    return status;
+}
+
+/* The names of a directory that no longer fit into its inode keep their
+ * slots in a block of their own. */
+static int expand_directory(F2_WRITER *w, F2_NODE *dir, uint8_t *inode)
+{
+    F2_VOLUME *v = w->v;
+    /* With more buckets on the first level they would have to move. */
+    if (inode[347]) return F2_UNSUPPORTED;
+    const uint8_t *from = inode + dir->data_start;
+    F2_LAYOUT old = name_layout(dir->addresses * 4), all = name_layout(v->block_size);
+    memset(w->block, 0, v->block_size);
+    for (uint32_t i = 0; i < old.slots; ++i)
+        if (entry_bit(from, i)) w->block[i / 8] |= (uint8_t)(1u << (i % 8));
+    memcpy(w->block + all.records, from + old.records, old.slots * DIRENT_SIZE);
+    memcpy(w->block + all.names, from + old.names, old.slots * NAME_SLOT);
+
+    uint32_t start = dir->data_start - 4;
+    memset(inode + start, 0, INODE_NIDS(v) - 4 * dir->xattr_words - start);
+    inode[3] = (uint8_t)(inode[3] & ~INODE_INLINE_NAMES);
+    put64(inode + 16, v->block_size);
+    put32(inode + 72, 1);
+    seal_inode(v, inode);
+    int status = parse_inode(v, dir->ino, dir->block, inode, 0, dir);
+    return status == F2_OK ? store_names(w, dir, inode, 0) : status;
+}
+
+/* room comes from find_name, for a name that is not there yet. */
+static int add_name(F2_WRITER *w, F2_NODE *dir, uint8_t *inode, const F2_NAME *name, F2_SPOT room,
+                    uint32_t ino, uint8_t type)
+{
+    F2_VOLUME *v = w->v;
+    int status;
+    if (dir->inline_data && room.slot == NO_SLOT) {
+        F2_SPOT found;
+        status = expand_directory(w, dir, inode);
+        if (status == F2_OK) status = find_name(w, dir, inode, name, 1, &found, &room);
+        if (status != F2_END) return status == F2_OK ? F2_BAD : status;
+    }
+    if (room.slot == NO_SLOT) return F2_UNSUPPORTED;
+    if (dir->inline_data) {
+        put_name(inode + dir->data_start, dir->addresses * 4, room.slot, name, ino, type);
+    } else {
+        status = read_names(w, dir, room.page);
+        if (status != F2_OK) return status;
+        put_name(w->block, v->block_size, room.slot, name, ino, type);
+        if (dir->size < (room.page + 1) * v->block_size) dir->size = (room.page + 1) * v->block_size;
+        put64(inode + 16, dir->size);
+        if (le32(inode + 72) <= room.level) put32(inode + 72, room.level + 1);
+    }
+    return store_names(w, dir, inode, room.page);
+}
+
+/* Give back a page in the middle. Its node stays, even if it is empty. */
+static int drop_page(F2_WRITER *w, const F2_NODE *node, uint64_t page)
+{
+    F2_PLACE at;
+    F2_DIRTY *leaf;
+    int status = find_page(w, node, page, &at);
+    if (status != F2_OK || !at.address) return status;
+    status = change_node(w, at.nid[at.depth], node->ino, at.offset[at.depth], &leaf);
+    if (status == F2_OK) status = drop_data(w, at.address, leaf, at.slot);
+    if (status != F2_OK) return status;
+    put32(leaf->page + at.position[at.depth], 0);
+    memset(find_dirty(w, node->ino)->page + INODE_EXTENT, 0, 12);
+    return F2_OK;
+}
+
+static int remove_name(F2_WRITER *w, const F2_NODE *dir, uint8_t *inode, const F2_SPOT *spot)
+{
+    uint8_t *p = dir->inline_data ? inode + dir->data_start : w->block;
+    F2_LAYOUT at = name_layout(dir->inline_data ? dir->addresses * 4 : w->v->block_size);
+    int status = dir->inline_data ? F2_OK : read_names(w, dir, spot->page);
+    if (status != F2_OK) return status;
+    uint32_t length = le16(p + at.records + spot->slot * DIRENT_SIZE + 8), used = 0;
+    for (uint32_t i = spot->slot; i < spot->slot + name_slots(length); ++i)
+        p[i / 8] &= (uint8_t)~(1u << (i % 8));
+    for (uint32_t i = 0; i < at.slots; ++i) used += (uint32_t)entry_bit(p, i);
+    if (used || dir->inline_data) return store_names(w, dir, inode, spot->page);
+    status = drop_page(w, dir, spot->page);
+    seal_inode(w->v, inode);
+    return status;
+}
+
+/* Which directory and name an inode belongs to, for Linux's own recovery. */
+static void set_origin(uint8_t *inode, uint32_t parent, const uint8_t *name, uint32_t length)
+{
+    put32(inode + 84, parent);
+    put32(inode + 88, length);
+    memset(inode + 92, 0, 255);
+    memcpy(inode + 92, name, length);
+}
+
+/* Let an existing name stand for another inode. It keeps its spelling,
+ * which the inode takes over if its page is given. */
+static int redirect_name(F2_WRITER *w, const F2_NODE *dir, uint8_t *inode, const F2_SPOT *spot,
+                         uint32_t ino, uint8_t type, uint8_t *origin)
+{
+    F2_LAYOUT at = name_layout(dir->inline_data ? dir->addresses * 4 : w->v->block_size);
+    uint8_t *p = dir->inline_data ? inode + dir->data_start : w->block;
+    int status = dir->inline_data ? F2_OK : read_names(w, dir, spot->page);
+    if (status != F2_OK) return status;
+    uint8_t *record = p + at.records + spot->slot * DIRENT_SIZE;
+    put32(record + 4, ino);
+    record[10] = type;
+    if (origin) set_origin(origin, dir->ino, p + at.names + spot->slot * NAME_SLOT, le16(record + 8));
+    return store_names(w, dir, inode, spot->page);
+}
+
+/* F2_END if there is nothing but the directory itself and its parent. */
+static int find_any_name(F2_WRITER *w, const F2_NODE *dir, const uint8_t *inode)
+{
+    uint32_t bytes = dir->inline_data ? dir->addresses * 4 : w->v->block_size;
+    F2_LAYOUT at = name_layout(bytes);
+    const uint8_t *p = dir->inline_data ? inode + dir->data_start : w->block;
+    for (uint64_t page = 0; page < name_pages(w->v, dir); ++page) {
+        int status = dir->inline_data ? F2_OK : read_names(w, dir, page);
+        if (status != F2_OK) return status;
+        for (uint32_t i = 0; i < at.slots; ++i) {
+            if (!entry_bit(p, i)) continue;
+            const uint8_t *text = p + at.names + i * NAME_SLOT;
+            uint32_t length = le16(p + at.records + i * DIRENT_SIZE + 8);
+            if (text[0] != '.' || length > 2 || (length == 2 && text[1] != '.')) return F2_OK;
+        }
+    }
+    return F2_END;
+}
+
+/* The type that Linux keeps next to a name. */
+static uint8_t name_type(uint32_t mode)
+{
+    static const uint8_t types[16] = { [1] = 5, [2] = 3, [4] = F2_DENTRY_DIRECTORY, [6] = 4,
+                                       [8] = F2_DENTRY_REGULAR, [10] = F2_DENTRY_SYMLINK, [12] = 6 };
+    return types[mode >> 12 & 15];
+}
+
+/* Read an inode in its current state. The page is only for reading. */
+static int look_inode(F2_WRITER *w, uint32_t ino, F2_NODE *node, const uint8_t **page)
+{
+    F2_DIRTY inode;
+    int status = look_node(w, ino, ino, 0, INODE_PAGE, &inode);
+    if (status == F2_OK) status = parse_inode(w->v, ino, inode.block, inode.page, 0, node);
+    *page = inode.page;
+    return status;
+}
+
+static int change_inode(F2_WRITER *w, uint32_t ino, uint8_t **page)
+{
+    F2_DIRTY *changed;
+    int status = change_node(w, ino, ino, 0, &changed);
+    if (status == F2_OK) *page = changed->page;
+    return status;
+}
+
+static int look_directory(F2_WRITER *w, uint32_t ino, F2_NODE *dir, const uint8_t **page)
+{
+    int status = look_inode(w, ino, dir, page);
+    if (status != F2_OK) return status;
+    return dir->kind != F2_DIR || dir->unsupported || dir->size > DIR_MAX_BYTES ||
+        (le32(*page + 80) & INODE_FIXED) ? F2_UNSUPPORTED : F2_OK;
+}
+
+/* Everything that a change of names can need, so that it does not stop
+ * half way. A new name can take a block, nodes and node numbers. */
+static int check_name_room(const F2_WRITER *w, int adds)
+{
+    static const uint8_t step[LOGS] = {
+        [HOT_DATA] = 4, [HOT_NODE_LOG] = 6, [WARM_NODE_LOG] = 2, [COLD_NODE_LOG] = 4
+    };
+    const F2_VOLUME *v = w->v;
+    if (adds && (w->blocks + 8 > le64(w->pack + 8) || w->taken + 8 > v->nat_bytes * 8 * NAT_PER_BLOCK(v)))
+        return F2_FULL;
+    return check_room(w, step);
+}
+
+static void touch(uint8_t *inode, uint32_t field, const F2_TIME *now)
+{
+    put64(inode + 32 + 8 * field, (uint64_t)now->seconds);
+    put32(inode + 56 + 4 * field, now->nanoseconds);
+}
+
+static void add_links(uint8_t *inode, uint32_t more)
+{
+    put32(inode + 12, le32(inode + 12) + more);
+}
+
+/* New files would have to take over the access list that the directory
+ * sets for them. */
+static int check_default_acl(F2_WRITER *w, const F2_NODE *dir, const uint8_t *inode)
+{
+    F2_VOLUME *v = w->v;
+    F2_NODE node;
+    uint32_t used = 0, i = 0;
+    if (!dir->xattr_nid && (!dir->xattr_words || le32(inode + INODE_NIDS(v) - 4 * dir->xattr_words) != XATTR_MAGIC))
+        return F2_OK;
+    /* Attributes never change here, so those of the checkpoint are right. */
+    int status = f2_inode(v, dir->ino, &node);
+    uint8_t *entries = status == F2_OK ? w->ops.allocate(w->ops.context, F2_XATTR_MAX) : NULL;
+    if (!entries) return status == F2_OK ? F2_NO_MEMORY : status;
+    status = f2_xattrs(v, &node, entries, F2_XATTR_MAX, &used);
+    while (status == F2_OK && i < used) {
+        if (entries[i] == XATTR_DEFAULT_ACL) status = F2_UNSUPPORTED;
+        i += xattr_entry_size(entries + i);
+    }
+    w->ops.release(w->ops.context, entries);
+    return status;
+}
+
+static int make_inode(F2_WRITER *w, const F2_NODE *parent, const uint8_t *from, const F2_NAME *name,
+                      const F2_OWNER *owner, const F2_TIME *now, uint32_t *ino)
+{
+    F2_VOLUME *v = w->v;
+    F2_DIRTY *node;
+    int directory = (owner->mode & 0xf000u) == 0x4000u;
+    int status = new_node(w, 0, 0, !directory, &node);
+    if (status != F2_OK) return status;
+    uint8_t *p = node->page;
+    uint32_t flags = le32(from + 80) & (directory ? INODE_INHERITED : INODE_INHERITED & ~INODE_DIRECTORY_ONLY);
+    uint32_t mode = owner->mode, gid = owner->gid, start = INODE_ADDR_START;
+    if (parent->mode & 0x400u) { /* The group of the directory goes to all in it. */
+        gid = parent->gid;
+        if (directory) mode |= 0x400u;
+    }
+    put16(p, mode);
+    p[3] = INODE_FLAG_INLINE_XATTR | (directory ? INODE_INLINE_NAMES : INODE_INLINE_DATA);
+    put32(p + 4, owner->uid);
+    put32(p + 8, gid);
+    put32(p + 12, directory ? 2 : 1);
+    put64(p + 24, 1);
+    for (uint32_t i = 0; i < 3; ++i) touch(p, i, now);
+    /* Tells files apart that had the same number one after the other. */
+    put32(p + 68, crc32(crc32(v->seed, p + 32, 36), w->pack, 8) ^ node->nid);
+    if (v->features & FEATURE_EXTRA_ATTR) {
+        p[3] |= INODE_FLAG_EXTRA;
+        start += INODE_MAX_EXTRA;
+        put16(p + INODE_ADDR_START, INODE_MAX_EXTRA);
+        if (v->features & FEATURE_FLEX_XATTR) put16(p + INODE_ADDR_START + 2, DEFAULT_XATTR_WORDS);
+        if ((flags & INODE_PROJECT) && (from[3] & INODE_FLAG_EXTRA)) memcpy(p + 364, from + 364, 4);
+        if (v->features & FEATURE_INODE_CRTIME) {
+            put64(p + 372, (uint64_t)now->seconds);
+            put32(p + 380, now->nanoseconds);
+        }
+    }
+    if (directory) {
+        flags |= INODE_INDEX;
+        if (le32(from + 80) & INODE_COMPRESS) { /* A setting for the files in it. */
+            flags |= INODE_COMPRESS;
+            memcpy(p + 392, from + 392, 4);
+        }
+        F2_NAME self = { (const uint8_t *)"..", 1, 0, 0, {0} };
+        uint32_t bytes = INODE_NIDS(v) - 4 * DEFAULT_XATTR_WORDS - 4 - start;
+        put_name(p + start + 4, bytes, 0, &self, node->nid, F2_DENTRY_DIRECTORY);
+        self.length = 2;
+        put_name(p + start + 4, bytes, 1, &self, parent->ino, F2_DENTRY_DIRECTORY);
+        put64(p + 16, bytes);
+        put32(p + 72, 1);
+    }
+    put32(p + 80, flags);
+    set_origin(p, parent->ino, name->name, name->length);
+    seal_inode(v, p);
+    *ino = node->nid;
+    return F2_OK;
+}
+
+static int create_name(F2_WRITER *w, uint32_t parent, const uint8_t *text, uint32_t length,
+                       const F2_OWNER *owner, const F2_TIME *now, uint32_t *ino)
+{
+    F2_NODE dir = {0};
+    F2_NAME name;
+    F2_SPOT found, room = {0};
+    const uint8_t *look = NULL;
+    uint8_t *inode = NULL;
+    uint8_t type = name_type(owner->mode);
+    if ((type != F2_DENTRY_REGULAR && type != F2_DENTRY_DIRECTORY) || (w->v->features & FEATURE_QUOTA))
+        return F2_UNSUPPORTED;
+    int status = look_directory(w, parent, &dir, &look);
+    if (status == F2_OK) status = set_name(w->v, &dir, text, length, &name);
+    if (status == F2_OK) status = check_default_acl(w, &dir, look);
+    if (status == F2_OK) status = look_directory(w, parent, &dir, &look);
+    if (status == F2_OK) status = find_name(w, &dir, look, &name, 0, &found, &room);
+    if (status != F2_END) return status == F2_OK ? F2_EXISTS : status;
+    status = check_name_room(w, 1);
+    if (status == F2_OK) status = change_inode(w, parent, &inode);
+    if (status == F2_OK) status = make_inode(w, &dir, inode, &name, owner, now, ino);
+    if (status != F2_OK) return status;
+    status = add_name(w, &dir, inode, &name, room, *ino, type);
+    if (status == F2_FULL || status == F2_UNSUPPORTED) {
+        int undone = drop_node(w, *find_dirty(w, *ino));
+        return undone == F2_OK ? status : undone;
+    }
+    if (status != F2_OK) return status;
+    if (type == F2_DENTRY_DIRECTORY) add_links(inode, 1);
+    touch(inode, 1, now);
+    touch(inode, 2, now);
+    seal_inode(w->v, inode);
+    return F2_OK;
+}
+
+/* Whether the last name of this inode may go. */
+static int check_removal(F2_WRITER *w, const F2_NODE *node, const uint8_t *page)
+{
+    uint32_t flags = le32(page + 80);
+    if (flags & INODE_FIXED) return F2_UNSUPPORTED;
+    if (node->kind == F2_DIR) {
+        if (node->unsupported || node->size > DIR_MAX_BYTES) return F2_UNSUPPORTED;
+        int status = find_any_name(w, node, page);
+        return status == F2_END ? F2_OK : status == F2_OK ? F2_NOT_EMPTY : status;
+    }
+    /* The block count of compressed files follows other rules. */
+    return node->links == 1 && (flags & INODE_COMPRESS) ? F2_UNSUPPORTED : F2_OK;
+}
+
+/* One name less. The last one takes the contents and the inode along. */
+static int drop_link(F2_WRITER *w, uint32_t ino, const F2_TIME *now)
+{
+    F2_NODE node;
+    const uint8_t *look;
+    uint8_t *inode = NULL;
+    int status = look_inode(w, ino, &node, &look);
+    if (status == F2_OK) status = change_inode(w, ino, &inode);
+    if (status != F2_OK) return status;
+    if (node.kind != F2_DIR && node.links > 1) {
+        add_links(inode, UINT32_MAX);
+        touch(inode, 1, now);
+        seal_inode(w->v, inode);
+        return F2_OK;
+    }
+    node.size = 0;
+    if (!node.inline_data && node.kind != F2_SPECIAL) status = trim(w, &node);
+    if (status == F2_OK && node.xattr_nid) {
+        F2_DIRTY xattrs;
+        status = look_node(w, node.xattr_nid, ino, XATTR_NODE_OFFSET, NODE_PAGE, &xattrs);
+        if (status == F2_OK) status = drop_node(w, xattrs);
+    }
+    return status == F2_OK ? drop_node(w, *find_dirty(w, ino)) : status;
+}
+
+static int unlink_name(F2_WRITER *w, uint32_t parent, const uint8_t *text, uint32_t length, const F2_TIME *now)
+{
+    F2_NODE dir = {0}, node = {0};
+    F2_NAME name;
+    F2_SPOT found = {0}, room;
+    const uint8_t *look = NULL;
+    uint8_t *inode = NULL;
+    if (w->v->features & FEATURE_QUOTA) return F2_UNSUPPORTED;
+    int status = look_directory(w, parent, &dir, &look);
+    if (status == F2_OK) status = set_name(w->v, &dir, text, length, &name);
+    if (status == F2_OK) status = find_name(w, &dir, look, &name, 0, &found, &room);
+    if (status == F2_OK) status = look_inode(w, found.ino, &node, &look);
+    if (status == F2_OK) status = check_removal(w, &node, look);
+    if (status == F2_OK) status = check_name_room(w, 0);
+    if (status == F2_OK) status = change_inode(w, parent, &inode);
+    if (status == F2_OK) status = remove_name(w, &dir, inode, &found);
+    if (status != F2_OK) return status;
+    if (node.kind == F2_DIR) add_links(inode, UINT32_MAX);
+    touch(inode, 1, now);
+    touch(inode, 2, now);
+    seal_inode(w->v, inode);
+    return drop_link(w, found.ino, now);
+}
+
+/* A directory must not move below itself. */
+static int check_ancestors(F2_WRITER *w, uint32_t dir, uint32_t moved)
+{
+    for (uint32_t left = w->nodes; left; --left) {
+        F2_NODE node;
+        const uint8_t *page;
+        if (dir == moved) return F2_UNSUPPORTED;
+        if (dir == 3) return F2_OK;
+        int status = look_inode(w, dir, &node, &page);
+        if (status != F2_OK) return status;
+        if (node.kind != F2_DIR) return F2_BAD;
+        dir = le32(page + 84);
+    }
+    return F2_BAD;
+}
+
+static int rename_name(F2_WRITER *w, uint32_t old_parent, const uint8_t *old_text, uint32_t old_length,
+                       uint32_t new_parent, const uint8_t *new_text, uint32_t new_length,
+                       int replace, const F2_TIME *now)
+{
+    F2_VOLUME *v = w->v;
+    F2_NODE from = {0}, to = {0}, node = {0}, target = {0};
+    F2_NAME name;
+    F2_SPOT old = {0}, found = {0}, room = {0};
+    const uint8_t *look = NULL;
+    uint8_t *source = NULL, *dest = NULL, *inode = NULL;
+    if (v->features & FEATURE_QUOTA) return F2_UNSUPPORTED;
+
+    /* First only look, so that a refusal changes nothing. */
+    int status = look_directory(w, old_parent, &from, &look);
+    if (status == F2_OK) status = set_name(v, &from, old_text, old_length, &name);
+    if (status == F2_OK) status = find_name(w, &from, look, &name, 0, &old, &room);
+    if (status == F2_OK) status = look_inode(w, old.ino, &node, &look);
+    if (status != F2_OK) return status;
+    if ((le32(look + 80) & INODE_FIXED) || (look[2] & INODE_ADVICE_ENCRYPTED)) return F2_UNSUPPORTED;
+    uint32_t project = (look[3] & INODE_FLAG_EXTRA) && le16(look + INODE_ADDR_START) >= 8 ? le32(look + 364) : 0;
+    int moved = node.kind == F2_DIR && old_parent != new_parent;
+    if (moved) status = check_ancestors(w, new_parent, old.ino);
+    if (status == F2_OK) status = look_directory(w, new_parent, &to, &look);
+    if (status != F2_OK) return status;
+    if ((le32(look + 80) & INODE_PROJECT) && (look[3] & INODE_FLAG_EXTRA) && le32(look + 364) != project)
+        return F2_UNSUPPORTED;
+    status = set_name(v, &to, new_text, new_length, &name);
+    if (status == F2_OK) status = find_name(w, &to, look, &name, 0, &found, &room);
+    if (status != F2_OK && status != F2_END) return status;
+    int exists = status == F2_OK;
+    if (exists && found.ino == old.ino) {
+        /* Another name of the same file stays, like in Linux. The same
+         * name can still change its spelling. */
+        if (old_parent != new_parent || found.page != old.page || found.slot != old.slot) return F2_OK;
+        status = look_directory(w, new_parent, &to, &look);
+        if (status == F2_OK) status = find_name(w, &to, look, &name, 1, &found, &room);
+        if (status != F2_END) return status;
+        exists = 0;
+    }
+    if (exists) {
+        if (!replace) return F2_EXISTS;
+        status = look_inode(w, found.ino, &target, &look);
+        if (status == F2_OK && (target.kind == F2_DIR) != (node.kind == F2_DIR)) status = F2_EXISTS;
+        if (status == F2_OK) status = check_removal(w, &target, look);
+        if (status != F2_OK) return status;
+    }
+
+    status = check_name_room(w, !exists);
+    if (status == F2_OK) status = change_inode(w, old_parent, &source);
+    if (status == F2_OK) status = change_inode(w, new_parent, &dest);
+    if (status == F2_OK) status = change_inode(w, old.ino, &inode);
+    if (status != F2_OK) return status;
+    uint8_t type = name_type(node.mode);
+    status = exists ? redirect_name(w, &to, dest, &found, old.ino, type, inode) :
+        add_name(w, &to, dest, &name, room, old.ino, type);
+    if (status == F2_OK && exists) status = drop_link(w, found.ino, now);
+    if (status != F2_OK) return status;
+
+    /* Its page and slot are the same, even if the names left the inode. */
+    status = look_directory(w, old_parent, &from, &look);
+    if (status == F2_OK) status = remove_name(w, &from, source, &old);
+    if (status != F2_OK) return status;
+    if (!exists) set_origin(inode, new_parent, name.name, name.length);
+    if (moved) {
+        name.name = (const uint8_t *)"..";
+        name.length = 2;
+        name.hash = 0;
+        status = find_name(w, &node, inode, &name, 1, &old, &room);
+        if (status == F2_OK) status = redirect_name(w, &node, inode, &old, new_parent, F2_DENTRY_DIRECTORY, NULL);
+        if (status != F2_OK) return status == F2_END ? F2_BAD : status;
+        add_links(source, UINT32_MAX);
+        add_links(dest, 1);
+    }
+    if (target.kind == F2_DIR) add_links(dest, UINT32_MAX);
+    touch(inode, 1, now);
+    for (uint32_t i = 1; i < 3; ++i) {
+        touch(source, i, now);
+        touch(dest, i, now);
+    }
+    seal_inode(v, inode);
+    seal_inode(v, source);
+    seal_inode(v, dest);
+    return F2_OK;
+}
+
 static int finish_request(F2_WRITER *w, int status)
 {
-    w->failed = status != F2_OK && status != F2_FULL && status != F2_UNSUPPORTED;
+    w->failed = status != F2_OK && status != F2_END && status != F2_UNSUPPORTED && status < F2_FULL;
     return status;
 }
 
@@ -745,6 +1426,34 @@ int f2_resize(F2_WRITER *w, uint32_t ino, uint64_t size, const F2_TIME *now)
     /* Without cleaning, a full volume gets space back only this way. */
     w->keep = w->reserved / 2;
     return finish_request(w, resize_file(w, ino, size, now));
+}
+
+int f2_create(F2_WRITER *w, uint32_t parent, const uint8_t *name, uint32_t length,
+              const F2_OWNER *owner, const F2_TIME *now, uint32_t *ino)
+{
+    *ino = 0;
+    if (w->failed) return F2_IO;
+    w->keep = w->reserved;
+    int status = finish_request(w, create_name(w, parent, name, length, owner, now, ino));
+    if (status != F2_OK) *ino = 0;
+    return status;
+}
+
+int f2_remove(F2_WRITER *w, uint32_t parent, const uint8_t *name, uint32_t length, const F2_TIME *now)
+{
+    if (w->failed) return F2_IO;
+    w->keep = w->reserved / 2;
+    return finish_request(w, unlink_name(w, parent, name, length, now));
+}
+
+int f2_rename(F2_WRITER *w, uint32_t old_parent, const uint8_t *old_name, uint32_t old_length,
+              uint32_t new_parent, const uint8_t *new_name, uint32_t new_length,
+              int replace, const F2_TIME *now)
+{
+    if (w->failed) return F2_IO;
+    w->keep = w->reserved;
+    return finish_request(w, rename_name(w, old_parent, old_name, old_length, new_parent, new_name, new_length,
+                                         replace, now));
 }
 
 /* Returns the copy that the new checkpoint selects. */
@@ -854,6 +1563,7 @@ static int write_pack(F2_WRITER *w)
     put64(head, le64(head) + 1);
     put64(head + 16, w->blocks);
     put32(head + CP_NODES, w->nodes);
+    put32(head + CP_INODES, w->inodes);
     put32(head + CP_NEXT_NID, w->next_nid);
     put32(head + CP_FREE_SEGMENTS, unused);
     for (unsigned i = 0; i < DATA_SUMMARIES; ++i) {
@@ -1003,6 +1713,7 @@ static int load_volume(F2_WRITER *w)
         w->state[v->sit_journal[i].segment] = SEGMENT_DIRTY;
     w->blocks = le64(w->pack + 16);
     w->nodes = le32(w->pack + CP_NODES);
+    w->inodes = le32(w->pack + CP_INODES);
     w->next_nid = le32(w->pack + CP_NEXT_NID);
     w->reserved = le32(w->pack + CP_RESERVED_SEGMENTS);
     /* Reserved blocks have no address yet, so data may be below the total. */
