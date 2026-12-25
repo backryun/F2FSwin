@@ -388,6 +388,17 @@ NTSTATUS F2Status(F2_VCB *v, int code)
     return STATUS_FILE_CORRUPT_ERROR;
 }
 
+/* Stand in for write.c and the write engine. */
+BOOLEAN F2IsReadOnly(const F2_NODE *node)
+{
+    return node->kind == F2_FILE && !(node->mode & 0222);
+}
+
+uint64_t f2_free_blocks(const F2_WRITER *w)
+{
+    return *(const uint64_t *)w;
+}
+
 static F2_VCB volume;
 static F2_FCB fcb;
 static F2_CCB ccb;
@@ -993,6 +1004,46 @@ static void Attributes(void)
     Check(((PFILE_STANDARD_INFORMATION)output)->AllocationSize.QuadPart ==
           (LONGLONG)fcb.Node.size - 100 + 16384);
     volume.Fs.block_size = 4096;
+}
+
+static ULONG AttributesOf(uint8_t kind, uint16_t mode)
+{
+    fcb.Node.kind = kind;
+    fcb.Node.mode = mode;
+    Check(F2QueryFile(&volume, &request, &ccb, &file, FileBasicInformation, output, sizeof(output), &written) == STATUS_SUCCESS);
+    return ((PFILE_BASIC_INFORMATION)output)->FileAttributes;
+}
+
+static void WritableVolume(void)
+{
+    const F2_FCB saved = fcb;
+    uint64_t room = 1234;
+    volume.Fs.free_blocks = 4215;
+    Check(AttributesOf(F2_FILE, 0644) == FILE_ATTRIBUTE_READONLY);
+    volume.Writable = TRUE;
+    volume.Writer = (F2_WRITER *)&room;
+    Check(AttributesOf(F2_FILE, 0644) == FILE_ATTRIBUTE_NORMAL && AttributesOf(F2_FILE, 0444) == FILE_ATTRIBUTE_READONLY);
+    Check(AttributesOf(F2_DIR, 0555) == FILE_ATTRIBUTE_DIRECTORY && AttributesOf(F2_SYMLINK, 0777) == FILE_ATTRIBUTE_REPARSE_POINT);
+    fcb = saved;
+    fcb.DeletePending = TRUE;
+    Check(F2QueryFile(&volume, &request, &ccb, &file, FileStandardInformation, output, sizeof(output), &written) ==
+          STATUS_SUCCESS && ((PFILE_STANDARD_INFORMATION)output)->DeletePending);
+    fcb = saved;
+    Check(F2QueryVolume(&volume, FileFsAttributeInformation, output, sizeof(output), &written) == STATUS_SUCCESS);
+    ULONG flags = ((PFILE_FS_ATTRIBUTE_INFORMATION)output)->FileSystemAttributes;
+    Check(!FlagOn(flags, FILE_READ_ONLY_VOLUME | FILE_SUPPORTS_EXTENDED_ATTRIBUTES) && FlagOn(flags, FILE_SUPPORTS_SPARSE_FILES));
+    Check(F2QueryVolume(&volume, FileFsDeviceInformation, output, sizeof(output), &written) == STATUS_SUCCESS);
+    Check(!FlagOn(((PFILE_FS_DEVICE_INFORMATION)output)->Characteristics, FILE_READ_ONLY_DEVICE));
+    PFILE_FS_SIZE_INFORMATION size = (PFILE_FS_SIZE_INFORMATION)output;
+    Check(F2QueryVolume(&volume, FileFsSizeInformation, output, sizeof(output), &written) == STATUS_SUCCESS);
+    Check(size->AvailableAllocationUnits.QuadPart == 1234);
+    /* After a failed write only the checkpoint counts. */
+    volume.Writer = NULL;
+    Check(F2QueryVolume(&volume, FileFsSizeInformation, output, sizeof(output), &written) == STATUS_SUCCESS);
+    Check(size->AvailableAllocationUnits.QuadPart == 4215);
+    volume.Writable = FALSE;
+    volume.Fs.free_blocks = 0;
+    puts("PASS attributes, flags and free space of a writable volume.");
 }
 
 static NTSTATUS ResolvePath(PCWSTR path, PFILE_OBJECT relative, UCHAR flags, ULONG options,
@@ -2669,6 +2720,7 @@ int main(void)
     DotEntries();
     Sectors();
     Attributes();
+    WritableVolume();
     Paths();
     Casefold();
     ExtendedAttributes();

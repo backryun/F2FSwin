@@ -4,8 +4,8 @@
 /* Raw copies of the filesystem blocks read last, mostly inodes, directory
  * blocks and allocation tables. Opening a path needs several of each, and
  * the parser itself keeps only a few pages. It checks a block from here
- * exactly like one from the disk. The volume is read-only, so a copy stays
- * right until the media is verified again. Gate protects everything. */
+ * exactly like one from the disk. A copy stays right until the media is
+ * verified again, since every write changes it too. Gate protects everything. */
 #define CHUNK_PAGES 16u /* 64 KiB of paged pool, allocated on demand */
 #define MAX_PAGES (CHUNK_PAGES * 256u) /* 16 MiB */
 #define BUCKETS 4096u
@@ -105,6 +105,12 @@ int F2CachedRead(F2_VCB *v, uint64_t block, uint32_t count, uint8_t *out)
         Keep(b, first + i, data + i * F2_BLOCK, (BOOLEAN)(first + i >= block && first + i < block + count));
     RtlMoveMemory(out, data + (block - first) * F2_BLOCK, count * F2_BLOCK);
     return F2_OK;
+}
+
+VOID F2UpdateBlock(F2_VCB *v, uint64_t block, const uint8_t *data)
+{
+    ULONG page = v->Blocks ? Find(v->Blocks, block) : 0;
+    if (page) RtlCopyMemory(PageData(v->Blocks, page - 1), data, F2_BLOCK);
 }
 
 VOID F2DropBlocks(F2_VCB *v)

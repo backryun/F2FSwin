@@ -127,19 +127,20 @@ FileTime(int64_t unixTicks)
 }
 
 static void
-BasicInfo(FILE_BASIC_INFORMATION *info, const F2_NODE *node)
+BasicInfo(const F2_VCB *v, FILE_BASIC_INFORMATION *info, const F2_NODE *node)
 {
     info->CreationTime = FileTime(node->birth);
     info->LastAccessTime = FileTime(node->atime);
     info->LastWriteTime = FileTime(node->mtime);
     info->ChangeTime = FileTime(node->ctime);
-    info->FileAttributes = FILE_ATTRIBUTE_READONLY;
+    info->FileAttributes = !v->Writable || F2IsReadOnly(node) ? FILE_ATTRIBUTE_READONLY : 0;
     if (node->kind == F2_FILE && node->sparse)
         info->FileAttributes |= FILE_ATTRIBUTE_SPARSE_FILE;
     if (node->kind == F2_DIR)
         info->FileAttributes |= FILE_ATTRIBUTE_DIRECTORY;
     if (node->kind == F2_SYMLINK)
         info->FileAttributes |= FILE_ATTRIBUTE_REPARSE_POINT;
+    if (!info->FileAttributes) info->FileAttributes = FILE_ATTRIBUTE_NORMAL;
 }
 
 static LONGLONG
@@ -256,6 +257,7 @@ StandardInfo(FILE_STANDARD_INFORMATION *info, const F2_CCB *ccb, const F2_NODE *
     info->EndOfFile.QuadPart = ccb->Volume ? (LONGLONG)fs->bytes : FileSize(node);
     info->NumberOfLinks = ccb->Volume ? 1 : node->links;
     info->Directory = (BOOLEAN)(!ccb->Volume && (node->kind == F2_DIR || ccb->LinkDirectory));
+    info->DeletePending = ccb->Fcb->DeletePending;
 }
 
 NTSTATUS
@@ -276,10 +278,10 @@ F2QueryFile(F2_VCB *v, PIRP irp, F2_CCB *ccb, PFILE_OBJECT file, FILE_INFORMATIO
 
     node = ccb->Volume ? &v->Fs.root : &ccb->Fcb->Node;
     fileId = ccb->Volume ? 0 : node->ino;
-    BasicInfo(&basic, node);
+    BasicInfo(v, &basic, node);
     if (ccb->LinkDirectory) basic.FileAttributes |= FILE_ATTRIBUTE_DIRECTORY;
     if (ccb->Volume)
-        basic.FileAttributes &= ~FILE_ATTRIBUTE_DIRECTORY;
+        basic.FileAttributes = v->Writable ? FILE_ATTRIBUTE_NORMAL : FILE_ATTRIBUTE_READONLY;
     StandardInfo(&standard, ccb, node, &v->Fs);
 
     switch (type) {
@@ -431,7 +433,7 @@ F2QueryFile(F2_VCB *v, PIRP irp, F2_CCB *ccb, PFILE_OBJECT file, FILE_INFORMATIO
         out->NumberOfLinks = standard.NumberOfLinks;
         if (node->kind == F2_SYMLINK) out->ReparseTag = IO_REPARSE_TAG_SYMLINK;
         out->DeviceType = FILE_DEVICE_DISK_FILE_SYSTEM;
-        out->DeviceCharacteristics = FILE_READ_ONLY_DEVICE |
+        out->DeviceCharacteristics = (v->Writable ? 0 : FILE_READ_ONLY_DEVICE) |
                                      (v->Target->Characteristics & FILE_REMOVABLE_MEDIA);
         out->VolumeSerialNumber.QuadPart = v->Fs.serial;
         StoreId128(&out->FileId128, fileId);
@@ -479,7 +481,7 @@ F2QueryVolume(F2_VCB *v, FS_INFORMATION_CLASS type, PVOID buffer, ULONG size, PU
     /* The segment area starts after the superblock copies and alignment
      * padding. Keep the physical byte count for raw volume information. */
     ULONGLONG units = v->Fs.bytes / v->Fs.block_size - v->Fs.cp;
-    ULONGLONG available = v->Fs.free_blocks;
+    ULONGLONG available = v->Writer ? f2_free_blocks(v->Writer) : v->Fs.free_blocks;
 
     *written = 0;
     if (buffer == NULL || size == 0)
@@ -527,8 +529,9 @@ F2QueryVolume(F2_VCB *v, FS_INFORMATION_CLASS type, PVOID buffer, ULONG size, PU
     case FileFsAttributeInformation: {
         F2_TAIL(FILE_FS_ATTRIBUTE_INFORMATION, out, FileSystemName);
         out->FileSystemAttributes = FILE_CASE_SENSITIVE_SEARCH | FILE_CASE_PRESERVED_NAMES |
-                                    FILE_UNICODE_ON_DISK | FILE_READ_ONLY_VOLUME | FILE_SUPPORTS_HARD_LINKS |
-                                    FILE_SUPPORTS_REPARSE_POINTS | FILE_SUPPORTS_EXTENDED_ATTRIBUTES |
+                                    FILE_UNICODE_ON_DISK | (v->Writable ? 0 : FILE_READ_ONLY_VOLUME) |
+                                    FILE_SUPPORTS_HARD_LINKS | FILE_SUPPORTS_REPARSE_POINTS |
+                                    (v->Writable ? 0 : FILE_SUPPORTS_EXTENDED_ATTRIBUTES) |
                                     FILE_SUPPORTS_OPEN_BY_FILE_ID | FILE_SUPPORTS_SPARSE_FILES;
         out->MaximumComponentNameLength = F2_NAME_MAX;
         out->FileSystemNameLength = fileSystemName.Length;
@@ -537,7 +540,7 @@ F2QueryVolume(F2_VCB *v, FS_INFORMATION_CLASS type, PVOID buffer, ULONG size, PU
     case FileFsDeviceInformation: {
         F2_FIXED(FILE_FS_DEVICE_INFORMATION, out);
         out->DeviceType = FILE_DEVICE_DISK;
-        out->Characteristics = FILE_READ_ONLY_DEVICE |
+        out->Characteristics = (v->Writable ? 0 : FILE_READ_ONLY_DEVICE) |
                                (v->Target->Characteristics & FILE_REMOVABLE_MEDIA);
         break;
     }
@@ -586,7 +589,7 @@ static const F2_DIR_FORMAT DirectoryFormats[] = {
 #undef F2_FORMAT_BOTH
 
 static void
-DirectoryHeader(const F2_DIR_FORMAT *format, PUCHAR target, const F2_NODE *node, ULONG blockSize, ULONG index,
+DirectoryHeader(const F2_VCB *v, const F2_DIR_FORMAT *format, PUCHAR target, const F2_NODE *node, ULONG index,
                 ULONG nameBytes, BOOLEAN linkDirectory, ULONG eaSize)
 {
     RtlZeroMemory(target, format->NameOffset);
@@ -598,14 +601,14 @@ DirectoryHeader(const F2_DIR_FORMAT *format, PUCHAR target, const F2_NODE *node,
         /* All the other formats share the FILE_DIRECTORY_INFORMATION prefix. */
         PFILE_DIRECTORY_INFORMATION row = (PFILE_DIRECTORY_INFORMATION)target;
         FILE_BASIC_INFORMATION basic = {0};
-        BasicInfo(&basic, node);
+        BasicInfo(v, &basic, node);
         row->FileIndex = index;
         row->CreationTime = basic.CreationTime;
         row->LastAccessTime = basic.LastAccessTime;
         row->LastWriteTime = basic.LastWriteTime;
         row->ChangeTime = basic.ChangeTime;
         row->EndOfFile.QuadPart = FileSize(node);
-        row->AllocationSize.QuadPart = AllocationSize(node, blockSize);
+        row->AllocationSize.QuadPart = AllocationSize(node, v->Fs.block_size);
         row->FileAttributes = basic.FileAttributes;
         if (linkDirectory) row->FileAttributes |= FILE_ATTRIBUTE_DIRECTORY;
         if (format->Type != FileDirectoryInformation)
@@ -1097,7 +1100,7 @@ F2QueryDirectory(F2_VCB *v, F2_CCB *ccb, PIO_STACK_LOCATION stack,
             RtlZeroMemory((PUCHAR)buffer + *written, current - *written);
             *(PULONG)((PUCHAR)buffer + previous) = (ULONG)(current - previous);
         }
-        DirectoryHeader(format, (PUCHAR)buffer + current, &node, v->Fs.block_size,
+        DirectoryHeader(v, format, (PUCHAR)buffer + current, &node,
                          candidate <= MAXULONG ? (ULONG)candidate : 0, name.Length, linkDirectory, eaSize);
         status = CopyName((PUCHAR)buffer + current, format->NameOffset, size - (ULONG)current,
                           name.Buffer, name.Length, &recordBytes);

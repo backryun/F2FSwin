@@ -4,6 +4,7 @@
 #include <ntdddisk.h>
 #include <ntddstor.h>
 #include "f2core.h"
+#include "f2write.h"
 #include "f2unicode.h"
 #include "f2verity.h"
 
@@ -34,7 +35,12 @@ typedef struct _F2_FCB {
     BOOLEAN CacheDisabled; /* Do not reuse cached bytes across media verification. */
     BOOLEAN CacheStarting;
     BOOLEAN RangeLocked; /* A byte-range lock may be held. Changes under Gate. */
-    F2_NODE Node;
+    BOOLEAN DeletePending; /* The name below goes with the last handle. */
+    BOOLEAN Gone; /* The inode does not exist any more. */
+    BOOLEAN Changed; /* Used by F2Commit. */
+    UCHAR DeleteName[F2_NAME_MAX];
+    ULONG DeleteBytes, DeleteParent;
+    F2_NODE Node; /* Changes under Gate, and only on a writable volume. */
     F2_VERITY *Verity; /* Optional trailing allocation, shared by hard links. */
 } F2_FCB;
 
@@ -48,8 +54,10 @@ static __inline VOID F2UpdateRangeLocked(F2_FCB *f)
 typedef struct _F2_CCB {
     F2_FCB *Fcb;
     EX_RUNDOWN_REF CachedReads; /* Drained by CLEANUP outside the volume gate. */
+    LIST_ENTRY Link; /* All handles of the volume. */
     BOOLEAN Volume;
     BOOLEAN Cleaned;
+    BOOLEAN DeleteOnClose;
     BOOLEAN FirstQuery;
     UCHAR UnusedBatches;
     UCHAR ConsecutiveMatches;
@@ -73,6 +81,7 @@ typedef struct {
     ULONG Requests; /* Lower reads submitted by this I/O context, modulo 2^32. */
 } F2_BLOCK_IO;
 
+#define F2_WRITE_BLOCKS 256u
 #define F2_MAX_READERS 8u
 #define F2_STREAM_BUCKETS 512u
 #define F2_INODE_BUCKETS 64u
@@ -89,6 +98,7 @@ typedef struct _F2_VCB {
     ERESOURCE Gate;
     volatile BOOLEAN GateReads; /* The owner of Gate waits for the disk. */
     LIST_ENTRY Files;
+    LIST_ENTRY Handles;
     F2_FCB *Streams[F2_STREAM_BUCKETS]; /* Files by inode number. */
     LIST_ENTRY Kept; /* Streams without file objects, closed last first. */
     ULONG KeptCount;
@@ -114,6 +124,16 @@ typedef struct _F2_VCB {
     BOOLEAN Retiring;
     struct { PVOID Provider, Hash; } Sha[2]; /* Serialized by Gate. */
     F2_SCRATCH *Scratch;
+    F2_WRITER *Writer; /* NULL when nothing may change (any more). */
+    BOOLEAN Writable; /* Fixed at mount, for paths that do not take Gate. */
+    BOOLEAN Stopping; /* Windows shuts down. Commit every change at once. */
+    ULONG ReadEpoch; /* Private readers copy the volume again when it differs. */
+    struct { PUCHAR Data; uint64_t First; ULONG Count; BOOLEAN Failed; } Out;
+    LIST_ENTRY MountLink;
+    KTIMER CommitTimer;
+    KDPC CommitDpc;
+    PIO_WORKITEM CommitWork;
+    volatile LONG CommitQueued;
     struct _F2_LINK_INDEX *LinkIndex;
     ULONG LinkEpoch; /* Changes whenever verification or detach drops the index. */
     struct _F2_NAMES *Names;
@@ -185,7 +205,7 @@ NTSTATUS F2GetSectors(PDEVICE_OBJECT target, PFILE_FS_SECTOR_SIZE_INFORMATION re
 NTSTATUS F2Verify(F2_VCB *v, PVPB vpb);
 VOID F2Detach(F2_VCB *v);
 VOID F2ScheduleRetirement(F2_VCB *v);
-NTSTATUS F2Open(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION stack);
+NTSTATUS F2Open(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION stack, PULONG_PTR result);
 NTSTATUS F2Resolve(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp, F2_CCB *c, F2_NODE *node);
 NTSTATUS F2OpenId(F2_VCB *v, PIRP irp, PCUNICODE_STRING id, F2_CCB *c, F2_NODE *node);
 NTSTATUS F2OpenListedId(F2_VCB *v, ULONG ino, F2_CCB *c, F2_NODE *node);
@@ -199,6 +219,10 @@ VOID F2DropChildren(F2_VCB *v);
 /* Both take 4 KiB units and return parser codes. F2CachedRead needs PASSIVE_LEVEL. */
 int F2CachedRead(F2_VCB *v, uint64_t block, uint32_t count, uint8_t *out);
 int F2ReadDevice(F2_VCB *v, uint64_t block, uint32_t count, uint8_t *out);
+NTSTATUS F2WriteDevice(F2_VCB *v, uint64_t block, uint32_t count, PVOID data);
+NTSTATUS F2FlushDevice(F2_VCB *v);
+BOOLEAN F2IsDiskWritable(F2_VCB *v);
+VOID F2UpdateBlock(F2_VCB *v, uint64_t block, const uint8_t *data);
 VOID F2DropBlocks(F2_VCB *v);
 /* FALSE leaves the request to the normal read path. Both can release Gate. */
 BOOLEAN F2TrySmallRead(F2_VCB *v, const F2_NODE *node, const F2_VERITY *proof, uint64_t offset,
@@ -230,6 +254,30 @@ typedef struct {
 PSECTION_OBJECT_POINTERS F2ReleaseFile(F2_VCB *v, PFILE_OBJECT file, PEPROCESS process, F2_CLOSED *closed);
 VOID F2FreeClosed(const F2_CLOSED *closed);
 VOID F2DropLocks(F2_VCB *v);
+F2_FCB *F2FindStream(F2_VCB *v, ULONG ino);
+VOID F2SetNode(F2_VCB *v, F2_FCB *f, const F2_NODE *node);
+VOID F2ForgetStream(F2_VCB *v, F2_FCB *f);
+NTSTATUS F2FlushImage(F2_VCB *v, F2_FCB *f, BOOLEAN deleting);
+VOID F2SetName(F2_CCB *c, PCUNICODE_STRING path, ULONG parent);
+NTSTATUS F2Lookup(F2_VCB *v, ULONG parent, PCUNICODE_STRING name, BOOLEAN sensitive, F2_NODE *node,
+                  UNICODE_STRING *found);
+/* Whether the handle, the volume and the request are still good after Gate
+ * was free. Returns status if they are. */
+NTSTATUS F2CheckRequest(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp, NTSTATUS status);
+/* Changes, for volumes that an administrator made writable. */
+VOID F2StartWrites(PDRIVER_OBJECT driver, PUNICODE_STRING servicePath);
+VOID F2AttachWriter(PDEVICE_OBJECT device); /* During the mount. The rest needs Gate. */
+VOID F2DetachWriter(F2_VCB *v);
+int F2SendWrites(F2_VCB *v);
+NTSTATUS F2Commit(F2_VCB *v);
+VOID F2CommitAll(VOID); /* Without Gate. */
+BOOLEAN F2IsReadOnly(const F2_NODE *node);
+NTSTATUS F2CreateFile(F2_VCB *v, PIO_STACK_LOCATION sp, F2_CCB *c, BOOLEAN directory, F2_NODE *node);
+NTSTATUS F2Overwrite(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp, F2_CCB *c);
+NTSTATUS F2WriteFile(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp, PVOID data, ULONG length,
+                     PULONG_PTR written);
+NTSTATUS F2SetInformation(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp);
+VOID F2FinishDelete(F2_VCB *v, F2_CCB *c);
 VOID F2DropKeptStreams(F2_VCB *v);
 VOID F2PurgeIdleStreams(F2_VCB *v, ULONG allowedOpens);
 VOID F2Unlock(F2_VCB *v);

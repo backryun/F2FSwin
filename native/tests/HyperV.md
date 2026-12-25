@@ -2,6 +2,38 @@
 
 시험 결과의 SHA-256과 수치는 각 절에 명시된 당시 빌드를 기준으로 한다.
 
+## 쓰기 · 2026년 12월 25일
+
+드라이버로 처음 볼륨에 [썼다](../README.md#writing). Windows 11 게스트에서 Driver Verifier 표준 검사를 켜고 시험했으며, 서명 전 `f2fswin.sys`의 SHA-256은 `5c23d48173125bb0e57e0358bfd83c1b118694c01f228043feb12f5ff78fa481`이다.
+
+[New-WriteDisk.py](New-WriteDisk.py)로 만든 디스크 네 개를 썼다. 새로 만든 512 MiB(4 KiB 블록)와 1 GiB(16 KiB 블록), Linux 7.3.8이 쓰던 128 MiB 볼륨과 casefold 볼륨이다. 다섯 번째 디스크는 쓰기를 허용하지 않은 채 함께 연결했다.
+
+* [Test-GuestWrite.ps1](Test-GuestWrite.ps1)의 시험 17개가 네 볼륨에서 모두 통과했다. 무작위 요청 2,500개는 NTFS에서도 똑같이 실행해 결과와 오류 코드를 비교한다. 디스크를 껐다 켠 뒤에도 모든 파일의 내용과 시각이 같았다.
+* robocopy, xcopy, 압축과 해제, 탐색기의 복사·이름 바꾸기·삭제, 휴지통, `File.Replace`의 결과가 NTFS와 같았다. 숨김과 보관 속성, 링크, 스트림은 지원하지 않아 달랐다.
+* 파일을 쓰자마자 볼륨을 잠그고 해제하기를 볼륨마다 12번 반복해도 빠진 내용이 없었다.
+* 네 볼륨에 쓰는 도중 VM의 전원을 끊었고, 스레드 여섯 개가 쓰는 도중 디스크를 뽑았다. 볼륨은 모두 마지막 체크포인트 상태였다. 다시 연결하자 이어서 쓸 수 있었다.
+* 시험을 마친 볼륨을 호스트에서 `fsck.f2fs` 1.17.0과 [별도 검사기](test_write.py)로 확인했다. Linux 7.4가 읽은 파일의 해시도 모두 같았고, Linux가 이어서 고친 뒤에도 fsck가 오류를 찾지 못했다. 전원을 끊거나 뽑은 볼륨도 마찬가지다.
+
+쓰기를 허용하지 않은 다섯 번째 디스크는 SHA-256이 그대로였다. [일괄 실행기](Run-GuestTests.ps1)로 읽기 전용 디스크 33개의 시험 84개도 다시 실행해 모두 통과했다. 디스크를 분리한 뒤 풀 사용량은 0바이트였고, 최종 빌드에서 시스템 이벤트와 크래시 덤프는 0건이었다.
+
+개발 중 빌드는 첫 시험에서 오류 `0xE3`으로 멈췄다. 매핑 요청을 가로채는 콜백을 등록하면 Windows가 스트림 잠금을 드라이버에 맡기는데, 콜백이 잠그지 않았다.
+
+128 MiB 볼륨에서는 블록의 41%가 비어 있는데도 공간이 부족하다는 오류가 났다. 쓰던 세그먼트의 빈 곳을 다시 채우지 않기 때문이다. 실제 PC, USB 디스크, 장시간 사용은 시험하지 않았고 속도도 재지 않았다.
+
+```powershell
+uv run --no-project -- python -I native/tests/New-WriteDisk.py create volume.img volume.vhd 1
+```
+
+[INF 시험 절차](#inf-시험-재현)에 따라 드라이버를 설치하되, 시작하기 전에 게스트에서 볼륨의 쓰기를 허용한다. 볼륨 번호는 위 명령의 마지막 숫자다.
+
+```powershell
+.\Test-GuestWrite.ps1 -VMId $vmId -Phase Allow
+sc.exe start F2FSwin
+.\Test-GuestWrite.ps1 -VMId $vmId -Phase Change -Number 1
+```
+
+볼륨을 다시 연결한 뒤 `-Phase Compare`로 비교하고, `New-WriteDisk.py extract`로 이미지를 꺼내 검사한다.
+
 ## Linux 7.4가 기록한 볼륨 · 2026년 12월 24일
 
 기준을 Linux 7.3.8에서 정식판 7.4로 올리면서, 7.4.0을 kernel.org 소스로 빌드해 기존 표본과 같은 작업을 시켰다. [그 이미지](../../tests/fixtures/linux-7.4.txt)로 만든 디스크를 0.3.0 드라이버로 읽었다. 드라이버는 고치지 않았으며 서명 전 SHA-256은 아래 절과 같다.

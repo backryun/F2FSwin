@@ -308,6 +308,20 @@ static NTSTATUS Child(F2_VCB *v, F2_NODE *node, PCUNICODE_STRING part, BOOLEAN s
     return status;
 }
 
+NTSTATUS F2Lookup(F2_VCB *v, ULONG parent, PCUNICODE_STRING name, BOOLEAN sensitive, F2_NODE *node,
+                  UNICODE_STRING *found)
+{
+    F2_SPELLING spelling;
+    int code = f2_inode(&v->Fs, parent, node);
+    if (code != F2_OK) return F2Status(v, code);
+    NTSTATUS status = Child(v, node, name, sensitive, &spelling);
+    if (!NT_SUCCESS(status)) return status;
+    if (spelling.Length > found->MaximumLength) return STATUS_NAME_TOO_LONG;
+    RtlCopyMemory(found->Buffer, spelling.Buffer, spelling.Length);
+    found->Length = spelling.Length;
+    return STATUS_SUCCESS;
+}
+
 /* Resolve Linux paths here, never in the Windows object namespace. The
  * byte queue grows backwards so nested links precede the remaining path.
  * Only links need this scratch space. Nothing points to it after the walk. */
@@ -593,6 +607,8 @@ NTSTATUS F2Resolve(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp, F2_CCB *c, F2_NOD
         F2_SPELLING spelling;
         NTSTATUS status = Child(v, node, &part, sensitive, &spelling);
         if (status == STATUS_OBJECT_NAME_NOT_FOUND && pos < n) return STATUS_OBJECT_PATH_NOT_FOUND;
+        /* A new file can take this name. */
+        if (status == STATUS_OBJECT_NAME_NOT_FOUND) c->ParentIno = directory.ino;
         if (!NT_SUCCESS(status)) return status;
         status = SetSpelling(&c->Name, start, pos, &spelling);
         if (!NT_SUCCESS(status)) return status;

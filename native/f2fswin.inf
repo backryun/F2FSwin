@@ -39,5 +39,5 @@ f2fswin.sys = 1
 [Strings]
 Provider = "F2FSwin"
 ServiceName = "F2FSwin"
-ServiceDescription = "Read-only F2FS driver for Windows"
+ServiceDescription = "F2FS driver for Windows"
 Media = "F2FSwin x64"

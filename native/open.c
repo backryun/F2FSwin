@@ -29,12 +29,57 @@ static VOID DestroyFcb(_In_ __drv_freesMem(Mem) F2_FCB *f)
     ExFreePoolWithTag(f, F2_TAG);
 }
 
-static VOID UnlinkStream(F2_VCB *v, F2_FCB *f)
+static VOID UnlinkNumber(F2_VCB *v, F2_FCB *f)
 {
     F2_FCB **link = &v->Streams[f->Node.ino % F2_STREAM_BUCKETS];
     while (*link != f) link = &(*link)->Next;
     *link = f->Next;
+}
+
+static VOID UnlinkStream(F2_VCB *v, F2_FCB *f)
+{
+    if (!f->Gone) UnlinkNumber(v, f);
     RemoveEntryList(&f->Link);
+}
+
+F2_FCB *F2FindStream(F2_VCB *v, ULONG ino)
+{
+    F2_FCB *f = v->Streams[ino % F2_STREAM_BUCKETS];
+    while (f && f->Node.ino != ino) f = f->Next;
+    return f;
+}
+
+/* The inode is gone, and another file can get its number. Handles that are
+ * still open keep the stream, but nobody finds it any more. */
+VOID F2ForgetStream(F2_VCB *v, F2_FCB *f)
+{
+    if (f->Gone) return;
+    UnlinkNumber(v, f);
+    f->Gone = TRUE;
+}
+
+VOID F2SetNode(F2_VCB *v, F2_FCB *f, const F2_NODE *node)
+{
+    f->Node = *node;
+    if (node->kind != F2_FILE) return;
+    uint64_t mask = v->Fs.block_size - 1u;
+    f->Header.AllocationSize.QuadPart = (LONGLONG)((node->size + mask) & ~mask);
+    f->Header.FileSize.QuadPart = (LONGLONG)node->size;
+    f->Header.ValidDataLength = f->Header.FileSize;
+}
+
+VOID F2SetName(F2_CCB *c, PCUNICODE_STRING path, ULONG parent)
+{
+    c->ParentIno = parent;
+    if (path->Length + sizeof(WCHAR) > c->Name.MaximumLength) {
+        PWCHAR buffer = ExAllocatePool2(POOL_FLAG_NON_PAGED, path->Length + sizeof(WCHAR), F2_TAG);
+        if (!buffer) return;
+        ExFreePoolWithTag(c->Name.Buffer, F2_TAG);
+        c->Name.Buffer = buffer;
+        c->Name.MaximumLength = path->Length + sizeof(WCHAR);
+    }
+    RtlCopyMemory(c->Name.Buffer, path->Buffer, path->Length);
+    c->Name.Length = path->Length;
 }
 
 static VOID TakeKept(F2_VCB *v, F2_FCB *f)
@@ -52,7 +97,7 @@ static F2_FCB *ReleaseStream(F2_VCB *v, F2_FCB *f)
 {
     if (--f->References) return NULL;
     NT_ASSERT(!f->ActiveOpens);
-    if (!v->Dismounted && !v->DismountPending && !v->Purging && !f->CacheDisabled) {
+    if (!v->Dismounted && !v->DismountPending && !v->Purging && !f->CacheDisabled && !f->Gone) {
         InsertHeadList(&v->Kept, &f->Kept);
         if (++v->KeptCount <= KEPT_STREAMS) return NULL;
         f = CONTAINING_RECORD(v->Kept.Blink, F2_FCB, Kept);
@@ -129,6 +174,7 @@ static NTSTATUS GetStream(F2_VCB *v, const F2_NODE *node, F2_FCB **result)
     F2_FCB **bucket = &v->Streams[node->ino % F2_STREAM_BUCKETS];
     for (F2_FCB *current = *bucket; current; current = current->Next) {
         if (current->Node.ino == node->ino) {
+            if (current->DeletePending) return STATUS_DELETE_PENDING;
             if (current->Node.block != node->block || current->Node.verity != node->verity ||
                 current->Node.size != node->size) return STATUS_FILE_CORRUPT_ERROR;
             *result = current;
@@ -165,13 +211,7 @@ static NTSTATUS GetStream(F2_VCB *v, const F2_NODE *node, F2_FCB **result)
     f->Header.IsFastIoPossible = FastIoIsNotPossible;
     f->Header.Resource = &f->Resource;
     f->Header.PagingIoResource = &f->Paging;
-    if (node->kind == F2_FILE) {
-        f->Header.FileSize.QuadPart = (LONGLONG)node->size;
-        f->Header.ValidDataLength = f->Header.FileSize;
-        uint64_t mask = v->Fs.block_size - 1u;
-        f->Header.AllocationSize.QuadPart = (LONGLONG)((node->size + mask) & ~mask);
-    }
-    f->Node = *node;
+    F2SetNode(v, f, node);
     InitializeListHead(&f->Kept);
     InsertTailList(&v->Files, &f->Link);
     f->Next = *bucket;
@@ -214,6 +254,7 @@ PSECTION_OBJECT_POINTERS F2ReleaseFile(F2_VCB *v, PFILE_OBJECT file, PEPROCESS p
             return &f->Sections;
     }
     if (!closed) return NULL;
+    RemoveEntryList(&c->Link);
     file->FsContext2 = NULL;
     file->FsContext = NULL;
     file->SectionObjectPointer = NULL;
@@ -232,7 +273,52 @@ VOID F2FreeClosed(const F2_CLOSED *closed)
     if (closed->Stream) DestroyFcb(closed->Stream);
 }
 
-NTSTATUS F2Open(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp)
+/* Let go of a program that does not run any more. Before deleting, a mapped
+ * view counts as well. Mm can close another file object of this driver, which
+ * needs Gate. */
+NTSTATUS F2FlushImage(F2_VCB *v, F2_FCB *f, BOOLEAN deleting)
+{
+    if (!f->Sections.ImageSectionObject && !(deleting && f->Sections.DataSectionObject)) return STATUS_SUCCESS;
+    if (!IsListEmpty(&f->Kept)) TakeKept(v, f);
+    ++f->References;
+    ExReleaseResourceLite(&v->Gate);
+    BOOLEAN unused = MmFlushImageSection(&f->Sections, deleting ? MmFlushForDelete : MmFlushForWrite);
+    F2AcquireGate(v);
+    F2_FCB *rest = ReleaseStream(v, f);
+    if (rest) {
+        BOOLEAN same = rest == f;
+        DestroyFcb(rest);
+        if (same) return STATUS_VOLUME_DISMOUNTED;
+    }
+    if (v->Dismounted || v->DismountPending || v->Removing) return STATUS_VOLUME_DISMOUNTED;
+    if (v->LockOwner || v->Purging) return STATUS_ACCESS_DENIED;
+    if (f->Gone || f->DeletePending) return STATUS_DELETE_PENDING;
+    return unused ? STATUS_SUCCESS : deleting ? STATUS_CANNOT_DELETE : STATUS_SHARING_VIOLATION;
+}
+
+/* Windows moves a file by opening the folder that it goes to. The file name
+ * keeps only the last part, which need not exist. */
+static NTSTATUS OpenTarget(F2_VCB *v, PFILE_OBJECT file, F2_CCB *c, NTSTATUS status, F2_NODE *node, PULONG_PTR result)
+{
+    if (!NT_SUCCESS(status) && (status != STATUS_OBJECT_NAME_NOT_FOUND || !c->ParentIno)) return status;
+    if (!c->ParentIno || c->Volume || c->ThroughLink || !c->Name.Length) return STATUS_OBJECT_NAME_INVALID;
+    ULONG end = c->Name.Length / sizeof(WCHAR), start = end;
+    while (start && c->Name.Buffer[start - 1] != L'\\') --start;
+    /* As the caller spelled it. The path may already have the stored name. */
+    ULONG units = file->FileName.Length / sizeof(WCHAR), first = units;
+    while (first && file->FileName.Buffer[first - 1] != L'\\') --first;
+    if (!start || start == end || first == units) return STATUS_OBJECT_NAME_INVALID;
+    int code = f2_inode(&v->Fs, c->ParentIno, node);
+    if (code != F2_OK) return F2Status(v, code);
+    RtlMoveMemory(file->FileName.Buffer, file->FileName.Buffer + first, (units - first) * sizeof(WCHAR));
+    file->FileName.Length = (USHORT)((units - first) * sizeof(WCHAR));
+    c->Name.Length = (USHORT)((start > 1 ? start - 1 : 1) * sizeof(WCHAR));
+    c->ParentIno = 0;
+    *result = NT_SUCCESS(status) ? FILE_EXISTS : FILE_DOES_NOT_EXIST;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS F2Open(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp, PULONG_PTR result)
 {
     PFILE_OBJECT file = sp->FileObject;
     ULONG opt = sp->Parameters.Create.Options;
@@ -241,28 +327,55 @@ NTSTATUS F2Open(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp)
     const ACCESS_MASK mutations = FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA |
         FILE_WRITE_ATTRIBUTES | FILE_DELETE_CHILD | DELETE | WRITE_DAC | WRITE_OWNER |
         GENERIC_WRITE | GENERIC_ALL;
+    BOOLEAN target = BooleanFlagOn(sp->Flags, SL_OPEN_TARGET_DIRECTORY);
+    BOOLEAN directory = BooleanFlagOn(opt, FILE_DIRECTORY_FILE);
+    BOOLEAN overwrite = disposition == FILE_OVERWRITE || disposition == FILE_OVERWRITE_IF || disposition == FILE_SUPERSEDE;
 
+    *result = FILE_OPENED;
     if (v->LockOwner || v->Removing || v->Purging) return STATUS_ACCESS_DENIED;
-    if (FlagOn(sp->Flags, SL_OPEN_TARGET_DIRECTORY | SL_OPEN_PAGING_FILE) ||
-        FlagOn(opt, FILE_DELETE_ON_CLOSE) || (disposition != FILE_OPEN && disposition != FILE_OPEN_IF) ||
-        FlagOn(access, mutations)) return STATUS_MEDIA_WRITE_PROTECTED;
+    if (FlagOn(sp->Flags, SL_OPEN_PAGING_FILE)) return STATUS_MEDIA_WRITE_PROTECTED;
+    if (!v->Writable && (target || FlagOn(opt, FILE_DELETE_ON_CLOSE) ||
+        (disposition != FILE_OPEN && disposition != FILE_OPEN_IF) || FlagOn(access, mutations)))
+        return STATUS_MEDIA_WRITE_PROTECTED;
+    if (disposition > FILE_MAXIMUM_DISPOSITION || (overwrite && directory)) return STATUS_INVALID_PARAMETER;
     if (sp->Parameters.Create.EaLength != 0)
-        return STATUS_NOT_SUPPORTED;
-    if (FlagOn(access, MAXIMUM_ALLOWED))
-        access = (access & ~MAXIMUM_ALLOWED) | FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
+        return v->Writable ? STATUS_EAS_NOT_SUPPORTED : STATUS_NOT_SUPPORTED;
 
     F2_CCB *c = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*c), F2_TAG);
     if (!c) return STATUS_INSUFFICIENT_RESOURCES;
-    F2_NODE node;
+    InitializeListHead(&c->Link);
+    F2_NODE node = {0};
     NTSTATUS status = F2Resolve(v, irp, sp, c, &node);
-    if (status == STATUS_OBJECT_NAME_NOT_FOUND && disposition == FILE_OPEN_IF)
-        status = STATUS_MEDIA_WRITE_PROTECTED;
-    if (NT_SUCCESS(status) && (node.kind == F2_DIR || c->LinkDirectory) && FlagOn(opt, FILE_NON_DIRECTORY_FILE))
+    BOOLEAN existed = NT_SUCCESS(status);
+    if (target) {
+        status = OpenTarget(v, file, c, status, &node, result);
+    } else if (existed && disposition == FILE_CREATE) {
+        status = c->Volume ? STATUS_ACCESS_DENIED : STATUS_OBJECT_NAME_COLLISION;
+    } else if (status == STATUS_OBJECT_NAME_NOT_FOUND && disposition != FILE_OPEN && disposition != FILE_OVERWRITE) {
+        status = v->Writable ? F2CreateFile(v, sp, c, directory, &node) : STATUS_MEDIA_WRITE_PROTECTED;
+        *result = FILE_CREATED;
+    }
+    if (NT_SUCCESS(status) && !target && (node.kind == F2_DIR || c->LinkDirectory) && FlagOn(opt, FILE_NON_DIRECTORY_FILE))
         status = STATUS_FILE_IS_A_DIRECTORY;
-    if (NT_SUCCESS(status) && node.kind != F2_DIR && !c->LinkDirectory && FlagOn(opt, FILE_DIRECTORY_FILE))
+    if (NT_SUCCESS(status) && !target && node.kind != F2_DIR && !c->LinkDirectory && directory)
         status = STATUS_NOT_A_DIRECTORY;
+    const BOOLEAN change = v->Writable && !c->Volume && !target;
+    if (NT_SUCCESS(status) && existed && change) {
+        if (overwrite && node.kind != F2_FILE) status = STATUS_ACCESS_DENIED;
+        if (F2IsReadOnly(&node)) {
+            if (overwrite || FlagOn(access, FILE_WRITE_DATA | FILE_APPEND_DATA)) status = STATUS_ACCESS_DENIED;
+            if (FlagOn(opt, FILE_DELETE_ON_CLOSE)) status = STATUS_CANNOT_DELETE;
+        }
+    }
+    if (FlagOn(access, MAXIMUM_ALLOWED)) {
+        access = (access & ~MAXIMUM_ALLOWED) | FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
+        if (change) access |= DELETE | FILE_DELETE_CHILD | (F2IsReadOnly(&node) ? FILE_WRITE_ATTRIBUTES : FILE_GENERIC_WRITE);
+    }
     F2_FCB *f = NULL;
     if (NT_SUCCESS(status)) status = GetStream(v, &node, &f);
+    if (NT_SUCCESS(status) && change &&
+        (overwrite || FlagOn(access, FILE_WRITE_DATA) || FlagOn(opt, FILE_DELETE_ON_CLOSE)))
+        status = F2FlushImage(v, f, BooleanFlagOn(opt, FILE_DELETE_ON_CLOSE));
     if (!NT_SUCCESS(status)) {
         FreeOpen(c);
         return status;
@@ -286,6 +399,8 @@ NTSTATUS F2Open(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp)
     c->Fcb = f;
     c->Access = access;
     c->FirstQuery = TRUE;
+    c->DeleteOnClose = change && FlagOn(opt, FILE_DELETE_ON_CLOSE);
+    InsertTailList(&v->Handles, &c->Link);
     file->FsContext = f;
     file->FsContext2 = c;
     file->Vpb = v->Vpb;
@@ -294,10 +409,20 @@ NTSTATUS F2Open(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp)
      * Verification makes direct reads more expensive. */
     uint64_t smallest = node.verity ? 64u * 1024u : 128u * 1024u;
     if (node.kind == F2_FILE && !node.inline_data && !node.unsupported && node.size >= smallest &&
-        !v->Fs.recovery.count && !v->Fs.recovery.orphan_count &&
+        !v->Fs.recovery.count && !v->Fs.recovery.orphan_count && !v->Writable &&
         !FlagOn(opt, FILE_NO_INTERMEDIATE_BUFFERING))
         SetFlag(file->Flags, FO_CACHE_SUPPORTED);
     if (c->Volume) SetFlag(file->Flags, FO_VOLUME_OPEN);
     if (FlagOn(sp->Flags, SL_CASE_SENSITIVE)) SetFlag(file->Flags, FO_OPENED_CASE_SENSITIVE);
-    return STATUS_SUCCESS;
+    if (!overwrite || !existed) return STATUS_SUCCESS;
+    *result = disposition == FILE_SUPERSEDE ? FILE_SUPERSEDED : FILE_OVERWRITTEN;
+    status = F2Overwrite(v, irp, sp, c);
+    if (!NT_SUCCESS(status)) {
+        F2_CLOSED closed = {0};
+        (void)F2ReleaseFile(v, file, NULL, &closed);
+        ExReleaseResourceLite(&v->Gate);
+        F2FreeClosed(&closed);
+        F2AcquireGate(v);
+    }
+    return status;
 }

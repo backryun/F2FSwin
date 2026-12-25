@@ -3,8 +3,8 @@
 
 /* Names that were found before, with the inode behind each. Opening a file
  * looks up every directory on its path, and each step decodes an inode and
- * searches the directory again. The volume is read-only, so a result stays
- * right until the media is verified again. Gate protects everything. */
+ * searches the directory again. A result stays right until something on the
+ * volume changes or the media is verified again. Gate protects everything. */
 #define BUCKETS 8192u
 #define PAGE_BYTES 65536u /* Paged pool, allocated on demand */
 #define MAX_PAGES 64u     /* 4 MiB, over 20,000 typical names */

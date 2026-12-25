@@ -1,0 +1,515 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// C# 5, for the compiler of Windows PowerShell. See Test-GuestWrite.ps1.
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.IO;
+using System.IO.MemoryMappedFiles;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
+using System.Threading;
+using Microsoft.Win32.SafeHandles;
+
+namespace F2FSwinTests {
+public static class Writes {
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern bool MoveFileExW(string from, string to, uint flags);
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security,
+                                             uint disposition, uint flags, IntPtr template);
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern bool GetVolumeInformationW(string root, StringBuilder label, int size, out uint serial,
+                                             out uint component, out uint flags, StringBuilder name, int nameSize);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool FlushFileBuffers(SafeFileHandle handle);
+
+    static string step = "";
+    static Stopwatch clock = Stopwatch.StartNew();
+    static void Begin(string name) { step = name; }
+    static void Done() { Console.WriteLine("PASS {0,6:F1}s {1}", clock.Elapsed.TotalSeconds, step); }
+    static void Is(bool ok, string what) { if (!ok) throw new Exception(step + ": " + what); }
+
+    // The Win32 error of a call that must fail.
+    static int Fails(Action action) {
+        try { action(); }
+        catch (Exception e) {
+            Win32Exception w = e as Win32Exception;
+            return w != null ? w.NativeErrorCode : Marshal.GetHRForException(e) & 0xFFFF;
+        }
+        throw new Exception(step + ": succeeded, but should fail");
+    }
+    static void Move(string from, string to, bool replace) {
+        if (!MoveFileExW(from, to, replace ? 1u : 0u)) throw new Win32Exception();
+    }
+    static byte[] Data(int seed, int length) {
+        byte[] data = new byte[length];
+        new Random(seed).NextBytes(data);
+        return data;
+    }
+    static void Same(string path, byte[] expected) {
+        byte[] data = File.ReadAllBytes(path);
+        Is(data.Length == expected.Length, path + " has " + data.Length + " bytes, not " + expected.Length);
+        for (int i = 0; i < data.Length; ++i) Is(data[i] == expected[i], path + " differs at " + i);
+    }
+    static string Hash(string path) {
+        using (SHA256 sha = SHA256.Create())
+        using (FileStream f = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            return BitConverter.ToString(sha.ComputeHash(f)).Replace("-", "");
+    }
+
+    // Everything below a folder: kind, size, time, hash.
+    static SortedDictionary<string, string> Tree(string top) {
+        SortedDictionary<string, string> result = new SortedDictionary<string, string>(StringComparer.Ordinal);
+        foreach (FileSystemInfo item in new DirectoryInfo(top).EnumerateFileSystemInfos("*", SearchOption.AllDirectories)) {
+            FileInfo file = item as FileInfo;
+            string text = file == null ? "folder" : file.Length + " " + file.LastWriteTimeUtc.Ticks + " " +
+                (item.Attributes & FileAttributes.ReadOnly) + " " + Hash(file.FullName);
+            result.Add(item.FullName.Substring(top.Length).TrimStart('\\'), text);
+        }
+        return result;
+    }
+
+    public static void Compare(string root, string work) {
+        Begin("files from before");
+        SortedDictionary<string, string> now = Tree(root + "test");
+        string[] before = File.ReadAllLines(work + "\\tree.txt");
+        Is(now.Count == before.Length, now.Count + " entries, not " + before.Length);
+        foreach (string line in before) {
+            string[] parts = line.Split('\t');
+            string found;
+            Is(now.TryGetValue(parts[0], out found), "missing " + parts[0]);
+            Is(found == parts[1], parts[0] + ": " + found + " instead of " + parts[1]);
+        }
+        Done();
+    }
+
+    public static void Change(string root, string work) {
+        uint serial, component, flags;
+        StringBuilder label = new StringBuilder(64), name = new StringBuilder(64);
+        Is(GetVolumeInformationW(root, label, 64, out serial, out component, out flags, name, 64), "volume information");
+        Is((flags & 0x80000) == 0, "the volume is read-only");
+        string t = root + "test\\";
+        Sizes(t);
+        Ends(t);
+        Holes(t);
+        Folders(t);
+        Names(t);
+        Deleting(t);
+        Status(t);
+        Sharing(t);
+        Mapping(t);
+        Program(t);
+        Watching(t);
+        Space(root, t);
+        Copies(t, work);
+        Threads(t, work);
+        Random(t, work);
+        // A program that asks for it gets its data onto the disk right away.
+        Begin("flush");
+        using (FileStream f = File.Create(t + "flushed.bin")) {
+            f.Write(Data(99, 70000), 0, 70000);
+            f.Flush(true);
+        }
+        using (SafeFileHandle volume = CreateFileW("\\\\.\\" + root.TrimEnd('\\'), 0x40000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero))
+            Is(!volume.IsInvalid && FlushFileBuffers(volume), "volume flush " + Marshal.GetLastWin32Error());
+        Done();
+        File.WriteAllLines(work + "\\tree.txt", Tree(root + "test").Select(p => p.Key + "\t" + p.Value).ToArray());
+    }
+
+    static readonly int[] sizes = {0, 1, 100, 3451, 3452, 3453, 4095, 4096, 4097, 15740, 15741, 16384, 70000, 1000000, 9000001};
+    static void Sizes(string t) {
+        Begin("files of many sizes");
+        Directory.CreateDirectory(t + "sizes");
+        foreach (int size in sizes) {
+            string path = t + "sizes\\" + size + ".bin";
+            File.WriteAllBytes(path, Data(size, size));
+            Same(path, Data(size, size));
+            Is(new FileInfo(path).Length == size, "size of " + path);
+        }
+        Is(Fails(() => new FileStream(t + "sizes\\1.bin", FileMode.CreateNew).Dispose()) == 80, "CreateNew over a file");
+        // Shorter contents, and the same name again.
+        File.WriteAllBytes(t + "sizes\\70000.bin", Data(5, 5000));
+        Same(t + "sizes\\70000.bin", Data(5, 5000));
+        Done();
+    }
+
+    static void Ends(string t) {
+        Begin("append, cut and overwrite");
+        Directory.CreateDirectory(t + "ends");
+        string path = t + "ends\\log.txt";
+        MemoryStream model = new MemoryStream();
+        for (int i = 0; i < 300; ++i) {
+            byte[] part = Data(i, 1 + i * 7 % 900);
+            using (FileStream f = new FileStream(path, FileMode.Append, FileAccess.Write)) f.Write(part, 0, part.Length);
+            model.Write(part, 0, part.Length);
+        }
+        Same(path, model.ToArray());
+        using (FileStream f = new FileStream(path, FileMode.Open, FileAccess.ReadWrite)) {
+            foreach (int size in new[] {100000, 50001, 50000, 4096, 4095, 1, 200000, 3000, 20000}) {
+                f.SetLength(size);
+                model.SetLength(size);
+                f.Position = model.Position = size / 2;
+                byte[] part = Data(size, 777);
+                f.Write(part, 0, part.Length);
+                model.Write(part, 0, part.Length);
+                f.Flush();
+                f.Position = 0;
+                byte[] all = new byte[f.Length];
+                int got = 0;
+                while (got < all.Length) got += f.Read(all, got, all.Length - got);
+                Is(all.SequenceEqual(model.ToArray()), "contents after size " + size);
+            }
+        }
+        Same(path, model.ToArray());
+        Done();
+    }
+
+    static void Holes(string t) {
+        Begin("files with holes");
+        string path = t + "hole.bin";
+        long far = 6L << 30;
+        using (FileStream f = new FileStream(path, FileMode.CreateNew, FileAccess.ReadWrite)) {
+            f.Position = far;
+            f.Write(Data(1, 5000), 0, 5000);
+            byte[] middle = new byte[100000];
+            f.Position = 3L << 30;
+            Is(f.Read(middle, 0, middle.Length) == middle.Length && middle.All(b => b == 0), "hole");
+            f.Position = far;
+            Is(f.Read(middle, 0, 5000) == 5000 && middle.Take(5000).SequenceEqual(Data(1, 5000)), "end");
+            f.SetLength((3L << 30) + 5);
+        }
+        Is(new FileInfo(path).Length == (3L << 30) + 5, "size");
+        File.Delete(path);
+        Is(!File.Exists(path), "deleted");
+        Done();
+    }
+
+    static void Folders(string t) {
+        Begin("folders with many files");
+        string many = t + "many";
+        Directory.CreateDirectory(many);
+        for (int i = 0; i < 1200; ++i) File.WriteAllText(many + "\\file number " + i + ".txt", "contents " + i);
+        Is(Directory.GetFiles(many).Length == 1200, "1200 files");
+        for (int i = 0; i < 1200; i += 3) File.Delete(many + "\\file number " + i + ".txt");
+        Is(Directory.GetFiles(many).Length == 800, "800 files");
+        for (int i = 1; i < 1200; i += 3) Is(File.ReadAllText(many + "\\FILE NUMBER " + i + ".TXT") == "contents " + i, "file " + i);
+        Is(Fails(() => Directory.Delete(many, false)) == 145, "folder with files");
+        string deep = t + "deep";
+        for (int i = 0; i < 12; ++i) {
+            deep += "\\level " + i;
+            Directory.CreateDirectory(deep);
+            File.WriteAllText(deep + "\\here.txt", deep.Substring(2));
+        }
+        Directory.Delete(t + "deep\\level 0\\level 1", true);
+        Is(Directory.GetFileSystemEntries(t + "deep\\level 0").Length == 1, "folder deleted with its contents");
+        Done();
+    }
+
+    static void Names(string t) {
+        Begin("names and moves");
+        string a = t + "names", b = t + "elsewhere";
+        Directory.CreateDirectory(a);
+        Directory.CreateDirectory(b);
+        foreach (string n in new[] {"\u00fcber stra\u00dfe.txt", "\ud55c\uae00 \uc774\ub984.txt", "\ud83d\ude00.txt", new string('n', 235), ".hidden", "a b  c"}) {
+            File.WriteAllText(a + "\\" + n, n);
+            Is(Directory.GetFiles(a).Contains(a + "\\" + n), "listed " + n);
+        }
+        Is(Fails(() => File.WriteAllText(a + "\\" + new string('\ud55c', 86), "x")) != 0, "name longer than 255 bytes");
+        File.WriteAllText(a + "\\one", "1");
+        File.WriteAllText(b + "\\two", "2");
+        Move(a + "\\one", a + "\\three", false);
+        Is(!File.Exists(a + "\\one") && File.ReadAllText(a + "\\three") == "1", "rename");
+        Move(a + "\\three", b + "\\three", false);
+        Is(!File.Exists(a + "\\three") && File.ReadAllText(b + "\\three") == "1", "move");
+        Is(Fails(() => Move(b + "\\three", b + "\\two", false)) == 183, "existing name");
+        Move(b + "\\three", b + "\\TWO", true);
+        Is(Directory.GetFiles(b).Length == 1 && File.ReadAllText(b + "\\two") == "1", "replace with another spelling");
+        Move(b + "\\two", b + "\\Two", false);
+        Is(Path.GetFileName(Directory.GetFiles(b)[0]) == "Two", "only the case changes");
+        Directory.CreateDirectory(a + "\\inner");
+        File.WriteAllText(a + "\\inner\\file", "inside");
+        Move(a + "\\inner", b + "\\moved", false);
+        Is(File.ReadAllText(b + "\\moved\\file") == "inside", "folder moved");
+        Is(Fails(() => Move(b, b + "\\moved\\loop", false)) != 0, "folder below itself");
+        using (File.OpenRead(b + "\\moved\\file")) Is(Fails(() => Move(b + "\\moved", a + "\\busy", false)) == 5, "folder with an open file");
+        Is(Fails(() => Move(b + "\\Two", b + "\\moved", true)) == 5, "file over a folder");
+        File.Replace(b + "\\Two", a + "\\.hidden", b + "\\backup");
+        Is(File.ReadAllText(a + "\\.hidden") == "1" && File.ReadAllText(b + "\\backup") == ".hidden", "ReplaceFile");
+        Done();
+    }
+
+    static void Deleting(string t) {
+        Begin("deleting");
+        string path = t + "gone.txt";
+        File.WriteAllText(path, "contents");
+        FileStream f = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        File.Delete(path);
+        byte[] data = new byte[8];
+        Is(f.Read(data, 0, 8) == 8 && Encoding.ASCII.GetString(data) == "contents", "still readable");
+        f.Dispose();
+        Is(!File.Exists(path), "gone with the last handle");
+        using (new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None, 4096, FileOptions.DeleteOnClose))
+            Is(File.Exists(path) || Directory.GetFiles(t).Contains(path), "exists while open");
+        Is(!File.Exists(path), "delete on close");
+        File.WriteAllText(path, "x");
+        using (new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read)) Is(Fails(() => File.Delete(path)) == 32, "no FILE_SHARE_DELETE");
+        File.SetAttributes(path, FileAttributes.ReadOnly);
+        Is(Fails(() => File.Delete(path)) == 5 && Fails(() => File.WriteAllText(path, "y")) == 5, "read-only file");
+        File.SetAttributes(path, FileAttributes.Normal);
+        File.Delete(path);
+        // Numbers come back. Old handles and caches must not show up again.
+        for (int i = 0; i < 200; ++i) {
+            File.WriteAllText(path, "round " + i);
+            Is(File.ReadAllText(path) == "round " + i, "round " + i);
+            File.Delete(path);
+        }
+        Done();
+    }
+
+    static void Status(string t) {
+        Begin("times and attributes");
+        string path = t + "times.txt";
+        File.WriteAllText(path, "x");
+        Is(Math.Abs((DateTime.UtcNow - File.GetLastWriteTimeUtc(path)).TotalSeconds) < 5, "time of a write");
+        DateTime made = new DateTime(2001, 2, 3, 4, 5, 6, DateTimeKind.Utc).AddTicks(1234567), wrote = made.AddYears(20).AddTicks(1);
+        File.SetCreationTimeUtc(path, made);
+        File.SetLastWriteTimeUtc(path, wrote);
+        File.SetLastAccessTimeUtc(path, wrote.AddDays(1));
+        Is(File.GetCreationTimeUtc(path) == made && File.GetLastWriteTimeUtc(path) == wrote &&
+           File.GetLastAccessTimeUtc(path) == wrote.AddDays(1), "times set");
+        File.SetAttributes(path, FileAttributes.ReadOnly);
+        Is(File.GetAttributes(path) == FileAttributes.ReadOnly && File.GetLastWriteTimeUtc(path) == wrote, "read-only");
+        Directory.SetLastWriteTimeUtc(t + "names", wrote);
+        Is(Directory.GetLastWriteTimeUtc(t + "names") == wrote && File.GetAttributes(t + "names") == FileAttributes.Directory, "folder");
+        Done();
+    }
+
+    static void Sharing(string t) {
+        Begin("two handles on one file");
+        string path = t + "shared.bin";
+        using (FileStream a = new FileStream(path, FileMode.Create, FileAccess.ReadWrite, FileShare.ReadWrite, 1))
+        using (FileStream b = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite, 1)) {
+            byte[] data = Data(3, 300000), back = new byte[300000];
+            a.Write(data, 0, data.Length);
+            Is(b.Length == data.Length && b.Read(back, 0, back.Length) == data.Length && back.SequenceEqual(data), "seen by the other handle");
+            b.SetLength(10);
+            a.Position = 0;
+            Is(a.Length == 10 && a.Read(back, 0, 100) == 10, "shorter for the first handle");
+            a.Lock(0, 5);
+            Is(Fails(() => { b.Position = 0; b.Write(data, 0, 3); }) == 33, "locked range");
+            a.Unlock(0, 5);
+            b.Position = 0;
+            b.Write(data, 0, 3);
+        }
+        using (new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+            Is(Fails(() => new FileStream(path, FileMode.Open, FileAccess.Write).Dispose()) == 32, "sharing violation");
+        Done();
+    }
+
+    static void Mapping(string t) {
+        Begin("mapped files");
+        string path = t + "mapped.bin";
+        byte[] data = Data(8, 200000);
+        File.WriteAllBytes(path, data);
+        using (FileStream f = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite))
+        using (MemoryMappedFile map = MemoryMappedFile.CreateFromFile(f, null, 0, MemoryMappedFileAccess.Read, null, HandleInheritability.None, true)) {
+            using (MemoryMappedViewAccessor view = map.CreateViewAccessor(0, 0, MemoryMappedFileAccess.Read)) {
+                byte[] back = new byte[data.Length];
+                view.ReadArray(0, back, 0, back.Length);
+                Is(back.SequenceEqual(data), "mapped contents");
+                Is(Fails(() => { f.Write(data, 0, 10); f.Flush(); }) == 1224, "write below a view");
+                Is(Fails(() => f.SetLength(5)) == 1224, "cut below a view");
+            }
+        }
+        using (FileStream f = new FileStream(path, FileMode.Open, FileAccess.ReadWrite))
+            Is(Fails(() => MemoryMappedFile.CreateFromFile(f, null, 0, MemoryMappedFileAccess.ReadWrite, null, HandleInheritability.None, true).Dispose()) == 50, "writable mapping");
+        // A view outlives its handles and keeps the file.
+        string other = t + "mapped.new";
+        File.WriteAllBytes(other, Data(9, 70000));
+        MemoryMappedFile alone = MemoryMappedFile.CreateFromFile(new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete), null, 0, MemoryMappedFileAccess.Read, null, HandleInheritability.None, false);
+        MemoryMappedViewStream last = alone.CreateViewStream(0, data.Length, MemoryMappedFileAccess.Read);
+        alone.Dispose();
+        Is(Fails(() => Move(other, path, true)) == 5, "replace below a view");
+        byte[] kept = new byte[data.Length];
+        Is(last.Read(kept, 0, kept.Length) == kept.Length && kept.SequenceEqual(data), "view without handles");
+        last.Dispose();
+        Move(other, path, true);
+        Is(File.ReadAllBytes(path).SequenceEqual(Data(9, 70000)), "replaced after the view");
+        // Without a view, new contents replace what Windows has in memory.
+        for (int i = 0; i < 20; ++i) {
+            File.WriteAllBytes(path, Data(i, 150000 + i));
+            using (MemoryMappedFile map = MemoryMappedFile.CreateFromFile(new FileStream(path, FileMode.Open, FileAccess.Read), null, 0, MemoryMappedFileAccess.Read, null, HandleInheritability.None, false))
+            using (MemoryMappedViewStream view = map.CreateViewStream(0, 150000 + i, MemoryMappedFileAccess.Read)) {
+                byte[] back = new byte[150000 + i];
+                Is(view.Read(back, 0, back.Length) == back.Length && back.SequenceEqual(Data(i, 150000 + i)), "mapped round " + i);
+            }
+        }
+        Done();
+    }
+
+    static void Program(string t) {
+        Begin("programs");
+        string path = t + "program.exe", source = Environment.SystemDirectory + "\\ping.exe";
+        for (int i = 0; i < 3; ++i) {
+            File.Copy(source, path, true);
+            ProcessStartInfo info = new ProcessStartInfo(path, "-n 3 127.0.0.1");
+            info.UseShellExecute = false;
+            info.CreateNoWindow = true;
+            using (Process p = Process.Start(info)) {
+                Thread.Sleep(300);
+                Is(Fails(() => File.WriteAllText(path, "x")) == 32 && Fails(() => File.Delete(path)) == 5, "running program");
+                File.Copy(source, path + ".new", true);
+                Is(Fails(() => Move(path + ".new", path, true)) == 5, "replace a running program");
+                Is(p.WaitForExit(20000) && p.ExitCode == 0, "exit code");
+            }
+            // Installers do this as soon as the program has ended.
+            Move(path + ".new", path, true);
+        }
+        Is(Hash(path) == Hash(source), "copy of a program");
+        File.Delete(path);
+        Done();
+    }
+
+    static void Watching(string t) {
+        Begin("change notifications");
+        string folder = t + "watched";
+        Directory.CreateDirectory(folder);
+        List<string> seen = new List<string>();
+        using (FileSystemWatcher w = new FileSystemWatcher(folder)) {
+            w.Created += (s, e) => { lock (seen) seen.Add("+" + e.Name); };
+            w.Deleted += (s, e) => { lock (seen) seen.Add("-" + e.Name); };
+            w.Changed += (s, e) => { lock (seen) seen.Add("*" + e.Name); };
+            w.Renamed += (s, e) => { lock (seen) seen.Add(e.OldName + ">" + e.Name); };
+            w.EnableRaisingEvents = true;
+            File.WriteAllText(folder + "\\a", "1");
+            Move(folder + "\\a", folder + "\\b", false);
+            File.Delete(folder + "\\b");
+            Directory.CreateDirectory(folder + "\\c");
+            for (int i = 0; i < 50; ++i) { Thread.Sleep(50); lock (seen) if (seen.Contains("+c")) break; }
+        }
+        foreach (string want in new[] {"+a", "*a", "a>b", "-b", "+c"}) Is(seen.Contains(want), want + " missing in " + string.Join(" ", seen.ToArray()));
+        Done();
+    }
+
+    static void Space(string root, string t) {
+        Begin("free space");
+        DriveInfo drive = new DriveInfo(root);
+        long before = drive.AvailableFreeSpace;
+        Is(before > 0 && before < drive.TotalSize, "free space " + before);
+        File.WriteAllBytes(t + "space.bin", new byte[8 << 20]);
+        long used = before - drive.AvailableFreeSpace;
+        Is(used >= 8 << 20 && used < 24 << 20, "used " + used);
+        File.Delete(t + "space.bin");
+        // The space of deleted files comes back with the next checkpoint.
+        using (SafeFileHandle volume = CreateFileW("\\\\.\\" + root.TrimEnd('\\'), 0x40000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero)) FlushFileBuffers(volume);
+        Is(before - drive.AvailableFreeSpace <= 16 << 20, "not given back " + (before - drive.AvailableFreeSpace));
+        // Fill the volume. The files that fit stay whole.
+        int n = 0;
+        byte[] data = Data(77, 4 << 20);
+        try { for (; n < 2000; ++n) File.WriteAllBytes(t + "fill" + n, data); }
+        catch (IOException e) { Is((Marshal.GetHRForException(e) & 0xFFFF) == 112, "disk full: " + e.Message); }
+        Is(n > 0 && n < 2000, "files until full: " + n);
+        for (int i = 0; i < n; ++i) Same(t + "fill" + i, data);
+        for (int i = 0; i <= n; ++i) File.Delete(t + "fill" + i);
+        using (SafeFileHandle volume = CreateFileW("\\\\.\\" + root.TrimEnd('\\'), 0x40000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero)) FlushFileBuffers(volume);
+        Is(drive.AvailableFreeSpace > before / 2, "after deleting " + drive.AvailableFreeSpace + " of " + before);
+        Done();
+    }
+
+    static void Copies(string t, string work) {
+        Begin("copies of real files");
+        string source = Environment.SystemDirectory + "\\WindowsPowerShell\\v1.0", target = t + "copy";
+        int copied = 0;
+        long bytes = 0, limit = Math.Min(40 << 20, new DriveInfo(t.Substring(0, 3)).AvailableFreeSpace / 3);
+        foreach (string file in Directory.GetFiles(source, "*", SearchOption.AllDirectories)) {
+            string to = target + file.Substring(source.Length);
+            if (bytes > limit) break;
+            Directory.CreateDirectory(Path.GetDirectoryName(to));
+            File.Copy(file, to);
+            Is(Hash(file) == Hash(to) && File.GetLastWriteTimeUtc(file) == File.GetLastWriteTimeUtc(to), to);
+            bytes += new FileInfo(to).Length;
+            ++copied;
+        }
+        Is(copied > 50, copied + " files");
+        Done();
+    }
+
+    static void Threads(string t, string work) {
+        Begin("eight threads");
+        string top = t + "threads";
+        Directory.CreateDirectory(top);
+        // Holes in used segments are not filled again, so a small volume gets smaller files.
+        int most = new DriveInfo(t.Substring(0, 3)).AvailableFreeSpace > 200 << 20 ? 400000 : 40000;
+        List<Exception> errors = new List<Exception>();
+        Thread[] threads = new Thread[8];
+        for (int n = 0; n < threads.Length; ++n) {
+            int id = n;
+            threads[n] = new Thread(() => {
+                try {
+                    Random r = new Random(id);
+                    string mine = top + "\\" + id;
+                    Directory.CreateDirectory(mine);
+                    for (int i = 0; i < 150; ++i) {
+                        string path = mine + "\\" + r.Next(20);
+                        int size = r.Next(4) == 0 ? r.Next(most) : r.Next(6000);
+                        byte[] data = Data(id * 1000 + i, size);
+                        File.WriteAllBytes(path, data);
+                        // The shared folder changes under everybody.
+                        string common = top + "\\common " + id + " " + i;
+                        File.WriteAllBytes(common, data);
+                        if (!File.ReadAllBytes(path).SequenceEqual(data)) throw new Exception("read back " + path);
+                        if (r.Next(3) == 0) { Move(common, common + "x", false); common += "x"; }
+                        if (!File.ReadAllBytes(common).SequenceEqual(data)) throw new Exception("read back " + common);
+                        if (r.Next(5) != 0) File.Delete(common);
+                        if (i % 30 == 0) Directory.GetFiles(top);
+                    }
+                } catch (Exception e) { lock (errors) errors.Add(e); }
+            });
+            threads[n].Start();
+        }
+        foreach (Thread thread in threads) thread.Join();
+        if (errors.Count != 0) throw new Exception(step + ": " + errors[0]);
+        Done();
+    }
+
+    // The same requests on this volume and on NTFS must leave the same files.
+    static void Random(string t, string work) {
+        Begin("random requests like on NTFS");
+        string[] tops = {t + "random", work + "\\random"};
+        foreach (string top in tops) { if (Directory.Exists(top)) Directory.Delete(top, true); Directory.CreateDirectory(top); }
+        Random r = new Random(42);
+        int done = 0, refused = 0;
+        for (int i = 0; i < 2500; ++i) {
+            int kind = r.Next(10), a = r.Next(40), b = r.Next(40), size = r.Next(3) == 0 ? r.Next(200000) : r.Next(5000), at = r.Next(90000);
+            string x = "\\" + (a % 7 == 0 ? "" : "folder " + a % 7 + "\\") + "Item " + a, y = "\\" + (b % 7 == 0 ? "" : "folder " + b % 7 + "\\") + (r.Next(2) == 0 ? "ITEM " : "Item ") + b;
+            int[] results = new int[2];
+            for (int k = 0; k < 2; ++k) {
+                string p = tops[k] + x, q = tops[k] + y;
+                try {
+                    if (kind < 3) File.WriteAllBytes(p, Data(i, size));
+                    else if (kind == 3) Directory.CreateDirectory(Path.GetDirectoryName(p));
+                    else if (kind == 4) File.Delete(p);
+                    else if (kind == 5) Move(p, q, i % 2 == 0);
+                    else if (kind == 6) using (FileStream f = new FileStream(p, FileMode.Open)) { f.Position = at; f.Write(Data(i, 1000), 0, 1000); }
+                    else if (kind == 7) using (FileStream f = new FileStream(p, FileMode.Open)) f.SetLength(at);
+                    else if (kind == 8) File.Copy(p, q, i % 2 == 0);
+                    else Directory.Delete(tops[k] + "\\folder " + a % 7, i % 4 == 0);
+                } catch (Exception e) {
+                    Win32Exception w = e as Win32Exception;
+                    results[k] = w != null ? w.NativeErrorCode : Marshal.GetHRForException(e) & 0xFFFF;
+                }
+            }
+            Is(results[0] == results[1], "request " + i + " kind " + kind + " " + x + " " + y + ": error " + results[0] + ", on NTFS " + results[1]);
+            if (results[0] == 0) ++done; else ++refused;
+        }
+        Is(done > 500 && refused > 100, done + " done, " + refused + " refused");
+        string[] trees = tops.Select(top => string.Join("\n", Tree(top).Select(p => p.Key + " " + System.Text.RegularExpressions.Regex.Replace(p.Value, " [0-9]+ ", " ")).ToArray())).ToArray();
+        Is(trees[0] == trees[1], "different files");
+        Directory.Delete(tops[1], true);
+        Done();
+    }
+}
+}

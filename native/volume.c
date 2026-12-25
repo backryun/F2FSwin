@@ -16,6 +16,7 @@ static NTSTATUS ReadStatus(const F2_BLOCK_IO *io, int code)
     case F2_NO_MEMORY: return STATUS_INSUFFICIENT_RESOURCES;
     case F2_INTEGRITY: return STATUS_CRC_ERROR;
     case F2_HASH_ERROR: return STATUS_UNSUCCESSFUL;
+    case F2_FULL: return STATUS_DISK_FULL;
     case F2_IO: return NT_SUCCESS(io->Status) ? STATUS_IO_DEVICE_ERROR : io->Status;
     default: return STATUS_FILE_CORRUPT_ERROR;
     }
@@ -68,7 +69,7 @@ typedef struct {
 
 /* Each outstanding IRP owns a different slice of the reader's buffer.
  * Target and Capacity are constant for the life of the mount. */
-static NTSTATUS PrepareTransfer(const F2_VCB *v, F2_BLOCK_IO *io, BOOLEAN verifying,
+static NTSTATUS PrepareTransfer(const F2_VCB *v, F2_BLOCK_IO *io, UCHAR major, BOOLEAN verifying,
                                 uint64_t block, uint32_t count, ULONG skip, F2_TRANSFER *t)
 {
     const ULONGLONG units = v->Capacity / F2_BLOCK;
@@ -98,9 +99,13 @@ static NTSTATUS PrepareTransfer(const F2_VCB *v, F2_BLOCK_IO *io, BOOLEAN verify
     request->UserBuffer = buffer;
     request->RequestorMode = KernelMode;
     request->Tail.Overlay.Thread = PsGetCurrentThread();
-    request->Flags |= IRP_READ_OPERATION | IRP_NOCACHE;
+    request->Flags |= (major == IRP_MJ_READ ? IRP_READ_OPERATION : IRP_WRITE_OPERATION) | IRP_NOCACHE;
     PIO_STACK_LOCATION next = IoGetNextIrpStackLocation(request);
-    next->MajorFunction = IRP_MJ_READ;
+    C_ASSERT(FIELD_OFFSET(IO_STACK_LOCATION, Parameters.Read.Length) ==
+             FIELD_OFFSET(IO_STACK_LOCATION, Parameters.Write.Length));
+    C_ASSERT(FIELD_OFFSET(IO_STACK_LOCATION, Parameters.Read.ByteOffset) ==
+             FIELD_OFFSET(IO_STACK_LOCATION, Parameters.Write.ByteOffset));
+    next->MajorFunction = major;
     next->Parameters.Read.ByteOffset.QuadPart = offset;
     next->Parameters.Read.Length = bytes;
     if (verifying) next->Flags |= SL_OVERRIDE_VERIFY_VOLUME;
@@ -135,7 +140,7 @@ static int TransferBlocks(const F2_VCB *v, F2_BLOCK_IO *io, BOOLEAN verifying,
                           uint64_t block, uint32_t count, uint8_t *out)
 {
     F2_TRANSFER transfer;
-    io->Status = PrepareTransfer(v, io, verifying, block, count, 0, &transfer);
+    io->Status = PrepareTransfer(v, io, IRP_MJ_READ, verifying, block, count, 0, &transfer);
     if (!NT_SUCCESS(io->Status)) return F2_IO;
     ++io->Requests;
     (void)IoCallDriver(v->Target, transfer.Request);
@@ -150,8 +155,63 @@ static int TransferBlocks(const F2_VCB *v, F2_BLOCK_IO *io, BOOLEAN verifying,
     return F2_OK;
 }
 
+/* data is the nonpaged buffer of the volume for writes. */
+NTSTATUS F2WriteDevice(F2_VCB *v, uint64_t block, uint32_t count, PVOID data)
+{
+    F2_TRANSFER transfer;
+    F2_BLOCK_IO io = {data, F2_WRITE_BLOCKS, STATUS_SUCCESS, 0};
+    NTSTATUS status = PrepareTransfer(v, &io, IRP_MJ_WRITE, FALSE, block, count, 0, &transfer);
+    if (NT_SUCCESS(status)) {
+        v->GateReads = TRUE;
+        (void)IoCallDriver(v->Target, transfer.Request);
+        status = FinishTransfer(&transfer);
+        v->GateReads = FALSE;
+    }
+    if (!NT_SUCCESS(status)) v->Io.Status = status;
+    return status;
+}
+
+/* A disk without a cache of its own does not know this request. */
+NTSTATUS F2FlushDevice(F2_VCB *v)
+{
+    KEVENT event;
+    PIRP request = IoAllocateIrp(v->Target->StackSize, FALSE);
+    if (!request) return STATUS_INSUFFICIENT_RESOURCES;
+    KeInitializeEvent(&event, NotificationEvent, FALSE);
+    request->RequestorMode = KernelMode;
+    request->Tail.Overlay.Thread = PsGetCurrentThread();
+    IoGetNextIrpStackLocation(request)->MajorFunction = IRP_MJ_FLUSH_BUFFERS;
+    IoSetCompletionRoutine(request, BlockComplete, &event, TRUE, TRUE, TRUE);
+    v->GateReads = TRUE;
+    (void)IoCallDriver(v->Target, request);
+    KeWaitForSingleObject(&event, Executive, KernelMode, FALSE, NULL);
+    v->GateReads = FALSE;
+    NTSTATUS status = request->IoStatus.Status;
+    IoFreeIrp(request);
+    if (status == STATUS_INVALID_DEVICE_REQUEST || status == STATUS_NOT_SUPPORTED) status = STATUS_SUCCESS;
+    if (!NT_SUCCESS(status)) v->Io.Status = status;
+    return status;
+}
+
+BOOLEAN F2IsDiskWritable(F2_VCB *v)
+{
+    KEVENT event;
+    IO_STATUS_BLOCK iosb = {0};
+    KeInitializeEvent(&event, NotificationEvent, FALSE);
+    PIRP request = IoBuildDeviceIoControlRequest(IOCTL_DISK_IS_WRITABLE, v->Target, NULL, 0, NULL, 0, FALSE, &event, &iosb);
+    if (!request) return FALSE;
+    IoGetNextIrpStackLocation(request)->Flags |= SL_OVERRIDE_VERIFY_VOLUME;
+    NTSTATUS status = IoCallDriver(v->Target, request);
+    if (status == STATUS_PENDING) {
+        KeWaitForSingleObject(&event, Executive, KernelMode, FALSE, NULL);
+        status = iosb.Status;
+    }
+    return NT_SUCCESS(status);
+}
+
 int F2ReadDevice(F2_VCB *v, uint64_t block, uint32_t count, uint8_t *out)
 {
+    if (v->Out.Count && F2SendWrites(v) != F2_OK) return F2_IO;
     v->GateReads = TRUE;
     int rc = TransferBlocks(v, &v->Io, v->Verifying, block, count, out);
     v->GateReads = FALSE;
@@ -210,6 +270,7 @@ typedef struct _F2_READER {
     const F2_VCB *Volume;
     volatile LONG Busy;
     BOOLEAN CanGrow;
+    ULONG Epoch;
 } F2_READER;
 
 static int PrivateBlocks(void *context, uint64_t block, uint32_t count, uint8_t *out)
@@ -238,7 +299,7 @@ static int PrivateRuns(void *context, const F2_READ_RUN *runs, uint32_t count,
     const ULONG units = reader->Fs.block_size / F2_BLOCK;
     ULONG skip = 0;
     for (ULONG i = 0; i < count; ++i) {
-        io->Status = PrepareTransfer(reader->Volume, io, FALSE, (uint64_t)runs[i].first * units,
+        io->Status = PrepareTransfer(reader->Volume, io, IRP_MJ_READ, FALSE, (uint64_t)runs[i].first * units,
                                      runs[i].count * units, skip, &slots[i]);
         if (!NT_SUCCESS(io->Status)) {
             while (i) ReleaseTransfer(&slots[--i]);
@@ -261,6 +322,19 @@ static int PrivateRuns(void *context, const F2_READ_RUN *runs, uint32_t count,
     return NT_SUCCESS(io->Status) ? F2_OK : F2_IO;
 }
 
+static VOID CopyVolume(const F2_VCB *v, F2_READER *reader)
+{
+    F2_VOLUME *fs = &reader->Fs;
+    F2CopyParser(fs, &v->Fs, reader->Pages);
+    fs->context = reader;
+    fs->read_block = PrivateBlock;
+    fs->read_blocks = PrivateBlocks;
+    fs->read_runs = reader->CanGrow ? PrivateRuns : NULL;
+    fs->read_buffer = reader->Io.Bounce;
+    fs->read_limit = reader->Io.BounceBlocks;
+    reader->Epoch = v->ReadEpoch;
+}
+
 /* Only the slot owner can change the buffer. Grow in powers of two and
  * retain the current buffer on failure. Each allocation is page aligned. */
 static VOID GrowReadBuffer(F2_READER *reader, uint64_t bytes)
@@ -278,6 +352,9 @@ static VOID GrowReadBuffer(F2_READER *reader, uint64_t bytes)
     reader->Fs.read_buffer = buffer;
 }
 
+/* Take over the current state of the volume. */
+static VOID CopyVolume(const F2_VCB *v, F2_READER *reader);
+
 /* Gate protects insertion and removal. Busy lets a reader hand its slot
  * back before taking Gate, even when a verifier is waiting for the pin. */
 static F2_READER *ClaimReader(F2_VCB *v)
@@ -285,8 +362,9 @@ static F2_READER *ClaimReader(F2_VCB *v)
     for (ULONG i = 0; i < F2_MAX_READERS; ++i) {
         F2_READER *reader = v->Readers[i];
         if (reader) {
-            if (InterlockedCompareExchange(&reader->Busy, 1, 0) == 0) return reader;
-            continue;
+            if (InterlockedCompareExchange(&reader->Busy, 1, 0) != 0) continue;
+            if (reader->Epoch != v->ReadEpoch) CopyVolume(v, reader);
+            return reader;
         }
         reader = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*reader), F2_TAG);
         if (!reader) return NULL;
@@ -299,13 +377,7 @@ static F2_READER *ClaimReader(F2_VCB *v)
         reader->Volume = v;
         reader->CanGrow = i < F2_LARGE_READERS;
         reader->Io.BounceBlocks = F2_DEFAULT_READ_BLOCKS;
-        F2_VOLUME *fs = &reader->Fs;
-        F2CopyParser(fs, &v->Fs, reader->Pages);
-        fs->context = reader;
-        fs->read_block = PrivateBlock;
-        fs->read_blocks = PrivateBlocks;
-        fs->read_runs = reader->CanGrow ? PrivateRuns : NULL;
-        fs->read_buffer = reader->Io.Bounce;
+        CopyVolume(v, reader);
         v->Readers[i] = reader;
         return reader;
     }
@@ -590,7 +662,10 @@ static VOID FreeReadBuffers(F2_VCB *v)
 static VOID FreeVolume(_In_ __drv_freesMem(Mem) PDEVICE_OBJECT device)
 {
     F2_VCB *v = device->DeviceExtension;
+    F2DetachWriter(v);
     FreeReadBuffers(v);
+    if (v->CommitWork) IoFreeWorkItem(v->CommitWork);
+    if (v->Out.Data) ExFreePoolWithTag(v->Out.Data, F2_TAG);
     for (ULONG i = 0; i < RTL_NUMBER_OF(v->Sha); ++i) {
         if (v->Sha[i].Hash) BCryptDestroyHash(v->Sha[i].Hash);
         if (v->Sha[i].Provider) BCryptCloseAlgorithmProvider(v->Sha[i].Provider, 0);
@@ -652,6 +727,7 @@ static NTSTATUS MountVolume(PDRIVER_OBJECT driver, PIO_STACK_LOCATION stack)
         return status;
     }
     InitializeListHead(&v->Files);
+    InitializeListHead(&v->Handles);
     InitializeListHead(&v->Kept);
     InitializeListHead(&v->Notify);
     ExInitializePushLock(&v->ContentsLock);
@@ -699,6 +775,7 @@ static NTSTATUS MountVolume(PDRIVER_OBJECT driver, PIO_STACK_LOCATION stack)
     v->Fs.decode_zstd = DecodeZstd;
     v->Fs.hash = HashBytes;
     EnableReadBatches(v);
+    F2AttachWriter(device);
     device->StackSize = (CCHAR)(target->StackSize + 1);
     device->AlignmentRequirement = max(device->AlignmentRequirement, target->AlignmentRequirement);
     device->SectorSize = (USHORT)sectors.LogicalBytesPerSector;
@@ -790,6 +867,13 @@ NTSTATUS F2Verify(F2_VCB *v, PVPB vpb)
             check->encoding_flags != v->Fs.encoding_flags || check->root.casefold != v->Fs.root.casefold) {
             status = STATUS_WRONG_VOLUME;
         } else {
+            if (v->Writer) {
+                /* The state in memory is newer than the checkpoint that was
+                 * just compared, and refers to the same volume structure. */
+                FreeRecovery(check);
+                *check = v->Fs;
+                check->scratch_valid = check->mapped_nodes = 0;
+            }
             check->decode_zstd = DecodeZstd;
             check->hash = HashBytes;
             check->read_blocks = v->Fs.read_blocks;
@@ -858,6 +942,7 @@ VOID F2Detach(F2_VCB *v)
     v->DismountPending = FALSE;
     v->Dismounted = TRUE;
     F2DrainReads(v);
+    F2DetachWriter(v);
     F2DropKeptStreams(v);
     F2DropLocks(v);
     FsRtlNotifyCleanupAll(v->NotifySync, &v->Notify);
@@ -913,7 +998,7 @@ static VOID RetireWorker(PDEVICE_OBJECT device, PVOID context)
     PVPB old = v->Vpb;
     KIRQL saved;
     IoAcquireVpbSpinLock(&saved);
-    BOOLEAN ready = (BOOLEAN)(old->ReferenceCount == 1 && old->RealDevice->Vpb != old);
+    BOOLEAN ready = (BOOLEAN)(old->ReferenceCount == 1 && old->RealDevice->Vpb != old && !v->CommitQueued);
     IoReleaseVpbSpinLock(saved);
     if (!ready) {
         /* A failed create can drop its VPB reference only after completion.

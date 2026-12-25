@@ -30,8 +30,8 @@ The driver rejects impossible counters before exposing the volume.
 On an unclean volume these numbers describe the checkpoint, even when
 read-only recovery makes newer files visible. The driver applies no Linux
 per-user quotas or mount-time reservations. Caller and volume free space
-are identical. The volume remains write-protected regardless of the
-amount of free space.
+are identical. On a [writable volume](#writing) free space is what the
+driver can still fill, which can be much less than `df` shows on Linux.
 
 ## Linux partitions
 
@@ -129,8 +129,9 @@ contiguous. The shared path uses up to 128 KiB per read, or 32 blocks of
 compression-enabled files keep their existing paths. If the shared
 128 KiB allocation fails, the driver keeps its original 4 KiB buffer.
 
-[driver.c](driver.c) dispatches I/O requests and rejects changes to the
-volume. The parser has no block write callback. It does not apply Linux
+[driver.c](driver.c) dispatches I/O requests. Changes go to
+[write.c](write.c) and from there to the [write engine](#write-engine). The
+parser itself has no block write callback. It does not apply Linux
 UIDs, GIDs, POSIX ACLs or SELinux policies.
 
 ## Read-only recovery
@@ -284,12 +285,64 @@ fs-verity on those same five compressed files.
 packed slots, journal limits, compact checkpoints, backup superblock
 recovery and failed reads.
 
+## Writing
+
+A volume is read-only until an administrator allows writing for its UUID,
+which `blkid` shows on Linux. The driver looks at this value when it mounts
+the volume, so connect the disk again afterwards:
+
+```powershell
+reg add HKLM\SYSTEM\CurrentControlSet\Services\F2FSwin\Writable /v 01234567-89ab-cdef-0123-456789abcdef /t REG_DWORD /d 1
+```
+
+It stays read-only if the disk is write-protected, if the volume needs
+recovery, or if the [write engine](#write-engine) does not support its layout.
+
+Programs can create, write, resize, rename and delete files and folders and
+set their times. The read-only attribute stands for the write permissions
+of Linux, and other attributes are dropped. New files belong to the owner
+of their folder and get the mode 0644, folders 0755. Windows permissions do
+not exist here: every user of the PC can change every file.
+
+Data goes to free blocks at once, but it only counts from the next
+checkpoint. After a crash or a power failure, the volume is as it was at the
+last one. The driver writes a checkpoint five seconds after a change, when a
+program flushes a file, before the volume is locked or safely removed, and
+at shutdown. With `FILE_FLAG_WRITE_THROUGH`, each request gets its own. If a
+write to the disk fails, the driver goes back to the last checkpoint and
+accepts no more changes until the next mount.
+
+These limits remain:
+
+* Shared writable mappings fail with `ERROR_NOT_SUPPORTED`. Programs that
+  write to files through memory, such as some databases, do not work.
+  Writing to a file that is mapped for reading fails with
+  `ERROR_USER_MAPPED_FILE`.
+* Links, alternate streams and extended attributes cannot be created.
+  Compressed, encrypted and fs-verity files cannot be changed.
+* Free blocks inside a used segment are not filled again. A volume on which
+  many files come and go fills up early. In a test on 128 MiB, nothing was
+  left with 41% of the blocks unused. Linux cleans such a volume while it is
+  mounted there.
+* The [Windows file cache](#windows-file-cache) is off, so larger files are
+  read from the disk each time.
+
+All changes happen under the volume lock. The driver first waits for the
+[private readers](#parallel-reads), which work without that lock, and they
+copy the state of the volume again before their next read. Afterwards it
+drops what it remembered about names, folders and small files. The raw block
+cache is updated in place.
+
+[Test-GuestWrite.ps1](tests/Test-GuestWrite.ps1) runs on disks from
+[New-WriteDisk.py](tests/New-WriteDisk.py). It repeats 2,500 random requests
+on NTFS and compares every result and error. The [test record](tests/HyperV.md)
+also covers power failures and disks that are pulled out during writes.
+
 ## Write engine
 
-The driver is read-only. [f2write.c](f2write.c) is the first part of write
-support and works on image files only. `Build.ps1` does not compile it.
-The core tests build it in place of `f2core.c`, whose private helpers it
-includes.
+[f2write.c](f2write.c) changes a volume on behalf of the driver. It is
+compiled in place of `f2core.c`, whose private helpers it includes. The core
+tests use the same code on image files.
 
 `f2_write` writes to a regular file and lets it grow, and `f2_resize` sets
 its size. `f2_create`, `f2_remove` and `f2_rename` change the names of files
@@ -843,9 +896,9 @@ The file object stays referenced by the section until final close.
 
 ### Windows file cache
 
-Buffered reads of up to 128 KiB at `PASSIVE_LEVEL` can use the Windows
-Cache Manager if the file is at least 128 KiB long, or 64 KiB with
-fs-verity. The cache then holds decompressed and verified data. For
+On read-only volumes, buffered reads of up to 128 KiB at `PASSIVE_LEVEL` can
+use the Windows Cache Manager if the file is at least 128 KiB long, or 64 KiB
+with fs-verity. The cache then holds decompressed and verified data. For
 [smaller files](#small-files), setting it up takes longer than it saves.
 The driver checks byte-range locks before each read, including hits. It
 initializes the cache on demand and calls [CcCopyRead](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-cccopyread)
