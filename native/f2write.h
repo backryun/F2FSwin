@@ -33,11 +33,16 @@ typedef struct F2_WRITER F2_WRITER;
 int f2_writer_open(F2_VOLUME *v, const F2_WRITE_OPS *ops, F2_WRITER **writer);
 /* Drops everything since the last commit. */
 void f2_writer_close(F2_WRITER *w);
-/* Replace bytes within the current size of a regular file. *done counts
- * the bytes accepted before an error. F2_FULL and F2_UNSUPPORTED leave the
+/* Write to a regular file, which grows when the data ends past its size.
+ * A gap before the data reads as zero and takes no space. *done counts the
+ * bytes accepted before an error. F2_FULL and F2_UNSUPPORTED leave the
  * writer usable. After any other error only close it. */
-int f2_overwrite(F2_WRITER *w, uint32_t ino, uint64_t offset, const uint8_t *data,
-                 uint32_t length, const F2_TIME *now, uint32_t *done);
+int f2_write(F2_WRITER *w, uint32_t ino, uint64_t offset, const uint8_t *data,
+             uint32_t length, const F2_TIME *now, uint32_t *done);
+/* Set the size of a regular file. New bytes read as zero. All blocks past
+ * the smaller of both sizes are freed, preallocated ones as well. After
+ * F2_FULL and F2_UNSUPPORTED the size is the old one and the writer usable. */
+int f2_resize(F2_WRITER *w, uint32_t ino, uint64_t size, const F2_TIME *now);
 /* Write a checkpoint, also when nothing has changed. After an error the
  * disk holds the old or the new checkpoint and the writer is unusable. */
 int f2_commit(F2_WRITER *w);

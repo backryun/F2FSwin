@@ -5,13 +5,16 @@
 #include "f2write.h"
 
 #define WARM_DATA 1u
-#define HOT_NODE 0u
+#define HOT_NODE_LOG DATA_SUMMARIES
 #define LOGS (DATA_SUMMARIES + NODE_SUMMARIES)
+#define WARM_NODE_LOG (DATA_SUMMARIES + 1u)
+#define COLD_NODE_LOG (DATA_SUMMARIES + 2u)
 #define FOOTER_COLD 1u
 #define FOOTER_MARKS (LOG_FSYNC | LOG_DENTRY)
 #define SEGMENT_BUSY 1u /* In use by the last checkpoint or taken since. */
 #define SEGMENT_DIRTY 2u /* The record differs from the SIT block. */
 #define INODE_PINNED 0x40u
+#define INODE_INLINE_DATA 0x02u
 #define INODE_DATA_EXIST 0x08u
 #define INODE_FIXED (0x10u | 0x20u | 0x80000000u) /* Immutable, append only, device alias. */
 #define INODE_EXTENT 348u /* The largest mapping, a hint that Linux reads through. */
@@ -19,6 +22,7 @@
 #define CP_RESERVED_SEGMENTS 24u
 #define CP_FREE_SEGMENTS 32u
 #define CP_NODES 144u
+#define CP_NEXT_NID 152u
 #define CP_ELAPSED 168u
 
 typedef struct {
@@ -30,9 +34,11 @@ typedef struct {
 /* A node that changed since the last checkpoint. It has no new block
  * before the commit, however often it changes until then. */
 typedef struct {
-    uint32_t nid, ino, block;
+    uint32_t nid, ino;
+    uint32_t block; /* In the last checkpoint, zero for a new node. */
+    uint32_t chain; /* One-based index of the next one in the same bucket. */
     uint8_t version, log;
-    uint8_t *page;
+    uint8_t *page; /* NULL when the node is gone. */
 } F2_DIRTY;
 
 typedef struct {
@@ -46,13 +52,17 @@ struct F2_WRITER {
     F2_LOG log[LOGS];
     uint8_t *pack; /* First block of the checkpoint pack and its payload. */
     uint8_t *block; /* Transfer buffer. */
+    uint8_t *spare; /* The same for summaries and inline contents. */
     uint8_t *sit; /* All records in their on-disk form. */
     uint8_t *state; /* SEGMENT_* of each segment. */
     F2_DIRTY *dirty;
+    uint32_t *bucket; /* Finds a node in dirty by its number. */
     uint32_t dirty_count, dirty_capacity;
-    uint32_t available, reserved, cursor;
+    uint32_t available, reserved, keep; /* The current request leaves keep segments free. */
+    uint32_t cursor, next_nid;
     uint32_t pending[LOGS]; /* Blocks that the commit takes from each log. */
     uint64_t blocks; /* Allocated and reserved, as counted by the checkpoint. */
+    uint32_t nodes;
     int failed;
 };
 
@@ -120,14 +130,27 @@ static uint32_t new_segments(const F2_LOG *log, uint32_t blocks)
     return log->alloc == ALLOC_LFS ? (log->next + blocks) / BLOCKS_PER_SEGMENT : 1 + blocks / BLOCKS_PER_SEGMENT;
 }
 
-/* Keep what the commit needs for the changed nodes. Linux also expects
- * its reserve to be free, to clean the volume later. */
-static int check_room(const F2_WRITER *w, unsigned index, uint32_t blocks)
+/* Checked before each step that changes something. Besides one block of
+ * data, a step changes the inode and at most three nodes below it, two of
+ * which only point to others. The commit needs room for all of them.
+ * Linux also expects its reserve to be free, to clean the volume later. */
+static int check_room(const F2_WRITER *w)
 {
-    uint64_t needed = w->reserved;
-    for (unsigned i = 0; i < LOGS; ++i)
-        needed += new_segments(&w->log[i], w->pending[i] + (i == index ? blocks : 0));
+    static const uint8_t step[LOGS] = { [WARM_DATA] = 1, [WARM_NODE_LOG] = 2, [COLD_NODE_LOG] = 2 };
+    uint64_t needed = w->keep;
+    for (unsigned i = 0; i < LOGS; ++i) needed += new_segments(&w->log[i], w->pending[i] + step[i]);
     return w->available >= needed ? F2_OK : F2_FULL;
+}
+
+/* Linux keeps the nodes of directories apart from those of files, and
+ * both from the ones that point to other nodes. */
+static uint8_t node_log(const F2_VOLUME *v, const uint8_t *page)
+{
+    uint32_t flags = le32(page + NODE_FOOTER(v) + 8), offset = flags >> 3, n = POINTERS(v);
+    uint32_t last = 5 + 2 * n;
+    if (offset == 3 || offset == 4 + n || offset == last || (offset > last && (offset - last - 1) % (n + 1) == 0))
+        return COLD_NODE_LOG;
+    return flags & FOOTER_COLD ? WARM_NODE_LOG : HOT_NODE_LOG;
 }
 
 /* The checkpoint pack holds the summaries of the current segments. Only
@@ -139,10 +162,10 @@ static int store_summary(F2_WRITER *w, const F2_LOG *log)
     uint32_t address = v->ssa + log->segment / per_block;
     const uint8_t *data = log->summary;
     if (per_block > 1) {
-        int status = read_fs_block(v, address, w->block);
+        int status = read_fs_block(v, address, w->spare);
         if (status != F2_OK) return status;
-        memcpy(w->block + (log->segment % per_block) * SUMMARY_BYTES(v), log->summary, SUMMARY_BYTES(v));
-        data = w->block;
+        memcpy(w->spare + (log->segment % per_block) * SUMMARY_BYTES(v), log->summary, SUMMARY_BYTES(v));
+        data = w->spare;
     }
     v->scratch_valid = v->mapped_nodes = 0;
     return write_fs_block(w, address, data);
@@ -210,7 +233,7 @@ static int drop_block(F2_WRITER *w, uint32_t address, int is_node)
 
 /* Before a data block is read or dropped, its reverse mapping must name
  * the same address slot. Covers blocks written since the commit as well. */
-static int check_owned(F2_WRITER *w, uint32_t address, const F2_DIRTY *node, uint32_t slot)
+static int check_owned(F2_WRITER *w, uint32_t address, uint32_t nid, uint8_t version, uint32_t slot)
 {
     F2_VOLUME *v = w->v;
     if (!is_main(v, address)) return F2_BAD;
@@ -229,58 +252,156 @@ static int check_owned(F2_WRITER *w, uint32_t address, const F2_DIRTY *node, uin
         summary = v->scratch[DATA_SUMMARY_PAGE] + (segment % per_block) * SUMMARY_BYTES(v);
     }
     const uint8_t *entry = summary + bit * SUMMARY_ENTRY_SIZE;
-    return summary[SUMMARY_FOOTER(v)] == SUMMARY_TYPE_DATA && le32(entry) == node->nid &&
-        entry[4] == node->version && le16(entry + 5) == slot ? F2_OK : F2_BAD;
+    return summary[SUMMARY_FOOTER(v)] == SUMMARY_TYPE_DATA && le32(entry) == nid &&
+        entry[4] == version && le16(entry + 5) == slot ? F2_OK : F2_BAD;
 }
 
 static F2_DIRTY *find_dirty(const F2_WRITER *w, uint32_t nid)
 {
-    for (uint32_t i = w->dirty_count; i--;)
-        if (w->dirty[i].nid == nid) return &w->dirty[i];
-    return NULL;
+    uint32_t i = w->dirty_capacity ? w->bucket[nid % w->dirty_capacity] : 0;
+    while (i && w->dirty[i - 1].nid != nid) i = w->dirty[i - 1].chain;
+    return i ? &w->dirty[i - 1] : NULL;
 }
 
-/* The returned pointer expires when another node becomes dirty. */
-static int change_node(F2_WRITER *w, uint32_t nid, uint32_t ino, uint32_t offset, F2_DIRTY **out)
+static void link_dirty(F2_WRITER *w, uint32_t index)
 {
-    F2_VOLUME *v = w->v;
-    F2_DIRTY *node = find_dirty(w, nid);
-    if (node) {
-        *out = node;
-        return node->ino == ino && valid_footer(v, node->page, nid, ino, offset) ? F2_OK : F2_BAD;
-    }
-    F2_DIRTY added = {nid, ino, 0, 0, 0, NULL};
-    int status = map_node(v, nid, ino, offset, NODE_PAGE, &added.block, &added.version);
-    if (status != F2_OK) return status;
-    /* Linux keeps the nodes of directories apart from those of files. */
-    added.log = (uint8_t)(DATA_SUMMARIES + (v->scratch[NODE_PAGE][NODE_FOOTER(v) + 8] & FOOTER_COLD ? WARM_NODE : HOT_NODE));
-    status = check_room(w, added.log, 1);
-    if (status != F2_OK) return status;
+    uint32_t *head = &w->bucket[w->dirty[index].nid % w->dirty_capacity];
+    w->dirty[index].chain = *head;
+    *head = index + 1;
+}
+
+/* Remember a node, with a copy of its page unless it is gone. */
+static int add_dirty(F2_WRITER *w, F2_DIRTY node, const uint8_t *page, F2_DIRTY **out)
+{
     if (w->dirty_count == w->dirty_capacity) {
         uint32_t capacity = w->dirty_capacity ? w->dirty_capacity * 2 : 16;
-        F2_DIRTY *grown = w->ops.allocate(w->ops.context, capacity * (uint32_t)sizeof(*grown));
+        uint32_t entry = (uint32_t)(sizeof(F2_DIRTY) + sizeof(uint32_t));
+        F2_DIRTY *grown = capacity > UINT32_MAX / entry ? NULL :
+            w->ops.allocate(w->ops.context, capacity * entry);
         if (!grown) return F2_NO_MEMORY;
         if (w->dirty) {
             memcpy(grown, w->dirty, w->dirty_count * sizeof(*grown));
             w->ops.release(w->ops.context, w->dirty);
         }
         w->dirty = grown;
+        w->bucket = (uint32_t *)(grown + capacity);
         w->dirty_capacity = capacity;
+        memset(w->bucket, 0, capacity * sizeof(*w->bucket));
+        for (uint32_t i = 0; i < w->dirty_count; ++i) link_dirty(w, i);
     }
-    added.page = w->ops.allocate(w->ops.context, v->block_size);
-    if (!added.page) return F2_NO_MEMORY;
-    memcpy(added.page, v->scratch[NODE_PAGE], v->block_size);
-    w->dirty[w->dirty_count] = added;
-    ++w->pending[added.log];
+    node.page = NULL;
+    if (page) {
+        node.page = w->ops.allocate(w->ops.context, w->v->block_size);
+        if (!node.page) return F2_NO_MEMORY;
+        memcpy(node.page, page, w->v->block_size);
+        node.log = node_log(w->v, page);
+        ++w->pending[node.log];
+    }
+    w->dirty[w->dirty_count] = node;
+    link_dirty(w, w->dirty_count);
     *out = &w->dirty[w->dirty_count++];
     return F2_OK;
 }
 
 static void drop_dirty(F2_WRITER *w)
 {
-    while (w->dirty_count)
-        w->ops.release(w->ops.context, w->dirty[--w->dirty_count].page);
+    while (w->dirty_count) {
+        uint8_t *page = w->dirty[--w->dirty_count].page;
+        if (page) w->ops.release(w->ops.context, page);
+    }
+    if (w->bucket) memset(w->bucket, 0, w->dirty_capacity * sizeof(*w->bucket));
     memset(w->pending, 0, sizeof(w->pending));
+}
+
+/* The current state of a node. Its page is only for reading and expires
+ * when the same slot is loaded again or the node becomes dirty. */
+static int look_node(F2_WRITER *w, uint32_t nid, uint32_t ino, uint32_t offset, unsigned slot, F2_DIRTY *out)
+{
+    const F2_DIRTY *known = find_dirty(w, nid);
+    if (known) {
+        *out = *known;
+        return known->page && known->ino == ino && valid_footer(w->v, known->page, nid, ino, offset) ? F2_OK : F2_BAD;
+    }
+    memset(out, 0, sizeof(*out));
+    out->nid = nid;
+    out->ino = ino;
+    out->page = w->v->scratch[slot];
+    return map_node(w->v, nid, ino, offset, slot, &out->block, &out->version);
+}
+
+/* The returned pointer expires when another node becomes dirty. Its page
+ * stays until the commit or until the node goes. */
+static int change_node(F2_WRITER *w, uint32_t nid, uint32_t ino, uint32_t offset, F2_DIRTY **out)
+{
+    F2_DIRTY node;
+    int status = look_node(w, nid, ino, offset, NODE_PAGE, &node);
+    if (status != F2_OK) return status;
+    *out = find_dirty(w, nid);
+    return *out ? F2_OK : add_dirty(w, node, node.page, out);
+}
+
+/* Blocks in use by the volume and by the file, which counts its nodes too. */
+static int count_block(F2_WRITER *w, uint32_t ino, int more)
+{
+    uint8_t *blocks = find_dirty(w, ino)->page + 24;
+    if (!more && (le64(blocks) <= 1 || w->blocks <= 1)) return F2_BAD;
+    put64(blocks, more ? le64(blocks) + 1 : le64(blocks) - 1);
+    w->blocks = more ? w->blocks + 1 : w->blocks - 1;
+    return F2_OK;
+}
+
+/* A number that the last checkpoint still uses is not taken again before
+ * the next one. */
+static int new_node(F2_WRITER *w, uint32_t ino, uint32_t offset, F2_DIRTY **out)
+{
+    F2_VOLUME *v = w->v;
+    F2_DIRTY node = {0};
+    uint32_t left = v->nat_bytes * 8 * NAT_PER_BLOCK(v), owner, block = 1;
+    for (; left && block; --left) {
+        if (!valid_nid(v, ++w->next_nid)) w->next_nid = 3;
+        if (find_dirty(w, w->next_nid)) continue;
+        int status = checkpoint_nat(v, w->next_nid, &owner, &block, &node.version);
+        if (status != F2_OK) return status;
+    }
+    if (block) return F2_FULL;
+    node.nid = w->next_nid;
+    node.ino = ino;
+    uint8_t *footer = w->block + NODE_FOOTER(v);
+    memset(w->block, 0, v->block_size);
+    put32(footer, node.nid);
+    put32(footer + 4, ino);
+    put32(footer + 8, offset << 3 | (le32(find_dirty(w, ino)->page + NODE_FOOTER(v) + 8) & FOOTER_COLD));
+    int status = add_dirty(w, node, w->block, out);
+    if (status != F2_OK) return status;
+    ++w->nodes;
+    return count_block(w, ino, 1);
+}
+
+/* The number becomes free with the commit. A higher version then tells
+ * the next node with this number from the old one. */
+static int drop_node(F2_WRITER *w, F2_DIRTY node)
+{
+    F2_DIRTY *known = find_dirty(w, node.nid);
+    int status = known ? F2_OK : add_dirty(w, node, NULL, &known);
+    if (status != F2_OK) return status;
+    if (known->page) {
+        w->ops.release(w->ops.context, known->page);
+        known->page = NULL;
+        --w->pending[known->log];
+    }
+    if (known->block) ++known->version;
+    --w->nodes;
+    return count_block(w, node.ino, 0);
+}
+
+static int drop_data(F2_WRITER *w, uint32_t address, const F2_DIRTY *node, uint32_t slot)
+{
+    if (address != UINT32_MAX) {
+        int status = check_owned(w, address, node->nid, node->version, slot);
+        if (status == F2_OK) status = drop_block(w, address, 0);
+        if (status != F2_OK) return status;
+    }
+    return count_block(w, node->ino, 0);
 }
 
 static void seal_inode(const F2_VOLUME *v, uint8_t *p)
@@ -294,171 +415,336 @@ static void seal_inode(const F2_VOLUME *v, uint8_t *p)
     put32(p + 368, crc32(crc, p, v->block_size));
 }
 
-/* The way from the inode to the address of a page past its own slots. */
+/* The way to the address of a page. Step 0 is the inode, the others are
+ * the nodes below it. */
 typedef struct {
-    uint32_t root, offset[3], index[3];
-} F2_NODE_PATH;
+    uint32_t depth, found; /* The last step, and the last one that exists. */
+    uint32_t nid[4], offset[4], position[4]; /* Byte position of what leads on. */
+    uint32_t slot, address;
+    uint8_t version; /* Of the last node that exists. */
+} F2_PLACE;
 
-/* Returns the number of nodes on the way, or zero past the last page. */
-static uint32_t node_path(const F2_VOLUME *v, uint64_t page, F2_NODE_PATH *path)
+static int set_path(const F2_VOLUME *v, const F2_NODE *node, uint64_t page, F2_PLACE *at)
 {
-    uint32_t n = POINTERS(v);
+    uint32_t n = POINTERS(v), root;
     uint64_t wide = (uint64_t)n * n;
-    if (page < 2u * n) {
-        path->root = (uint32_t)(page / n);
-        path->offset[0] = 1 + path->root;
-        path->index[0] = (uint32_t)(page % n);
-        return 1;
-    }
-    page -= 2u * n;
-    if (page < 2u * wide) {
-        path->root = 2 + (uint32_t)(page / wide);
-        path->index[0] = (uint32_t)(page / n % n);
-        path->index[1] = (uint32_t)(page % n);
-        path->offset[0] = 3 + (path->root - 2) * (n + 1);
-        path->offset[1] = path->offset[0] + 1 + path->index[0];
-        return 2;
-    }
-    page -= 2u * wide;
-    if (page >= wide * n) return 0;
-    path->root = 4;
-    path->index[0] = (uint32_t)(page / wide);
-    path->index[1] = (uint32_t)(page / n % n);
-    path->index[2] = (uint32_t)(page % n);
-    path->offset[0] = 5 + 2 * n;
-    path->offset[1] = path->offset[0] + 1 + path->index[0] * (n + 1);
-    path->offset[2] = path->offset[1] + 1 + path->index[1];
-    return 3;
-}
-
-/* Find the node that holds the address of a page and make it writable.
- * Only that node changes: its parents refer to it by number. */
-static int change_leaf(F2_WRITER *w, const F2_NODE *node, uint64_t page, F2_DIRTY **leaf,
-                       uint32_t *slot, uint32_t *position)
-{
-    F2_VOLUME *v = w->v;
-    F2_NODE_PATH path = {0};
+    memset(at, 0, sizeof(*at));
+    at->nid[0] = node->ino;
     if (page < node->addresses) {
-        *slot = (uint32_t)page;
-        *position = node->data_start + 4 * *slot;
-        return change_node(w, node->ino, node->ino, 0, leaf);
+        at->slot = (uint32_t)page;
+        at->position[0] = node->data_start + 4 * at->slot;
+        return F2_OK;
     }
-    uint32_t depth = node_path(v, page - node->addresses, &path);
-    if (!depth) return F2_BAD;
-    const F2_DIRTY *inode = find_dirty(w, node->ino);
-    uint32_t nid = le32(inode->page + INODE_NIDS(v) + 4 * path.root);
-    for (uint32_t i = 0; nid && i + 1 < depth; ++i) {
-        int status;
-        const F2_DIRTY *parent = find_dirty(w, nid);
-        const uint8_t *p = parent ? parent->page : v->scratch[CP_FIRST_PAGE];
-        if (parent) {
-            status = parent->ino == node->ino && valid_footer(v, p, nid, node->ino, path.offset[i]) ? F2_OK : F2_BAD;
-        } else {
-            uint32_t address;
-            status = map_node(v, nid, node->ino, path.offset[i], CP_FIRST_PAGE, &address, NULL);
-        }
-        if (status != F2_OK) return status;
-        nid = le32(p + 4 * path.index[i]);
+    page -= node->addresses;
+    if (page < 2u * n) {
+        root = (uint32_t)(page / n);
+        at->depth = 1;
+        at->offset[1] = 1 + root;
+    } else if ((page -= 2u * n) < 2u * wide) {
+        root = 2 + (uint32_t)(page / wide);
+        at->depth = 2;
+        at->position[1] = (uint32_t)(page / n % n);
+        at->offset[1] = 3 + (root - 2) * (n + 1);
+        at->offset[2] = at->offset[1] + 1 + at->position[1];
+    } else if ((page -= 2u * wide) < wide * n) {
+        root = 4;
+        at->depth = 3;
+        at->position[1] = (uint32_t)(page / wide);
+        at->position[2] = (uint32_t)(page / n % n);
+        at->offset[1] = 5 + 2 * n;
+        at->offset[2] = at->offset[1] + 1 + at->position[1] * (n + 1);
+        at->offset[3] = at->offset[2] + 1 + at->position[2];
+    } else {
+        return F2_BAD;
     }
-    if (!nid) return F2_UNSUPPORTED; /* The gap has no node yet. */
-    *slot = path.index[depth - 1];
-    *position = 4 * *slot;
-    return change_node(w, nid, node->ino, path.offset[depth - 1], leaf);
+    at->slot = (uint32_t)(page % n);
+    at->position[0] = INODE_NIDS(v) + 4 * root;
+    at->position[1] *= 4;
+    at->position[2] *= 4;
+    at->position[at->depth] = 4 * at->slot;
+    return F2_OK;
 }
 
-/* Replace part of one block. The old one stays as it is on the disk. */
-static int replace_block(F2_WRITER *w, const F2_NODE *node, uint64_t page, uint32_t within,
-                         const uint8_t *data, uint32_t bytes)
+static int find_page(F2_WRITER *w, const F2_NODE *node, uint64_t page, F2_PLACE *at)
+{
+    static const unsigned slots[] = { INODE_PAGE, NODE_PAGE, CP_FIRST_PAGE, CP_SECOND_PAGE };
+    int status = set_path(w->v, node, page, at);
+    for (uint32_t i = 0; status == F2_OK; ++i) {
+        F2_DIRTY step;
+        status = look_node(w, at->nid[i], node->ino, at->offset[i], slots[i], &step);
+        if (status != F2_OK) break;
+        at->found = i;
+        at->version = step.version;
+        uint32_t next = le32(step.page + at->position[i]);
+        if (i == at->depth) at->address = next;
+        if (i == at->depth || !next) break;
+        at->nid[i + 1] = next;
+    }
+    return status;
+}
+
+static int is_written(uint32_t address)
+{
+    return address && address != UINT32_MAX;
+}
+
+/* What the page holds now. Anything past the end of the file is not part
+ * of it, whatever the block has there. */
+static int read_page(F2_WRITER *w, const F2_NODE *node, uint64_t page, uint32_t address)
+{
+    uint32_t size = w->v->block_size;
+    memset(w->block, 0, size);
+    if (!is_written(address) || page * size >= node->size) return F2_OK;
+    int status = read_fs_block(w->v, address, w->block);
+    uint64_t left = node->size - page * size;
+    if (left < size) memset(w->block + left, 0, (size_t)(size - left));
+    return status;
+}
+
+/* Replace part of one page. The old block stays as it is on the disk. */
+static int replace_page(F2_WRITER *w, const F2_NODE *node, uint64_t page, uint32_t within,
+                        const uint8_t *data, uint32_t bytes)
 {
     F2_VOLUME *v = w->v;
+    F2_PLACE at;
     F2_DIRTY *leaf;
-    uint32_t slot, position, address;
-    int status = change_leaf(w, node, page, &leaf, &slot, &position);
+    int status = check_room(w);
     if (status != F2_OK) return status;
-    uint32_t old = le32(leaf->page + position);
-    int written = old && old != UINT32_MAX;
-    if (written) {
-        status = check_owned(w, old, leaf, slot);
-        if (status != F2_OK) return status;
-    }
-    if (!old) {
-        /* A new block also counts against the volume and the owner. */
+    status = find_page(w, node, page, &at);
+    if (status == F2_OK && is_written(at.address))
+        status = check_owned(w, at.address, at.nid[at.depth], at.version, at.slot);
+    if (status != F2_OK) return status;
+    if (!at.address) {
         if (v->features & FEATURE_QUOTA) return F2_UNSUPPORTED;
-        if (w->blocks >= le64(w->pack + 8)) return F2_FULL;
+        if (w->blocks + at.depth - at.found >= le64(w->pack + 8)) return F2_FULL;
     }
-    status = check_room(w, WARM_DATA, 1);
+
+    status = change_node(w, at.nid[at.found], node->ino, at.offset[at.found], &leaf);
+    for (uint32_t i = at.found; status == F2_OK && i < at.depth; ++i) {
+        uint8_t *parent = leaf->page;
+        status = new_node(w, node->ino, at.offset[i + 1], &leaf);
+        if (status == F2_OK) put32(parent + at.position[i], leaf->nid);
+    }
     if (status != F2_OK) return status;
-    status = take_block(w, WARM_DATA, leaf->nid, leaf->version, slot, &address);
-    if (status != F2_OK) return status;
-    /* Taking a block can use the transfer buffer for a summary. */
     if (bytes != v->block_size) {
-        memset(w->block, 0, v->block_size);
-        status = written ? read_fs_block(v, old, w->block) : F2_OK;
+        status = read_page(w, node, page, at.address);
         if (status != F2_OK) return status;
         memcpy(w->block + within, data, bytes);
         data = w->block;
     }
-    status = write_fs_block(w, address, data);
-    if (status == F2_OK && written) status = drop_block(w, old, 0);
+    uint32_t address;
+    status = take_block(w, WARM_DATA, leaf->nid, leaf->version, at.slot, &address);
+    if (status == F2_OK) status = write_fs_block(w, address, data);
+    if (status == F2_OK && is_written(at.address)) status = drop_block(w, at.address, 0);
+    if (status == F2_OK && !at.address) status = count_block(w, node->ino, 1);
     if (status != F2_OK) return status;
-    put32(leaf->page + position, address);
-    uint8_t *inode = find_dirty(w, node->ino)->page;
-    memset(inode + INODE_EXTENT, 0, 12);
-    if (!old) {
-        put64(inode + 24, le64(inode + 24) + 1);
-        ++w->blocks;
-    }
+    put32(leaf->page + at.position[at.depth], address);
+    memset(find_dirty(w, node->ino)->page + INODE_EXTENT, 0, 12);
     return F2_OK;
 }
 
-static int overwrite(F2_WRITER *w, uint32_t ino, uint64_t offset, const uint8_t *data,
-                     uint32_t length, const F2_TIME *now, uint32_t *done)
+/* Give back the pages of a subtree from the given one on. If that is its
+ * first one, the node goes as well. Level 0 holds the addresses of data. */
+static int cut_node(F2_WRITER *w, uint32_t ino, uint32_t nid, uint32_t offset, uint32_t level, uint64_t first)
+{
+    static const unsigned slots[] = { NODE_PAGE, CP_FIRST_PAGE, CP_SECOND_PAGE };
+    uint32_t n = POINTERS(w->v);
+    uint64_t width = level == 0 ? 1 : level == 1 ? n : (uint64_t)n * n;
+    F2_DIRTY node, *changed;
+    int status = look_node(w, nid, ino, offset, slots[level], &node);
+    for (uint32_t i = (uint32_t)(first / width); status == F2_OK && i < n; ++i) {
+        uint32_t child = le32(node.page + 4 * i);
+        uint64_t rest = i == first / width ? first % width : 0;
+        if (!child) continue;
+        status = level ? cut_node(w, ino, child, offset + 1 + i * (level == 2 ? n + 1 : 1), level - 1, rest) :
+            drop_data(w, child, &node, i);
+        if (status != F2_OK || !first || rest) continue;
+        status = change_node(w, nid, ino, offset, &changed);
+        if (status != F2_OK) break;
+        node.page = changed->page;
+        put32(node.page + 4 * i, 0);
+    }
+    return status == F2_OK && !first ? drop_node(w, node) : status;
+}
+
+/* Everything from node->size on reads as zero afterwards and has no block.
+ * F2_FULL leaves the file as it was. */
+static int trim(F2_WRITER *w, const F2_NODE *node)
+{
+    F2_VOLUME *v = w->v;
+    uint32_t n = POINTERS(v), rest = (uint32_t)(node->size % v->block_size);
+    uint64_t first = node->size / v->block_size;
+    int status = F2_OK;
+    if (v->features & FEATURE_QUOTA) return F2_UNSUPPORTED;
+    if (rest) {
+        F2_PLACE at;
+        status = find_page(w, node, first, &at);
+        if (status == F2_OK && is_written(at.address)) {
+            status = read_fs_block(v, at.address, w->block);
+            while (status == F2_OK && rest < v->block_size && !w->block[rest]) ++rest;
+            if (status == F2_OK && rest < v->block_size)
+                status = replace_page(w, node, first, 0, w->block, 0);
+        }
+        ++first;
+    }
+
+    uint8_t *page = find_dirty(w, node->ino)->page;
+    F2_DIRTY inode = *find_dirty(w, node->ino);
+    for (uint64_t i = first; status == F2_OK && i < node->addresses; ++i) {
+        uint8_t *p = page + node->data_start + 4 * i;
+        if (!le32(p)) continue;
+        status = drop_data(w, le32(p), &inode, (uint32_t)i);
+        put32(p, 0);
+    }
+    uint64_t start = node->addresses, width = n;
+    uint32_t offset = 1;
+    for (uint32_t root = 0; status == F2_OK && root < 5; ++root) {
+        uint8_t *p = page + INODE_NIDS(v) + 4 * root;
+        uint32_t level = root / 2;
+        if (level && !(root % 2)) width *= n;
+        if (le32(p) && first < start + width) {
+            uint64_t kept = first > start ? first - start : 0;
+            status = cut_node(w, node->ino, le32(p), offset, level, kept);
+            if (!kept) put32(p, 0);
+        }
+        start += width;
+        offset += level ? n + 1 : 1;
+    }
+    memset(page + INODE_EXTENT, 0, 12);
+    return status;
+}
+
+/* Linux does not open larger files, whatever the inode has room for. */
+static uint64_t largest_size(const F2_VOLUME *v)
+{
+    uint64_t bytes = external_slots(v, POINTERS(v)) * v->block_size;
+    return bytes < UINT64_C(1) << 44 ? bytes : UINT64_C(1) << 44;
+}
+
+/* Read the inode in its current state and make it writable. */
+static int open_file(F2_WRITER *w, uint32_t ino, F2_NODE *node, uint8_t **page)
+{
+    F2_DIRTY inode, *changed;
+    int status = look_node(w, ino, ino, 0, INODE_PAGE, &inode);
+    if (status == F2_OK) status = parse_inode(w->v, ino, inode.block, inode.page, 0, node);
+    if (status != F2_OK) return status;
+    if (node->kind != F2_FILE || node->unsupported || node->verity || node->cluster_pages ||
+        (inode.page[3] & INODE_PINNED) || (le32(inode.page + 80) & INODE_FIXED))
+        return F2_UNSUPPORTED;
+    status = check_room(w);
+    if (status != F2_OK) return status;
+    status = change_node(w, ino, ino, 0, &changed);
+    if (status == F2_OK) *page = changed->page;
+    return status;
+}
+
+static uint32_t inline_capacity(const F2_NODE *node)
+{
+    return node->addresses * 4;
+}
+
+/* Move the contents from the inode to a block of their own. */
+static int leave_inode(F2_WRITER *w, F2_NODE *node, uint8_t *p)
+{
+    F2_VOLUME *v = w->v;
+    uint32_t bytes = (uint32_t)node->size;
+    if (v->features & FEATURE_QUOTA) return F2_UNSUPPORTED;
+    if (w->blocks >= le64(w->pack + 8)) return F2_FULL;
+    /* Once the contents are out of the inode, the block has to work out. */
+    int status = check_room(w);
+    if (status != F2_OK) return status;
+    memcpy(w->spare, p + node->data_start, bytes);
+    /* The addresses start one word earlier than inline contents. */
+    memset(p + node->data_start - 4, 0, 4 + (size_t)inline_capacity(node));
+    p[3] = (uint8_t)(p[3] & ~(INODE_INLINE_DATA | INODE_DATA_EXIST));
+    seal_inode(v, p);
+    status = parse_inode(v, node->ino, node->block, p, 0, node);
+    return status == F2_OK && bytes ? replace_page(w, node, 0, 0, w->spare, bytes) : status;
+}
+
+static void finish_inode(const F2_VOLUME *v, uint8_t *p, uint64_t size, const F2_TIME *now)
+{
+    put64(p + 16, size);
+    put64(p + 40, (uint64_t)now->seconds);
+    put64(p + 48, (uint64_t)now->seconds);
+    put32(p + 60, now->nanoseconds);
+    put32(p + 64, now->nanoseconds);
+    seal_inode(v, p);
+}
+
+static int write_file(F2_WRITER *w, uint32_t ino, uint64_t offset, const uint8_t *data,
+                      uint32_t length, const F2_TIME *now, uint32_t *done)
 {
     F2_VOLUME *v = w->v;
     F2_NODE node;
-    F2_DIRTY *inode = find_dirty(w, ino);
-    const uint8_t *p = inode ? inode->page : v->scratch[INODE_PAGE];
-    int status = inode ? parse_inode(v, ino, inode->block, p, 0, &node) : f2_inode(v, ino, &node);
+    uint8_t *p;
+    int status = open_file(w, ino, &node, &p);
     if (status != F2_OK) return status;
-    if (node.kind != F2_FILE || node.unsupported || node.verity || node.cluster_pages ||
-        (p[3] & INODE_PINNED) || (le32(p + 80) & INODE_FIXED) ||
-        offset > node.size || length > node.size - offset)
-        return F2_UNSUPPORTED;
-    status = change_node(w, ino, ino, 0, &inode);
-    if (status != F2_OK) return status;
-    if (node.inline_data) {
-        /* The size check in parse_inode keeps this inside the data area. */
-        memcpy(inode->page + node.data_start + offset, data, length);
-        inode->page[3] |= INODE_DATA_EXIST;
+    if (offset > largest_size(v) || length > largest_size(v) - offset) return F2_UNSUPPORTED;
+    if (node.inline_data && offset + length > inline_capacity(&node)) status = leave_inode(w, &node, p);
+    if (status == F2_OK && node.inline_data) {
+        uint8_t *contents = p + node.data_start;
+        if (offset > node.size) memset(contents + node.size, 0, (size_t)(offset - node.size));
+        memcpy(contents + offset, data, length);
+        p[3] |= INODE_DATA_EXIST;
         *done = length;
+    } else if (status == F2_OK && offset > node.size) {
+        status = trim(w, &node);
     }
     while (status == F2_OK && *done < length) {
         uint32_t within = (uint32_t)((offset + *done) % v->block_size);
         uint32_t bytes = v->block_size - within;
         if (bytes > length - *done) bytes = length - *done;
-        status = replace_block(w, &node, (offset + *done) / v->block_size, within, data + *done, bytes);
+        status = replace_page(w, &node, (offset + *done) / v->block_size, within, data + *done, bytes);
         if (status == F2_OK) *done += bytes;
     }
-    inode = find_dirty(w, ino);
-    if (*done) {
-        put64(inode->page + 40, (uint64_t)now->seconds);
-        put64(inode->page + 48, (uint64_t)now->seconds);
-        put32(inode->page + 60, now->nanoseconds);
-        put32(inode->page + 64, now->nanoseconds);
-    }
-    seal_inode(v, inode->page);
+    if (*done) finish_inode(v, p, offset + *done > node.size ? offset + *done : node.size, now);
+    else seal_inode(v, p);
     return status;
 }
 
-int f2_overwrite(F2_WRITER *w, uint32_t ino, uint64_t offset, const uint8_t *data,
-                 uint32_t length, const F2_TIME *now, uint32_t *done)
+static int resize_file(F2_WRITER *w, uint32_t ino, uint64_t size, const F2_TIME *now)
+{
+    F2_VOLUME *v = w->v;
+    F2_NODE node;
+    uint8_t *p;
+    int status = open_file(w, ino, &node, &p);
+    if (status != F2_OK) return status;
+    if (size > largest_size(v)) return F2_UNSUPPORTED;
+    if (node.inline_data && size > inline_capacity(&node)) status = leave_inode(w, &node, p);
+    if (size < node.size) node.size = size;
+    if (status == F2_OK && node.inline_data) {
+        memset(p + node.data_start + node.size, 0, (size_t)(inline_capacity(&node) - node.size));
+        if (!size) p[3] = (uint8_t)(p[3] & ~INODE_DATA_EXIST);
+    } else if (status == F2_OK) {
+        status = trim(w, &node);
+    }
+    if (status == F2_OK) finish_inode(v, p, size, now);
+    else seal_inode(v, p);
+    return status;
+}
+
+static int finish_request(F2_WRITER *w, int status)
+{
+    w->failed = status != F2_OK && status != F2_FULL && status != F2_UNSUPPORTED;
+    return status;
+}
+
+int f2_write(F2_WRITER *w, uint32_t ino, uint64_t offset, const uint8_t *data,
+             uint32_t length, const F2_TIME *now, uint32_t *done)
 {
     *done = 0;
     if (w->failed) return F2_IO;
-    if (!length) return F2_OK;
-    int status = overwrite(w, ino, offset, data, length, now, done);
-    w->failed = status != F2_OK && status != F2_FULL && status != F2_UNSUPPORTED;
-    return status;
+    w->keep = w->reserved;
+    return length ? finish_request(w, write_file(w, ino, offset, data, length, now, done)) : F2_OK;
+}
+
+int f2_resize(F2_WRITER *w, uint32_t ino, uint64_t size, const F2_TIME *now)
+{
+    if (w->failed) return F2_IO;
+    /* Without cleaning, a full volume gets space back only this way. */
+    w->keep = w->reserved / 2;
+    return finish_request(w, resize_file(w, ino, size, now));
 }
 
 /* Returns the copy that the new checkpoint selects. */
@@ -474,24 +760,27 @@ static int write_nodes(F2_WRITER *w, F2_NAT_UPDATE *updates, uint32_t *count)
     F2_VOLUME *v = w->v;
     for (uint32_t i = 0; i < w->dirty_count; ++i) {
         F2_DIRTY *node = &w->dirty[i];
-        uint8_t *footer = node->page + NODE_FOOTER(v);
-        uint32_t flags = le32(footer + 8) & ~FOOTER_MARKS;
-        uint32_t address;
-        int status = take_block(w, node->log, node->nid, 0, 0, &address);
-        if (status == F2_OK) status = drop_block(w, node->block, 1);
+        uint32_t address = 0;
+        int status = node->page ? take_block(w, node->log, node->nid, 0, 0, &address) : F2_OK;
+        if (status == F2_OK && node->block) status = drop_block(w, node->block, 1);
         if (status != F2_OK) return status;
-        /* No checkpoint has version zero. After a crash these nodes must
-         * not look like a log that can be rolled forward. */
-        put32(footer + 8, flags);
-        put64(footer + 12, 0);
-        put32(footer + 20, address + 1);
-        if (node->nid == node->ino) seal_inode(v, node->page);
-        status = write_fs_block(w, address, node->page);
-        if (status != F2_OK) return status;
+        if (node->page) {
+            /* No checkpoint has version zero. After a crash these nodes must
+             * not look like a log that can be rolled forward. */
+            uint8_t *footer = node->page + NODE_FOOTER(v);
+            put32(footer + 8, le32(footer + 8) & ~FOOTER_MARKS);
+            put64(footer + 12, 0);
+            put32(footer + 20, address + 1);
+            if (node->nid == node->ino) seal_inode(v, node->page);
+            status = write_fs_block(w, address, node->page);
+            if (status != F2_OK) return status;
+        } else if (!node->block) {
+            continue; /* Came and went since the last commit. */
+        }
 
         uint32_t j = 0;
-        while (j < *count && updates[j].nid != node->nid) ++j;
-        if (j == *count) ++*count;
+        while (j < v->journal_count && updates[j].nid != node->nid) ++j;
+        if (j == v->journal_count) j = (*count)++;
         updates[j].nid = node->nid;
         updates[j].ino = node->ino;
         updates[j].block = address;
@@ -564,6 +853,8 @@ static int write_pack(F2_WRITER *w)
         unused += !segment_blocks(w, i) && !log_of_segment(w, i);
     put64(head, le64(head) + 1);
     put64(head + 16, w->blocks);
+    put32(head + CP_NODES, w->nodes);
+    put32(head + CP_NEXT_NID, w->next_nid);
     put32(head + CP_FREE_SEGMENTS, unused);
     for (unsigned i = 0; i < DATA_SUMMARIES; ++i) {
         const F2_LOG *data = &w->log[i], *node = &w->log[DATA_SUMMARIES + i];
@@ -711,9 +1002,11 @@ static int load_volume(F2_WRITER *w)
     for (uint32_t i = 0; i < v->sit_journal_count; ++i)
         w->state[v->sit_journal[i].segment] = SEGMENT_DIRTY;
     w->blocks = le64(w->pack + 16);
+    w->nodes = le32(w->pack + CP_NODES);
+    w->next_nid = le32(w->pack + CP_NEXT_NID);
     w->reserved = le32(w->pack + CP_RESERVED_SEGMENTS);
     /* Reserved blocks have no address yet, so data may be below the total. */
-    if (used[1] != le32(w->pack + CP_NODES) || used[0] + used[1] > w->blocks) return F2_BAD;
+    if (used[1] != w->nodes || used[0] + used[1] > w->blocks) return F2_BAD;
     status = load_logs(w);
     if (status != F2_OK) return status;
     w->cursor = w->log[WARM_DATA].segment;
@@ -742,14 +1035,15 @@ int f2_writer_open(F2_VOLUME *v, const F2_WRITE_OPS *ops, F2_WRITER **writer)
     w->ops = *ops;
     uint32_t segments = main_segments(v);
     uint64_t pack = (uint64_t)(1 + v->payload) * v->block_size;
-    uint64_t bytes = pack + (uint64_t)(LOGS + 1) * v->block_size + (uint64_t)segments * (SIT_RECORD_SIZE + 1);
+    uint64_t bytes = pack + (uint64_t)(LOGS + 2) * v->block_size + (uint64_t)segments * (SIT_RECORD_SIZE + 1);
     int status = F2_NO_MEMORY;
     if (bytes <= UINT32_MAX) w->pack = ops->allocate(ops->context, (uint32_t)bytes);
     if (w->pack) {
         memset(w->pack, 0, (size_t)bytes);
         w->block = w->pack + pack;
-        for (unsigned i = 0; i < LOGS; ++i) w->log[i].summary = w->block + (i + 1) * v->block_size;
-        w->sit = w->block + (LOGS + 1) * v->block_size;
+        w->spare = w->block + v->block_size;
+        for (unsigned i = 0; i < LOGS; ++i) w->log[i].summary = w->spare + (i + 1) * v->block_size;
+        w->sit = w->spare + (LOGS + 1) * v->block_size;
         w->state = w->sit + (size_t)segments * SIT_RECORD_SIZE;
         status = load_volume(w);
     }

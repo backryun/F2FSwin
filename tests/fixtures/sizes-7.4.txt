@@ -1,0 +1,44 @@
+SPDX-License-Identifier: GPL-3.0-only
+
+Files of many sizes from Linux 7.4
+
+Two clean images for the write engine, with 512 blocks per segment, feature
+mask 0x968 and no checkpoint payload.
+
+Block size   Image size   Kernel          Label
+4096         128 MiB      7.4.0 x86_64    SIZES-4096
+16384        256 MiB      7.4.0 arm64     SIZES-16384
+
+File           Contents
+deep.bin       ten blocks: two in the inode, one in each direct node and six
+               below the indirect ones, the last at block 1,000,000,000
+reserved.bin   preallocated with fallocate, blocks 100 to 103 written
+dense.bin      40 blocks and three bytes
+over.txt       one byte more than fits into the inode
+full.txt       as much as fits: 3452 or 15740 bytes
+inline.txt     26 bytes
+empty.txt      nothing
+
+Every block holds its own number, see update() in make_orphan_fixture.py.
+Linux compared all of them after a second boot, with the image read-only.
+
+SHA-256 of the uncompressed images
+
+6c74df008d301c92d1c995d8b317bb7f5738ae232d2209f16cc7b2717a0f3aaa  sizes-4096-7.4.img
+60ffa41bfcfb037f282fb29f0c0f4851e9cd8e7011d8af5f6bbbec82019afe54  sizes-16384-7.4.img
+
+Reproduction
+
+Use the Linux 7.4 kernels and runtimes of linux-7.4.txt and f2fs-tools
+1.17.0. Run from the repository root with a new work directory for each
+image. The size s is 128M for b=4096 and 256M for b=16384.
+
+  truncate -s "$s" "base-$b.img"
+  mkfs.f2fs -f -t 0 -b "$b" -l "SIZES-$b" \
+    -O extra_attr,inode_checksum,sb_checksum,inode_crtime,flexible_inline_xattr \
+    "base-$b.img"
+  uv run --no-sync -- python -I native/tests/make_size_fixture.py \
+    --base "base-$b.img" --qemu "$qemu_system" --share "$qemu_share" \
+    --runtime "$runtime" --work "work-$b"
+
+UUIDs and timestamps vary. The hashes above identify the checked-in images.

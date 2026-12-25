@@ -291,8 +291,8 @@ support and works on image files only. `Build.ps1` does not compile it.
 The core tests build it in place of `f2core.c`, whose private helpers it
 includes.
 
-`f2_overwrite` replaces bytes within the current size of a regular file.
-`f2_commit` makes all changes since the last commit durable at once:
+`f2_write` writes to a regular file and lets it grow. `f2_resize` sets its
+size. `f2_commit` makes all changes since the last commit durable at once:
 
 1. Data goes to free blocks as it arrives. Changed nodes stay in memory
    and are written once, at the commit.
@@ -310,20 +310,33 @@ Logs only append. If Linux left one in slack reuse mode, the engine moves
 on to a free segment. There is no cleaning: once the free segments fall to
 the reserve in the checkpoint, writing ends with `F2_FULL`, even if `df`
 still shows space. The commit always keeps the segments it needs.
+`f2_resize` may use half of the reserve, because on a full volume only
+shrinking files gives space back.
+
+Contents stay in the inode as long as they fit, like in Linux. After that
+they get a block and never return. A gap in front of new data takes no
+space. When a file grows across a gap, bytes and blocks that are left past
+its old end are cleared or freed first. That includes preallocated blocks.
+A freed node number is taken again only after the commit, with a higher
+version. Files can grow to 16 TiB, or 3.94 TiB with 4 KiB blocks.
 
 The engine refuses volumes that need recovery, `ro` images and sections of
 more than one segment. It does not write to compressed, encrypted,
-verity, pinned, immutable or append-only files. Filling a hole works if its
-address node exists and the volume has no quota files. Growing, creating
-and deleting files are not implemented.
+verity, pinned, immutable or append-only files. On a volume with quota files
+it only replaces blocks that exist, because it does not update the quota.
+Creating and deleting files are not implemented.
 
 The [write tests](tests/test_write.py) compare the files with a separate
-model after each commit and recount the SIT. They stop the recorded writes at
-many points, drop some of the unflushed blocks, tear the last block
-within its sectors and fail each write in turn. No write may touch a
-block that the last checkpoint uses. The results were also checked with
-`fsck.f2fs` 1.17.0 and mounted read-write by Linux 7.4, on fresh volumes and
-on fragmented, nearly full ones.
+model after each commit. They also follow every address in the volume and
+compare the result with the NAT, SIT, SSA and all counters. They stop the
+recorded writes at many points, drop some of the unflushed blocks, tear the
+last block within its sectors and fail each read, write and flush in turn. No
+write may touch a block that the last checkpoint uses. Two
+[images from Linux 7.4](../tests/fixtures/sizes-7.4.txt) have files with
+preallocated blocks and with every kind of address node. The results were
+also checked with `fsck.f2fs` 1.17.0. Linux 7.4 mounted them read-write, read
+all files and changed them again, on fresh volumes and on fragmented, nearly
+full ones.
 
 ## Read-only images
 
