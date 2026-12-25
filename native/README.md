@@ -306,13 +306,19 @@ of Linux, and other attributes are dropped. New files belong to the owner
 of their folder and get the mode 0644, folders 0755. Windows permissions do
 not exist here: every user of the PC can change every file.
 
-Data goes to free blocks at once, but it only counts from the next
-checkpoint. After a crash or a power failure, the volume is as it was at the
-last one. The driver writes a checkpoint five seconds after a change, when a
-program flushes a file, before the volume is locked or safely removed, and
-at shutdown. With `FILE_FLAG_WRITE_THROUGH`, each request gets its own. If a
-write to the disk fails, the driver goes back to the last checkpoint and
-accepts no more changes until the next mount.
+Data goes to free blocks and only counts from the next checkpoint. After a
+crash or a power failure, the volume is as it was at the last one. The
+driver writes a checkpoint five seconds after a change, when a program
+flushes a file, before the volume is locked or safely removed, and at
+shutdown. With `FILE_FLAG_WRITE_THROUGH`, each request gets its own.
+
+Since the blocks only have to be on the disk by then, [the driver](pending.c)
+collects adjacent ones in up to 2 MiB of memory and writes 1 MiB at a time.
+There are two such runs, because names and contents go to different logs.
+Reads take waiting blocks from there. A write that fails may therefore
+belong to a request that succeeded before. The driver then goes back to the
+last checkpoint and accepts no more changes until the next mount, and
+flushing a file fails.
 
 These limits remain:
 
@@ -333,7 +339,8 @@ These limits remain:
 
 All changes happen under the volume lock. The driver first waits for the
 [private readers](#parallel-reads), which work without that lock, and they
-copy the state of the volume again before their next read. Afterwards it
+copy the state of the volume again before their next read. They only see the
+disk, so waiting blocks are written before one of them starts. Afterwards it
 drops what it remembered about names, folders and small files. The raw block
 cache is updated in place.
 

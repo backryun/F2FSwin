@@ -2708,6 +2708,108 @@ static void KnownNames(void)
     puts("PASS known names, case, replacement of the oldest, low memory and repeated paths.");
 }
 
+/* The disk behind the write buffer, and what the volume should show. Each
+ * block repeats one number. */
+#define PLATTER 1200u
+static ULONG64 platter[PLATTER][F2_BLOCK / sizeof(ULONG64)], page[F2_WRITE_BLOCKS][F2_BLOCK / sizeof(ULONG64)];
+static ULONG64 truth[PLATTER];
+static ULONG sentRuns, sentBlocks;
+static NTSTATUS sendStatus;
+
+NTSTATUS F2WriteDevice(F2_VCB *v, uint64_t block, uint32_t count, PVOID data)
+{
+    Check(v == &volume && count && count <= F2_WRITE_BLOCKS && block < PLATTER && count <= PLATTER - block);
+    if (!NT_SUCCESS(sendStatus)) return sendStatus;
+    memcpy(platter[block], data, (size_t)count * F2_BLOCK);
+    ++sentRuns;
+    sentBlocks += count;
+    return STATUS_SUCCESS;
+}
+
+static int Queue(ULONG block, ULONG count, ULONG64 value)
+{
+    for (ULONG i = 0; i < count; ++i)
+        for (ULONG j = 0; j < F2_BLOCK / sizeof(ULONG64); ++j) page[i][j] = value + i;
+    int code = F2QueueWrites(&volume, block, count, (const uint8_t *)page);
+    for (ULONG i = 0; code == F2_OK && i < count; ++i) truth[block + i] = value + i;
+    return code;
+}
+
+/* As F2ReadDevice does it. */
+static void Shows(ULONG block, ULONG count)
+{
+    memset(page, 0xEE, sizeof(page));
+    if (!F2PatchBlocks(&volume, block, count, (uint8_t *)page)) {
+        memcpy(page, platter[block], (size_t)count * F2_BLOCK);
+        (void)F2PatchBlocks(&volume, block, count, (uint8_t *)page);
+    }
+    for (ULONG i = 0; i < count; ++i)
+        for (ULONG j = 0; j < F2_BLOCK / sizeof(ULONG64); ++j) Check(page[i][j] == truth[block + i]);
+    Check(count == F2_WRITE_BLOCKS || page[count][0] == 0xEEEEEEEEEEEEEEEE);
+}
+
+static void PendingWrites(void)
+{
+    volume.Out.Data = malloc(F2_WRITE_RUNS * F2_WRITE_BLOCKS * F2_BLOCK);
+    Check(volume.Out.Data);
+    /* One block at a time, but whole runs reach the disk. */
+    for (ULONG i = 0; i < 1024; ++i) Check(Queue(i, 1, 1 + i) == F2_OK);
+    Check(sentRuns == 3 && sentBlocks == 768);
+    Shows(700, 200);
+    Shows(1000, 200);
+    Check(F2SendWrites(&volume) == F2_OK && sentRuns == 4 && sentBlocks == 1024);
+    Check(!F2PatchBlocks(&volume, 1000, 1, (uint8_t *)page) && F2SendWrites(&volume) == F2_OK && sentRuns == 4);
+    /* A folder block that changes with every new file does not break the
+     * run of their contents. */
+    for (ULONG i = 0; i < 250; ++i) Check(Queue(1100, 1, 5000 + i) == F2_OK && Queue(2 * i, 2, 7000 + 2 * i) == F2_OK);
+    Check(sentRuns == 5);
+    Shows(400, 200);
+    Shows(1100, 1);
+    Check(F2SendWrites(&volume) == F2_OK && sentRuns == 7 && platter[1100][0] == 5249);
+
+    /* Without memory nothing is lost. A disk error stops all writes, and
+     * the blocks stay until the engine gives up. */
+    sendStatus = STATUS_INSUFFICIENT_RESOURCES;
+    Check(Queue(600, 3, 9000) == F2_OK && F2SendWrites(&volume) == F2_NO_MEMORY && !volume.Out.Failed);
+    Shows(590, 20);
+    sendStatus = STATUS_SUCCESS;
+    Check(F2SendWrites(&volume) == F2_OK && platter[602][0] == 9002);
+    Check(Queue(700, 3, 9100) == F2_OK);
+    sendStatus = STATUS_DEVICE_DATA_ERROR;
+    Check(F2SendWrites(&volume) == F2_IO && volume.Out.Failed && Queue(703, 1, 1) == F2_IO);
+    Shows(690, 20);
+    sendStatus = STATUS_SUCCESS;
+    Check(F2SendWrites(&volume) == F2_IO && platter[700][0] != 9100);
+    F2DropWrites(&volume);
+    Check(!F2PatchBlocks(&volume, 700, 1, (uint8_t *)page));
+    for (ULONG i = 0; i < 3; ++i) truth[700 + i] = platter[700 + i][0];
+    volume.Out.Failed = FALSE;
+
+    /* Several logs, rewritten blocks and reads of any range in any order. */
+    ULONG logs[3] = {0, 400, 800}, seed = 1;
+    for (ULONG i = 0; i < 60000; ++i) {
+        ULONG kind = RtlRandomEx(&seed) % 16, log = RtlRandomEx(&seed) % 3, count = 1 + RtlRandomEx(&seed) % (kind == 0 ? 60 : 4);
+        if (kind < 10) {
+            if (logs[log] + count > PLATTER) logs[log] = 0;
+            Check(Queue(logs[log], count, 100000 + 100ull * i) == F2_OK);
+            logs[log] += count;
+        } else if (kind < 13) {
+            ULONG block = logs[log] > 300 ? logs[log] - 1 - RtlRandomEx(&seed) % 300 : 0;
+            Check(Queue(block, min(count, PLATTER - block), 100000 + 100ull * i) == F2_OK);
+        } else if (kind < 15) {
+            count = 1 + RtlRandomEx(&seed) % F2_WRITE_BLOCKS;
+            Shows(RtlRandomEx(&seed) % (PLATTER - count + 1), count);
+        } else if (RtlRandomEx(&seed) % 20 == 0) {
+            Check(F2SendWrites(&volume) == F2_OK);
+            for (ULONG j = 0; j < PLATTER; ++j) Check(platter[j][0] == truth[j] && platter[j][F2_BLOCK / sizeof(ULONG64) - 1] == truth[j]);
+        }
+    }
+    F2DropWrites(&volume);
+    free(volume.Out.Data);
+    volume.Out.Data = NULL;
+    puts("PASS waiting writes: full runs, two logs, rewritten blocks, reads across them, low memory and disk errors.");
+}
+
 int main(void)
 {
     static F2_SCRATCH scratch;
@@ -2727,6 +2829,7 @@ int main(void)
     CachedBlocks();
     SmallFiles();
     KnownNames();
+    PendingWrites();
     puts("PASS  WDK query object and NTDLL string routines. UTF-8, name filtering, directory flags, case, pagination, boundary lengths, SEH and file/volume attributes.");
     return 0;
 }

@@ -103,28 +103,12 @@ static BOOLEAN IsAllowed(const uint8_t *uuid)
         *(PULONG)data.Value.Data == 1;
 }
 
-/* Collect adjacent blocks for one request. The buffer is empty whenever Gate
- * is free, and before the volume reads anything from the disk. */
-int F2SendWrites(F2_VCB *v)
-{
-    if (!v->Out.Count) return v->Out.Failed ? F2_IO : F2_OK;
-    ULONG count = v->Out.Count;
-    v->Out.Count = 0;
-    if (!v->Out.Failed && !NT_SUCCESS(F2WriteDevice(v, v->Out.First, count, v->Out.Data))) v->Out.Failed = TRUE;
-    return v->Out.Failed ? F2_IO : F2_OK;
-}
-
 static int WriteBlocks(void *context, uint64_t block, uint32_t count, const uint8_t *data)
 {
     F2_VCB *v = context;
-    for (uint32_t i = 0; i < count; ++i, ++block, data += F2_BLOCK) {
-        if (v->Out.Count && (v->Out.Count == F2_WRITE_BLOCKS || block != v->Out.First + v->Out.Count) &&
-            F2SendWrites(v) != F2_OK) return F2_IO;
-        if (!v->Out.Count) v->Out.First = block;
-        RtlCopyMemory(v->Out.Data + v->Out.Count++ * F2_BLOCK, data, F2_BLOCK);
-        F2UpdateBlock(v, block, data);
-    }
-    return v->Out.Failed ? F2_IO : F2_OK;
+    if (F2QueueWrites(v, block, count, data) != F2_OK) return F2_IO;
+    for (uint32_t i = 0; i < count; ++i) F2UpdateBlock(v, block + i, data + i * F2_BLOCK);
+    return F2_OK;
 }
 
 static int Flush(void *context)
@@ -182,7 +166,7 @@ VOID F2AttachWriter(PDEVICE_OBJECT device)
     F2_VCB *v = device->DeviceExtension;
     if (!Ready || !IsAllowed(v->Fs.uuid) || !v->Fs.read_blocks || !F2IsDiskWritable(v)) return;
     v->CommitWork = IoAllocateWorkItem(device);
-    v->Out.Data = ExAllocatePool2(POOL_FLAG_NON_PAGED, F2_WRITE_BLOCKS * F2_BLOCK, F2_TAG);
+    v->Out.Data = ExAllocatePool2(POOL_FLAG_NON_PAGED, F2_WRITE_RUNS * F2_WRITE_BLOCKS * F2_BLOCK, F2_TAG);
     if (!v->CommitWork || !v->Out.Data) return;
     KeInitializeTimer(&v->CommitTimer);
     KeInitializeDpc(&v->CommitDpc, CommitDpc, v);
@@ -220,7 +204,7 @@ static VOID StopWriting(F2_VCB *v)
     F2_WRITER *writer = v->Writer;
     if (!writer) return;
     v->Writer = NULL;
-    v->Out.Count = 0;
+    F2DropWrites(v);
     F2DropBlocks(v); /* May hold blocks that never reached the disk. */
     (void)f2_writer_close(writer);
     DropViews(v);
@@ -234,7 +218,7 @@ VOID F2DetachWriter(F2_VCB *v)
     if (KeCancelTimer(&v->CommitTimer)) InterlockedExchange(&v->CommitQueued, 0);
     F2_WRITER *writer = v->Writer;
     v->Writer = NULL;
-    v->Out.Count = 0;
+    F2DropWrites(v);
     v->Out.Failed = TRUE;
     if (writer) (void)f2_writer_close(writer);
     ExEnterCriticalRegionAndAcquireResourceExclusive(&MountLock);
@@ -255,7 +239,7 @@ static NTSTATUS Begin(F2_VCB *v)
 
 static NTSTATUS End(F2_VCB *v, int code)
 {
-    if (F2SendWrites(v) != F2_OK) code = F2_IO;
+    if (v->Out.Failed) code = F2_IO;
     DropViews(v);
     switch (code) {
     case F2_OK: break;

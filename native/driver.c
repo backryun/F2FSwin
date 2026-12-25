@@ -758,8 +758,12 @@ static NTSTATUS VolumeRequest(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp,
 {
     UCHAR op = sp->MajorFunction;
     PFILE_OBJECT file = sp->FileObject;
-    if (op == IRP_MJ_SHUTDOWN || op == IRP_MJ_FLUSH_BUFFERS)
-        return v->Dismounted || v->DismountPending || v->Removing || v->Retiring ? STATUS_SUCCESS : F2Commit(v);
+    if (op == IRP_MJ_SHUTDOWN || op == IRP_MJ_FLUSH_BUFFERS) {
+        if (v->Dismounted || v->DismountPending || v->Removing || v->Retiring) return STATUS_SUCCESS;
+        NTSTATUS status = F2Commit(v);
+        /* A write can fail long after its request. Do not call it safe. */
+        return NT_SUCCESS(status) && v->Writable && !v->Writer ? STATUS_IO_DEVICE_ERROR : status;
+    }
     if (op == IRP_MJ_PNP) return Pnp(v, irp, sp, written);
     if (v->Retiring) return STATUS_DELETE_PENDING;
     if (v->DismountPending) {

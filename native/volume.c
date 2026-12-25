@@ -211,10 +211,13 @@ BOOLEAN F2IsDiskWritable(F2_VCB *v)
 
 int F2ReadDevice(F2_VCB *v, uint64_t block, uint32_t count, uint8_t *out)
 {
-    if (v->Out.Count && F2SendWrites(v) != F2_OK) return F2_IO;
+    /* Verification must see the disk. It only reads what belongs to the last
+     * checkpoint, which never waits in memory. */
+    if (!v->Verifying && F2PatchBlocks(v, block, count, out)) return F2_OK;
     v->GateReads = TRUE;
     int rc = TransferBlocks(v, &v->Io, v->Verifying, block, count, out);
     v->GateReads = FALSE;
+    if (rc == F2_OK && !v->Verifying) (void)F2PatchBlocks(v, block, count, out);
     return rc;
 }
 
@@ -405,8 +408,10 @@ static F2_READER *BeginPrivateRead(F2_VCB *v, const F2_NODE *node)
     /* Plain paging reads can enter at APC_LEVEL. The reader, parser
      * snapshot and transfer storage are nonpaged. Neither the shared
      * decoder nor the paged directory cache can be used here. */
-    if (KeGetCurrentIrql() > APC_LEVEL || !v->Fs.read_blocks ||
-        !ExAcquireRundownProtection(&v->Reads)) return NULL;
+    if (KeGetCurrentIrql() > APC_LEVEL || !v->Fs.read_blocks) return NULL;
+    /* These readers only see the disk. Changes wait for them to finish. */
+    if (v->Writer && F2SendWrites(v) != F2_OK) return NULL;
+    if (!ExAcquireRundownProtection(&v->Reads)) return NULL;
     F2_READER *reader = ClaimReader(v);
     if (!reader) {
         ExReleaseRundownProtection(&v->Reads);

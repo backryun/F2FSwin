@@ -82,6 +82,7 @@ typedef struct {
 } F2_BLOCK_IO;
 
 #define F2_WRITE_BLOCKS 256u
+#define F2_WRITE_RUNS 2u
 #define F2_MAX_READERS 8u
 #define F2_STREAM_BUCKETS 512u
 #define F2_INODE_BUCKETS 64u
@@ -128,7 +129,12 @@ typedef struct _F2_VCB {
     BOOLEAN Writable; /* Fixed at mount, for paths that do not take Gate. */
     BOOLEAN Stopping; /* Windows shuts down. Commit every change at once. */
     ULONG ReadEpoch; /* Private readers copy the volume again when it differs. */
-    struct { PUCHAR Data; uint64_t First; ULONG Count; BOOLEAN Failed; } Out;
+    struct {
+        PUCHAR Data;
+        struct { uint64_t First; ULONG Count; } Run[F2_WRITE_RUNS];
+        ULONG Last; /* The run that grew last. */
+        BOOLEAN Failed;
+    } Out;
     LIST_ENTRY MountLink;
     KTIMER CommitTimer;
     KDPC CommitDpc;
@@ -271,7 +277,12 @@ VOID F2StartWrites(PDRIVER_OBJECT driver, PUNICODE_STRING servicePath);
 BOOLEAN F2SupportsWrites(VOID);
 VOID F2AttachWriter(PDEVICE_OBJECT device); /* During the mount. The rest needs Gate. */
 VOID F2DetachWriter(F2_VCB *v);
+/* Blocks wait in memory until a run is full. Send them before anything reads
+ * the disk without Gate, and before a flush. */
+int F2QueueWrites(F2_VCB *v, uint64_t block, uint32_t count, const uint8_t *data);
 int F2SendWrites(F2_VCB *v);
+VOID F2DropWrites(F2_VCB *v);
+BOOLEAN F2PatchBlocks(const F2_VCB *v, uint64_t block, uint32_t count, uint8_t *out);
 NTSTATUS F2Commit(F2_VCB *v);
 VOID F2CommitAll(VOID); /* Without Gate. */
 BOOLEAN F2IsReadOnly(const F2_NODE *node);

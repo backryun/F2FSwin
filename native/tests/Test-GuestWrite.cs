@@ -103,6 +103,7 @@ public static class Writes {
         Mapping(t);
         Program(t);
         Watching(t);
+        Waiting(t);
         Space(root, t);
         Copies(t, work);
         Threads(t, work);
@@ -391,6 +392,62 @@ public static class Writes {
             for (int i = 0; i < 50; ++i) { Thread.Sleep(50); lock (seen) if (seen.Contains("+c")) break; }
         }
         foreach (string want in new[] {"+a", "*a", "a>b", "-b", "+c"}) Is(seen.Contains(want), want + " missing in " + string.Join(" ", seen.ToArray()));
+        Done();
+    }
+
+    // Small writes go to the disk later, in larger pieces. Nobody may read
+    // what is there until then.
+    static void Waiting(string t) {
+        Begin("reading what still waits for the disk");
+        string top = t + "waiting";
+        Directory.CreateDirectory(top);
+        Random r = new Random(7);
+        string[] paths = {top + "\\a", top + "\\b"};
+        byte[][] data = {Data(1, 700000), Data(2, 700000)};
+        byte[] still = Data(3, 900000);
+        for (int k = 0; k < 2; ++k) File.WriteAllBytes(paths[k], data[k]);
+        File.WriteAllBytes(top + "\\still", still);
+        ManualResetEvent stop = new ManualResetEvent(false);
+        Exception error = null;
+        Thread reader = new Thread(() => {
+            try { while (!stop.WaitOne(0)) Same(top + "\\still", still); }
+            catch (Exception e) { error = e; }
+        });
+        reader.Start();
+        try {
+            int[] next = new int[2];
+            using (FileStream first = new FileStream(paths[0], FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite, 1))
+            using (FileStream second = new FileStream(paths[1], FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite, 1))
+            for (int i = 0; i < 6000; ++i) {
+                int k = r.Next(2), kind = r.Next(8);
+                FileStream f = k == 0 ? first : second;
+                if (kind < 4) {
+                    int length = r.Next(3) == 0 ? 1 + r.Next(9000) : 4096;
+                    if (kind == 0 || next[k] + length > data[k].Length) next[k] = r.Next(data[k].Length - length);
+                    byte[] part = Data(i, length);
+                    f.Position = next[k];
+                    f.Write(part, 0, length);
+                    Buffer.BlockCopy(part, 0, data[k], next[k], length);
+                    next[k] += length;
+                } else if (kind == 4) {
+                    string path = top + "\\new " + i;
+                    byte[] part = Data(i, r.Next(9000));
+                    File.WriteAllBytes(path, part);
+                    Same(path, part);
+                    if (i % 3 != 0) File.Delete(path);
+                } else {
+                    int length = kind == 5 ? 1 + r.Next(4096) : kind == 6 ? 1 + r.Next(60000) : 150000 + r.Next(400000);
+                    int at = r.Next(data[k].Length - length);
+                    byte[] part = new byte[length];
+                    f.Position = at;
+                    Is(f.Read(part, 0, length) == length, "short read");
+                    for (int j = 0; j < length; ++j) Is(part[j] == data[k][at + j], paths[k] + " differs at " + (at + j) + " in step " + i);
+                }
+            }
+        } finally { stop.Set(); reader.Join(); }
+        if (error != null) throw error;
+        for (int k = 0; k < 2; ++k) Same(paths[k], data[k]);
+        foreach (string path in Directory.GetFiles(top, "new *")) File.Delete(path);
         Done();
     }
 
