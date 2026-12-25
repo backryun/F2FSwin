@@ -195,7 +195,9 @@ typedef struct {
     ULONG Interface; /* 1 */
     ULONG Paused;
     ULONG Volumes; /* Mounted, or being mounted right now. */
+    ULONG Features; /* Came later. Callers with a smaller buffer do not get it. */
 } F2_CONTROL_STATE;
+#define F2_CONTROL_WRITES 1u /* An administrator can allow writing. */
 extern volatile LONG F2Paused, F2Volumes;
 /* Give volumes on Linux partitions a drive letter while they are mounted. */
 VOID F2WatchVolumes(PDEVICE_OBJECT control);
@@ -266,6 +268,7 @@ NTSTATUS F2Lookup(F2_VCB *v, ULONG parent, PCUNICODE_STRING name, BOOLEAN sensit
 NTSTATUS F2CheckRequest(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp, NTSTATUS status);
 /* Changes, for volumes that an administrator made writable. */
 VOID F2StartWrites(PDRIVER_OBJECT driver, PUNICODE_STRING servicePath);
+BOOLEAN F2SupportsWrites(VOID);
 VOID F2AttachWriter(PDEVICE_OBJECT device); /* During the mount. The rest needs Gate. */
 VOID F2DetachWriter(F2_VCB *v);
 int F2SendWrites(F2_VCB *v);

@@ -18,7 +18,7 @@ namespace F2FSwin
         readonly ProgressBar progress = new ProgressBar();
         readonly Timer timer = new Timer { Interval = 2000 };
         Action onMain, onOther;
-        bool working;
+        bool working, offered;
         string letters = "";
         uint counted = UInt32.MaxValue;
         DateTime changed;
@@ -102,6 +102,7 @@ namespace F2FSwin
             button.Visible = text != null;
             if (text != null && button.Text != text) button.Text = text;
             if (button == main) onMain = action; else onOther = action;
+            if (button == other) offered = true;
         }
 
         void ShowState()
@@ -129,7 +130,9 @@ namespace F2FSwin
             // letters can follow a few seconds later.
             if (volumes != counted || DateTime.UtcNow - changed < TimeSpan.FromSeconds(10))
             {
-                letters = String.Join(", ", Disks.Find().Select(p => p.Letters).Where(l => l.Length != 0));
+                List<string> writable = Writing.Allowed();
+                letters = String.Join(", ", Disks.Find().Where(p => p.Letters.Length != 0).Select(p => p.Letters +
+                    (on && control.Writes && writable.Contains(p.Uuid) && Disks.Mount(p) == Access.Write ? get(" writable", " 쓰기") : "")));
                 counted = volumes;
             }
             facts[1].Text = !on ? "-" : volumes == 0 ? "0" :
@@ -137,7 +140,7 @@ namespace F2FSwin
             facts[2].Text = testSigning ? get("On", "켜짐") : get("Off", "꺼짐");
             facts[3].Text = secureBoot ? get("On", "켜짐") : get("Off", "꺼짐");
             remove.Visible = Setup.Installed;
-            Offer(other, null, null);
+            offered = false;
 
             if (Setup.Pending && secureBoot)
             {
@@ -169,8 +172,8 @@ namespace F2FSwin
             else if (!enabled.HasValue)
             {
                 Say(get("F2FSwin is not installed", "F2FSwin이 설치되어 있지 않습니다"),
-                    get("The driver lets Windows read F2FS disks. It never writes to them.\n\nThis preview has a test signature. Windows accepts that only with Secure Boot off and test signing on. Setup guides you through both, and removing F2FSwin restores them.",
-                        "Windows에서 F2FS 디스크를 읽게 해 주는 드라이버입니다. 디스크에는 쓰지 않습니다.\n\n미리 보기 버전은 테스트용 서명을 쓰므로 보안 부팅을 끄고 테스트 서명을 켜야 합니다. 설치 과정에서 안내하고, 제거할 때 되돌립니다."));
+                    get("The driver lets Windows open F2FS disks. They are read-only unless you allow writing.\n\nThis preview has a test signature. Windows accepts that only with Secure Boot off and test signing on. Setup guides you through both, and removing F2FSwin restores them.",
+                        "Windows에서 F2FS 디스크를 열게 해 주는 드라이버입니다. 따로 허용하지 않으면 읽기 전용입니다.\n\n미리 보기 버전은 테스트용 서명을 쓰므로 보안 부팅을 끄고 테스트 서명을 켜야 합니다. 설치 과정에서 안내하고, 제거할 때 되돌립니다."));
                 Offer(main, get("Install...", "설치..."), Install);
             }
             else if (!running && SystemInformation.BootMode != BootMode.Normal)
@@ -193,12 +196,20 @@ namespace F2FSwin
                         "이 프로그램에 든 드라이버로 바꿉니다. 다시 시작한 뒤 적용됩니다."));
                 Offer(main, get("Update...", "업데이트..."), Install);
             }
+            else if (on && !control.Writes)
+            {
+                Say(get("The update is not finished", "업데이트가 아직 끝나지 않았습니다"),
+                    get("The older driver keeps working until Windows restarts.", "Windows를 다시 시작할 때까지는 이전 드라이버가 동작합니다."));
+                Offer(main, get("Restart...", "다시 시작..."), () => Restart(Setup.After.Restart, Reason.Update));
+                Offer(other, get("Turn off", "끄기"), () => Work(() => InUse(Driver.TurnOff())));
+            }
             else if (on)
             {
                 Say(get("F2FSwin is on", "F2FSwin이 켜져 있습니다"),
-                    get("F2FS disks open in Explorer and are read-only.\n\nTurning the driver off dismounts them, and it stays off after a restart.",
-                        "F2FS 디스크를 탐색기에서 읽을 수 있습니다. 디스크에는 쓰지 않습니다.\n\n끄면 볼륨 연결을 해제하고, 다시 시작해도 꺼진 상태로 둡니다."));
+                    get("F2FS disks open in Explorer. They are read-only unless you allow writing.\n\nTurning the driver off dismounts them, and it stays off after a restart.",
+                        "F2FS 디스크가 탐색기에 나타납니다. 쓰기를 허용하기 전에는 읽기 전용입니다.\n\n끄면 볼륨 연결을 해제하고, 다시 시작해도 꺼진 상태로 둡니다."));
                 Offer(main, get("Turn off", "끄기"), () => Work(() => InUse(Driver.TurnOff())));
+                Offer(other, get("Writing...", "쓰기 설정..."), SetWriting);
             }
             else
             {
@@ -211,9 +222,18 @@ namespace F2FSwin
                         letters + " 드라이브를 열면 Windows가 포맷하라고 할 수 있습니다. 포맷하면 F2FS 디스크의 데이터가 지워지니 취소하세요.")));
                 Offer(main, get("Turn on", "켜기"), () => Work(() => { Driver.TurnOn(); return null; }));
             }
+            // Hiding the button any earlier would move the focus on every tick.
+            if (!offered) Offer(other, null, null);
         }
 
-        static string InUse(List<Partition> busy)
+        void SetWriting()
+        {
+            using (var dialog = new VolumesForm()) dialog.ShowDialog(this);
+            counted = UInt32.MaxValue;
+            ShowState();
+        }
+
+        public static string InUse(List<Partition> busy)
         {
             return busy == null || busy.Count == 0 ? null : F2FSwin.Text.Get(
                 "Close the programs and folders that use these volumes and try again.\n\n",

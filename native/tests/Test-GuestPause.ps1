@@ -130,6 +130,12 @@ namespace F2FSwinTests
                 uint used;
                 Check(!DeviceIoControl(device, Hold, IntPtr.Zero, 0, new uint[2], 8, out used, IntPtr.Zero) &&
                     Marshal.GetLastWin32Error() == BufferTooSmall, "Short buffer");
+                // Older programs do not know the last number.
+                var state = new uint[4];
+                Check(DeviceIoControl(device, Query, IntPtr.Zero, 0, state, 15, out used, IntPtr.Zero) && used == 12 &&
+                    state[0] == 1 && state[3] == 0, "Short answer");
+                Check(DeviceIoControl(device, Query, IntPtr.Zero, 0, state, 16, out used, IntPtr.Zero) && used == 16 &&
+                    state[0] == 1 && state[3] == 1, "Features");
                 Check(!DeviceIoControl(device, 0x8200C, IntPtr.Zero, 0, new uint[3], 12, out used, IntPtr.Zero) &&
                     Marshal.GetLastWin32Error() == InvalidFunction, "Unknown request");
             }

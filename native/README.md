@@ -288,9 +288,10 @@ recovery and failed reads.
 
 ## Writing
 
-A volume is read-only until an administrator allows writing for its UUID,
-which `blkid` shows on Linux. The driver looks at this value when it mounts
-the volume, so connect the disk again afterwards:
+A volume is read-only until an administrator allows writing for its UUID.
+The [manager](../manager/README.md#writing) does that and mounts the volume
+again, since the driver only looks at the list when it mounts one. It is a
+registry key with one value for each volume:
 
 ```powershell
 reg add HKLM\SYSTEM\CurrentControlSet\Services\F2FSwin\Writable /v 01234567-89ab-cdef-0123-456789abcdef /t REG_DWORD /d 1
@@ -1008,7 +1009,8 @@ The driver has no unload routine. To take it out of use without a restart,
 a program opens `\FileSystem\F2FSwinControl` and asks it to pause. A paused
 driver refuses to mount but keeps serving volumes that are mounted, so the
 caller dismounts those itself. Every answer includes the number of mounted
-volumes. Opening the device needs the privilege to load drivers. The
+volumes and whether this driver can [write](#writing). Opening the device
+needs the privilege to load drivers. The
 [manager](../manager/README.md) uses this to turn the driver off, and the
 [pause test](tests/Test-GuestPause.ps1) covers it.
 

@@ -953,15 +953,17 @@ static NTSTATUS ControlRequest(PDEVICE_OBJECT device, PIRP irp, PIO_STACK_LOCATI
         ULONG code = sp->Parameters.DeviceIoControl.IoControlCode;
         if (code != F2_CONTROL_QUERY && code != F2_CONTROL_PAUSE && code != F2_CONTROL_RESUME)
             return STATUS_INVALID_DEVICE_REQUEST;
-        if (sp->Parameters.DeviceIoControl.OutputBufferLength < sizeof(F2_CONTROL_STATE))
-            return STATUS_BUFFER_TOO_SMALL;
+        ULONG size = sp->Parameters.DeviceIoControl.OutputBufferLength;
+        if (size < (ULONG)FIELD_OFFSET(F2_CONTROL_STATE, Features)) return STATUS_BUFFER_TOO_SMALL;
         if (code != F2_CONTROL_QUERY) {
             InterlockedExchange(&F2Paused, code == F2_CONTROL_PAUSE);
             F2UpdateVolumes();
         }
-        F2_CONTROL_STATE state = {1, (ULONG)ReadAcquire(&F2Paused), (ULONG)ReadAcquire(&F2Volumes)};
-        RtlCopyMemory(irp->AssociatedIrp.SystemBuffer, &state, sizeof(state));
-        *written = sizeof(state);
+        F2_CONTROL_STATE state = {1, (ULONG)ReadAcquire(&F2Paused), (ULONG)ReadAcquire(&F2Volumes),
+                                  F2SupportsWrites() ? F2_CONTROL_WRITES : 0};
+        size = size < sizeof(state) ? (ULONG)FIELD_OFFSET(F2_CONTROL_STATE, Features) : sizeof(state);
+        RtlCopyMemory(irp->AssociatedIrp.SystemBuffer, &state, size);
+        *written = size;
         return STATUS_SUCCESS;
     }
     case IRP_MJ_SHUTDOWN:

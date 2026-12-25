@@ -181,7 +181,11 @@ namespace F2FSwin
             });
         }
 
-        public struct Control { public uint Interface, Paused, Volumes; }
+        public struct Control
+        {
+            public uint Paused, Volumes;
+            public bool Writes; // After an update, an older driver can still be loaded.
+        }
 
         static Control Send(uint code)
         {
@@ -189,11 +193,15 @@ namespace F2FSwin
             using (SafeFileHandle device = Disks.Open(@"\\?\GLOBALROOT\FileSystem\F2FSwinControl", 0))
             {
                 if (device.IsInvalid) throw new Win32Exception();
-                var data = new byte[12];
+                var data = new byte[16];
                 uint used;
-                if (!Disks.DeviceIoControl(device, code, IntPtr.Zero, 0, data, 12, out used, IntPtr.Zero)) throw new Win32Exception();
-                if (used != 12 || BitConverter.ToUInt32(data, 0) != 1) throw new IOException("Unknown driver interface.");
-                return new Control { Interface = 1, Paused = BitConverter.ToUInt32(data, 4), Volumes = BitConverter.ToUInt32(data, 8) };
+                if (!Disks.DeviceIoControl(device, code, IntPtr.Zero, 0, data, data.Length, out used, IntPtr.Zero)) throw new Win32Exception();
+                if (used < 12 || BitConverter.ToUInt32(data, 0) != 1) throw new IOException("Unknown driver interface.");
+                return new Control
+                {
+                    Paused = BitConverter.ToUInt32(data, 4), Volumes = BitConverter.ToUInt32(data, 8),
+                    Writes = used >= 16 && (BitConverter.ToUInt32(data, 12) & 1) != 0
+                };
             }
         }
 
@@ -247,6 +255,7 @@ namespace F2FSwin
         public static void Remove()
         {
             Discard();
+            Writing.Forget();
             With(Delete, (manager, service) =>
             {
                 if (service != IntPtr.Zero && !DeleteService(service)) throw new Win32Exception();

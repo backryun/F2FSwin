@@ -2,7 +2,7 @@
 
 F2FSwin is a driver for the Flash-Friendly File System (F2FS) on Windows x64.
 It lets you browse F2FS volumes in File Explorer and copy files to another
-drive. Volumes are read-only unless you [allow writing](native/README.md#writing)
+drive. Volumes are read-only unless you [allow writing](manager/README.md#writing)
 for one of them. The driver runs in the Windows kernel without WSL or WinFsp.
 
 **Experimental.** Testing so far has used virtual disks in a Windows 11

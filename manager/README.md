@@ -1,7 +1,8 @@
 # F2FSwin manager
 
-`F2FSwin.exe` installs the driver, turns it on and off, and removes it. It
-is a single file with the driver inside and needs administrator rights.
+`F2FSwin.exe` installs the driver, turns it on and off, chooses which volumes
+Windows may write to, and removes everything again. It is a single file with
+the driver inside and needs administrator rights.
 
 ## Before you start
 
@@ -69,6 +70,28 @@ partition with a Windows type keeps its letter. If you open it while the
 driver is off, Windows may offer to format it. **Choose Cancel**, since
 formatting erases the disk.
 
+## Writing
+
+F2FS volumes are read-only until you allow writing. **Writing...** lists the
+connected volumes. Choose one, allow writing and confirm. The volume is
+mounted again at once, so close its files first. If a program still uses it,
+nothing changes and the window says so.
+
+F2FSwin remembers the choice by the UUID of the volume, also after a
+restart or on another port. Volumes that are not connected stay in the list,
+so you can take the choice back.
+
+Writing is new. **Make a backup before you allow it.** After a power failure,
+or if you unplug the disk without ejecting it, the changes of the last
+seconds are lost. Everyone who uses the PC can change every file on the
+volume, because Linux permissions do not apply. The driver notes list what
+[does not work yet](../native/README.md#writing).
+
+Some volumes stay read-only: those that were not unmounted cleanly on Linux,
+write-protected disks and [layouts that the driver cannot
+change](../native/README.md#write-engine). Mounting and unmounting a volume
+on Linux solves the first case.
+
 ## Remove
 
 **Remove** deletes the driver and the program, turns test signing off if
@@ -93,9 +116,13 @@ that worries you.
 ## Scripts
 
 `F2FSwin.exe /quiet install|remove|on|off|status` does the same without a
-window. It returns 0, 170 if a volume is in use, or 3010 if a restart is
-needed. With `/restart` it restarts by itself. Setup writes to `setup.log`
-in the program folder.
+window. `/quiet write E:` allows writing to a volume and `/quiet read-only E:`
+takes it back. Both also accept the UUID, which `status` shows. There is no
+warning here.
+
+The program returns 0, 170 if a volume is in use, or 3010 if a restart is
+needed. With `/restart` it restarts by itself. It writes to `setup.log` in
+the program folder.
 
 PowerShell does not wait for the program by itself. Run commands that depend
 on each other like this:
@@ -109,8 +136,10 @@ on each other like this:
 ```powershell
 pwsh -NoProfile -File .\manager\Build.ps1 -Thumbprint <certificate in Cert:\CurrentUser\My>
 pwsh -NoProfile -File .\manager\Test-Plan.ps1
+pwsh -NoProfile -File .\manager\Test-Volumes.ps1
 ```
 
 The result is `artifacts/manager/F2FSwin.exe`. The default thumbprint
 belongs to the release certificate, so use one of your own. The second
-command checks the order of the setup steps without changing any setting.
+command checks the order of the setup steps without changing any setting,
+and the third reads UUIDs and labels from the test images.

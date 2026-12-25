@@ -66,6 +66,11 @@ VOID F2StartWrites(PDRIVER_OBJECT driver, PUNICODE_STRING servicePath)
         NT_SUCCESS(FsRtlRegisterFileSystemFilterCallbacks(driver, &callbacks));
 }
 
+BOOLEAN F2SupportsWrites(VOID)
+{
+    return Ready;
+}
+
 /* An administrator allows writing for each volume, by its UUID. */
 static BOOLEAN IsAllowed(const uint8_t *uuid)
 {

@@ -3,15 +3,19 @@ using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading;
 using Microsoft.Win32.SafeHandles;
 
 namespace F2FSwin
 {
+    enum Access { None, Read, Write }
+
     sealed class Partition
     {
         public int Disk, Number;
-        public string Letters = "";
+        public long Length;
+        public string Letters = "", Uuid = "", Label = "";
         public string Device { get { return @"\\?\GLOBALROOT\Device\Harddisk" + Disk + @"\Partition" + Number; } }
         public override string ToString()
         {
@@ -38,6 +42,9 @@ namespace F2FSwin
         static extern bool ReadFile(SafeFileHandle file, byte[] data, int size, out int read, IntPtr overlapped);
         [DllImport("kernel32.dll")]
         static extern uint GetLogicalDrives();
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern bool GetVolumeInformationByHandleW(SafeFileHandle file, IntPtr label, int labelSize, IntPtr serial,
+            IntPtr component, out uint flags, StringBuilder name, int nameSize);
 
         public static SafeFileHandle Open(string path, uint access)
         {
@@ -45,14 +52,15 @@ namespace F2FSwin
             return CreateFileW(path, access, shareAll, IntPtr.Zero, existing, backup, IntPtr.Zero);
         }
 
-        // Either copy of the superblock counts. Reads whole 4 KiB sectors.
-        static bool HasF2fs(SafeFileHandle disk, long start)
+        // Reads whole 4 KiB sectors. Returns null without F2FS.
+        static Partition Look(SafeFileHandle disk, long start)
         {
-            var data = new byte[8192];
+            var data = new byte[Superblock.Bytes];
             int read;
             if (!SetFilePointerEx(disk, start, IntPtr.Zero, 0) || !ReadFile(disk, data, data.Length, out read, IntPtr.Zero) ||
-                read != data.Length) return false;
-            return BitConverter.ToUInt32(data, 1024) == 0xF2F52010 || BitConverter.ToUInt32(data, 4096 + 1024) == 0xF2F52010;
+                read != data.Length) return null;
+            int at = Superblock.Find(data);
+            return at < 0 ? null : new Partition { Uuid = Superblock.Uuid(data, at), Label = Superblock.Label(data, at) };
         }
 
         public static List<Partition> Find()
@@ -70,9 +78,12 @@ namespace F2FSwin
                     {
                         int at = 48 + 144 * i; // PARTITION_INFORMATION_EX
                         long start = BitConverter.ToInt64(layout, at + 8), length = BitConverter.ToInt64(layout, at + 16);
-                        int partition = BitConverter.ToInt32(layout, at + 24);
-                        if (length >= 8192 && HasF2fs(disk, start))
-                            found.Add(new Partition { Disk = number, Number = partition });
+                        Partition partition = length < Superblock.Bytes ? null : Look(disk, start);
+                        if (partition == null) continue;
+                        partition.Disk = number;
+                        partition.Number = BitConverter.ToInt32(layout, at + 24);
+                        partition.Length = length;
+                        found.Add(partition);
                     }
                 }
             if (found.Count != 0) FindLetters(found);
@@ -125,6 +136,20 @@ namespace F2FSwin
         public static void Touch(Partition partition)
         {
             using (Open(partition.Device + @"\", 0)) { }
+        }
+
+        // The same, and tells what the driver allows.
+        public static Access Mount(Partition partition)
+        {
+            const uint readOnlyVolume = 0x80000;
+            using (SafeFileHandle root = Open(partition.Device + @"\", 0))
+            {
+                uint flags;
+                var name = new StringBuilder(32);
+                if (root.IsInvalid || !GetVolumeInformationByHandleW(root, IntPtr.Zero, 0, IntPtr.Zero, IntPtr.Zero,
+                    out flags, name, name.Capacity) || name.ToString() != "F2FS") return Access.None;
+                return (flags & readOnlyVolume) != 0 ? Access.Read : Access.Write;
+            }
         }
     }
 }
