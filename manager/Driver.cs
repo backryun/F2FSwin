@@ -8,6 +8,7 @@ using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Threading;
+using Microsoft.Win32;
 using Microsoft.Win32.SafeHandles;
 
 namespace F2FSwin
@@ -135,6 +136,14 @@ namespace F2FSwin
             if (!MoveFileExW(old, null, 4)) throw new Win32Exception(); // Delete on the next start.
         }
 
+        // An update replaced the file, but Windows still runs the older driver.
+        // It forgets this key when it really restarts, not at a fast startup.
+        const string Replaced = @"SOFTWARE\F2FSwin\Replaced";
+        public static bool Outdated
+        {
+            get { using (RegistryKey key = Registry.LocalMachine.OpenSubKey(Replaced)) return key != null; }
+        }
+
         // Returns false if an older version stays loaded until the next start.
         public static bool Install()
         {
@@ -165,7 +174,11 @@ namespace F2FSwin
                 return true;
             });
             Log.Write("driver installed, replaced=" + !same + " loaded=" + loaded);
-            if (loaded && !same) return false;
+            if (loaded && !same)
+            {
+                Registry.LocalMachine.CreateSubKey(Replaced, RegistryKeyPermissionCheck.Default, RegistryOptions.Volatile).Dispose();
+                return false;
+            }
             TurnOn();
             return true;
         }

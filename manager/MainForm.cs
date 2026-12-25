@@ -99,8 +99,11 @@ namespace F2FSwin
 
         void Offer(Button button, string text, Action action)
         {
+            bool appears = text != null && !button.Visible;
             button.Visible = text != null;
             if (text != null && button.Text != text) button.Text = text;
+            // An error may have hidden it for a moment, which moved the focus.
+            if (appears && button == main && ActiveControl == remove) main.Focus();
             if (button == main) onMain = action; else onOther = action;
             if (button == other) offered = true;
         }
@@ -196,7 +199,7 @@ namespace F2FSwin
                         "이 프로그램에 든 드라이버로 바꿉니다. 다시 시작한 뒤 적용됩니다."));
                 Offer(main, get("Update...", "업데이트..."), Install);
             }
-            else if (on && !control.Writes)
+            else if (on && (Driver.Outdated || !control.Writes))
             {
                 Say(get("The update is not finished", "업데이트가 아직 끝나지 않았습니다"),
                     get("The older driver keeps working until Windows restarts.", "Windows를 다시 시작할 때까지는 이전 드라이버가 동작합니다."));

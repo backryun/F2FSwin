@@ -77,7 +77,7 @@ namespace F2FSwin
                     Console.WriteLine("UEFI settings: {0}", Machine.CanOpenFirmware);
                     Console.WriteLine("Service: {0}", Driver.Enabled.HasValue ? Driver.Enabled.Value ? "enabled" : "disabled" : "none");
                     Console.WriteLine("Driver: {0}", !Driver.Running ? "not loaded" : Driver.State.Paused != 0 ? "paused" :
-                        "running, volumes " + Driver.State.Volumes);
+                        "running, volumes " + Driver.State.Volumes + (Driver.Outdated ? ", restart to finish the update" : ""));
                     bool on = Driver.Running && Driver.State.Paused == 0;
                     foreach (Partition partition in Disks.Find())
                         Console.WriteLine("F2FS: {0}, {1}, {2}", partition, partition.Uuid, !on ? "driver off" :
