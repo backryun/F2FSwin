@@ -31,7 +31,8 @@ On an unclean volume these numbers describe the checkpoint, even when
 read-only recovery makes newer files visible. The driver applies no Linux
 per-user quotas or mount-time reservations. Caller and volume free space
 are identical. On a [writable volume](#writing) free space is what the
-driver can still fill, which can be much less than `df` shows on Linux.
+driver can still fill. That is a few MiB less than `df` shows on Linux, and
+more on a fragmented volume.
 
 ## Linux partitions
 
@@ -320,10 +321,9 @@ These limits remain:
   `ERROR_USER_MAPPED_FILE`.
 * Links, alternate streams and extended attributes cannot be created.
   Compressed, encrypted and fs-verity files cannot be changed.
-* Free blocks inside a used segment are not filled again. A volume on which
-  many files come and go fills up early. In a test on 128 MiB, nothing was
-  left with 41% of the blocks unused. Linux cleans such a volume while it is
-  mounted there.
+* Fragmented volumes are not cleaned, only [filled up](#write-engine), so
+  large files end up in pieces. Linux cleans them in the background while
+  they are mounted there. The last few MiB of a volume stay unused.
 * The [Windows file cache](#windows-file-cache) is off, so larger files are
   read from the disk each time.
 
@@ -362,16 +362,26 @@ for the current version of a node and for the owner of a data block, and
 uses the checkpoint for all other nodes.
 
 Until step 4 completes, the disk still holds the previous checkpoint and
-everything it refers to. A segment that becomes empty is not taken again
+everything it refers to. A block that becomes free is not taken again
 before the next commit. Each checkpoint is marked as a clean unmount, and
 the nodes carry version zero, so there is never a log to roll forward.
 
-Logs only append. If Linux left one in slack reuse mode, the engine moves
-on to a free segment. There is no cleaning: once the free segments fall to
-the reserve in the checkpoint, writing ends with `F2_FULL`, even if `df`
-still shows space. The commit always keeps the segments it needs.
-`f2_resize` and `f2_remove` may use half of the reserve, because on a full
-volume only shrinking and deleting files gives space back.
+As long as there are enough free segments, a log fills one after the other.
+When only a few more than the reserve in the checkpoint are left, the logs
+go to the free blocks between those in use, which Linux calls slack reuse.
+Segments with many free blocks come first. A block qualifies if neither the
+last checkpoint nor anything since then uses it. For that, the engine keeps
+the SIT blocks of the last checkpoint for all segments that have changed.
+The segment summary is updated in place. Its entries for the blocks in use
+stay the same, so the last checkpoint remains valid.
+
+Before each step the engine checks that the commit will have room for all
+changed nodes. Several logs can need another segment at once, and each may
+leave most of its last one unused, so this calculation is on the safe side.
+If there is not enough room, the request ends with `F2_FULL`. A commit can
+help then, because it brings back what was freed before. New blocks never
+take the reserve, which Linux needs for cleaning. Replacing, shrinking and
+deleting may use half of it, because all of them give blocks back.
 
 Contents stay in the inode as long as they fit, like in Linux. After that
 they get a block and never return. A gap in front of new data takes no
@@ -408,6 +418,11 @@ preallocated blocks and with every kind of address node. The results were
 also checked with `fsck.f2fs` 1.17.0. Linux 7.4 mounted them read-write, read
 all files and changed them again, on fresh volumes and on fragmented, nearly
 full ones.
+
+Some tests start with a worn volume, on which thousands of files came and
+went. It has free blocks between used ones everywhere, but no free segment
+above the reserve. The power cuts and I/O errors are repeated on such volumes.
+Others fill a volume to the user's share and then keep changing its files.
 
 ## Read-only images
 

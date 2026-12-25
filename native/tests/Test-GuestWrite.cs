@@ -412,7 +412,21 @@ public static class Writes {
         try { for (; n < 2000; ++n) File.WriteAllBytes(t + "fill" + n, data); }
         catch (IOException e) { Is((Marshal.GetHRForException(e) & 0xFFFF) == 112, "disk full: " + e.Message); }
         Is(n > 0 && n < 2000, "files until full: " + n);
-        for (int i = 0; i < n; ++i) Same(t + "fill" + i, data);
+        Is(((long)n + 2) * data.Length > before * 9 / 10, "only " + n + " files, free before " + before);
+        // Files still change on a full volume, as a whole and in small parts.
+        byte[] other = Data(78, 4 << 20);
+        for (int i = 0; i < n; i += 3) File.WriteAllBytes(t + "fill" + i, other);
+        Random r = new Random(7);
+        byte[] parts = (byte[])data.Clone();
+        using (FileStream f = new FileStream(t + "fill1", FileMode.Open, FileAccess.ReadWrite, FileShare.None, 1))
+            for (int i = 0; i < 3000 && n > 1; ++i) {
+                byte[] part = Data(i, r.Next(1, 9000));
+                int at = r.Next(parts.Length - part.Length);
+                f.Position = at;
+                f.Write(part, 0, part.Length);
+                Buffer.BlockCopy(part, 0, parts, at, part.Length);
+            }
+        for (int i = 0; i < n; ++i) Same(t + "fill" + i, i % 3 == 0 ? other : i == 1 ? parts : data);
         for (int i = 0; i <= n; ++i) File.Delete(t + "fill" + i);
         using (SafeFileHandle volume = CreateFileW("\\\\.\\" + root.TrimEnd('\\'), 0x40000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero)) FlushFileBuffers(volume);
         Is(drive.AvailableFreeSpace > before / 2, "after deleting " + drive.AvailableFreeSpace + " of " + before);
@@ -441,8 +455,6 @@ public static class Writes {
         Begin("eight threads");
         string top = t + "threads";
         Directory.CreateDirectory(top);
-        // Holes in used segments are not filled again, so a small volume gets smaller files.
-        int most = new DriveInfo(t.Substring(0, 3)).AvailableFreeSpace > 200 << 20 ? 400000 : 40000;
         List<Exception> errors = new List<Exception>();
         Thread[] threads = new Thread[8];
         for (int n = 0; n < threads.Length; ++n) {
@@ -454,7 +466,7 @@ public static class Writes {
                     Directory.CreateDirectory(mine);
                     for (int i = 0; i < 150; ++i) {
                         string path = mine + "\\" + r.Next(20);
-                        int size = r.Next(4) == 0 ? r.Next(most) : r.Next(6000);
+                        int size = r.Next(4) == 0 ? r.Next(400000) : r.Next(6000);
                         byte[] data = Data(id * 1000 + i, size);
                         File.WriteAllBytes(path, data);
                         // The shared folder changes under everybody.

@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 #pragma once
-/* Experimental write engine for image files. Not part of the driver.
+/* The write engine of the driver, which also works on image files.
  *
  * Nothing that the last checkpoint refers to is overwritten. Data and
  * nodes go to free blocks, NAT and SIT blocks to their unused copies, and
@@ -8,7 +8,7 @@
  * the disk, the volume is exactly the one from the previous checkpoint. */
 #include "f2core.h"
 
-#define F2_FULL 11 /* No free segments left without cleaning. */
+#define F2_FULL 11 /* A commit can bring space back that was freed before. */
 #define F2_EXISTS 12
 #define F2_NOT_EMPTY 13
 

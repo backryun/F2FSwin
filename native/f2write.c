@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
-/* Built in place of f2core.c. The writer shares the parser's private
- * helpers this way, and the driver's translation unit stays untouched. */
+/* Built in place of f2core.c, because the writer shares the private helpers
+ * of the parser. */
 #include "f2core.c"
 #include "f2write.h"
 
@@ -14,7 +14,7 @@
 #define FOOTER_MARKS (LOG_FSYNC | LOG_DENTRY)
 #define SEGMENT_BUSY 1u /* In use by the last checkpoint or taken since. */
 #define SEGMENT_DIRTY 2u /* The record differs from the SIT block. */
-#define SEGMENT_FRESH 4u /* Taken since the last checkpoint. */
+#define SEGMENT_SLACK 4u /* Has free blocks between those in use. */
 #define INODE_PINNED 0x40u
 #define INODE_INLINE_DATA 0x02u
 #define INODE_INLINE_NAMES 0x04u
@@ -37,7 +37,7 @@
 
 typedef struct {
     uint32_t segment, next;
-    uint32_t start_segment, start; /* Where the log was at the last checkpoint. */
+    uint32_t room; /* Blocks that it can still take in this segment. */
     uint8_t alloc;
     uint8_t *summary; /* One block: the entries, an empty journal and the footer. */
 } F2_LOG;
@@ -65,12 +65,17 @@ struct F2_WRITER {
     uint8_t *block; /* Transfer buffer. */
     uint8_t *spare; /* The same for summaries and inline contents. */
     uint8_t *sit; /* All records in their on-disk form. */
+    uint8_t **old; /* SIT blocks of the last checkpoint, where records changed. */
     uint8_t *state; /* SEGMENT_* of each segment. */
     F2_DIRTY *dirty;
     uint32_t *bucket; /* Finds a node in dirty by its number. */
     uint32_t dirty_count, dirty_capacity;
     uint32_t available, reserved, keep; /* The current request leaves keep segments free. */
     uint32_t cursor, next_nid;
+    /* Segments with slack, for data and for nodes: all their free blocks,
+     * the least that is worth a move, and the last segment looked at. */
+    uint64_t slack[2];
+    uint32_t level[2], slack_cursor[2];
     uint32_t pending[LOGS]; /* Blocks that the commit takes from each log. */
     F2_PENDING view; /* Lets the parser read what is not committed yet. */
     uint64_t blocks; /* Allocated and reserved, as counted by the checkpoint. */
@@ -116,6 +121,37 @@ static uint32_t segment_blocks(const F2_WRITER *w, uint32_t segment)
     return le16(segment_record(w, segment)) & SIT_COUNT_MASK;
 }
 
+/* As the last checkpoint has it. */
+static const uint8_t *old_record(const F2_WRITER *w, uint32_t segment)
+{
+    const uint8_t *block = w->old[segment / SIT_PER_BLOCK(w->v)];
+    return block ? block + (size_t)(segment % SIT_PER_BLOCK(w->v)) * SIT_RECORD_SIZE : segment_record(w, segment);
+}
+
+/* Every change to a record starts here. */
+static int change_record(F2_WRITER *w, uint32_t segment, uint8_t **record)
+{
+    uint32_t index = segment / SIT_PER_BLOCK(w->v), first = index * SIT_PER_BLOCK(w->v);
+    if (!w->old[index]) {
+        uint32_t count = main_segments(w->v) - first;
+        if (count > SIT_PER_BLOCK(w->v)) count = SIT_PER_BLOCK(w->v);
+        w->old[index] = w->ops.allocate(w->ops.context, count * SIT_RECORD_SIZE);
+        if (!w->old[index]) return F2_NO_MEMORY;
+        memcpy(w->old[index], segment_record(w, first), count * SIT_RECORD_SIZE);
+    }
+    w->state[segment] |= SEGMENT_DIRTY;
+    *record = segment_record(w, segment);
+    return F2_OK;
+}
+
+static void forget_old_records(F2_WRITER *w)
+{
+    for (uint32_t i = 0; w->old && i * SIT_PER_BLOCK(w->v) < main_segments(w->v); ++i) {
+        if (w->old[i]) w->ops.release(w->ops.context, w->old[i]);
+        w->old[i] = NULL;
+    }
+}
+
 static const F2_LOG *log_of_segment(const F2_WRITER *w, uint32_t segment)
 {
     for (unsigned i = 0; i < LOGS; ++i)
@@ -123,22 +159,40 @@ static const F2_LOG *log_of_segment(const F2_WRITER *w, uint32_t segment)
     return NULL;
 }
 
-/* A segment that lost its last block stays busy until the next commit,
- * because the last checkpoint still refers to its contents. */
+/* From here on, a block that neither this map nor the last checkpoint uses. */
+static uint32_t next_free(const F2_WRITER *w, uint32_t segment, uint32_t bit)
+{
+    const uint8_t *now = segment_record(w, segment) + 2, *old = old_record(w, segment) + 2;
+    while (bit < BLOCKS_PER_SEGMENT && (msb_bit(now, bit) || msb_bit(old, bit))) ++bit;
+    return bit;
+}
+
+/* After a commit. A segment that loses its last block stays busy until the
+ * next one, because the last checkpoint still refers to its contents. */
 static void find_free_segments(F2_WRITER *w)
 {
+    forget_old_records(w);
     for (unsigned i = 0; i < LOGS; ++i) {
-        w->log[i].start_segment = w->log[i].segment;
-        w->log[i].start = w->log[i].alloc == ALLOC_LFS ? w->log[i].next : BLOCKS_PER_SEGMENT;
+        F2_LOG *log = &w->log[i];
+        log->room = 0;
+        for (uint32_t bit = log->next; bit < BLOCKS_PER_SEGMENT; bit = next_free(w, log->segment, bit + 1)) ++log->room;
     }
     w->taken = w->nodes;
     w->available = 0;
+    memset(w->slack, 0, sizeof(w->slack));
+    memset(w->level, 0, sizeof(w->level));
     for (uint32_t i = 0; i < main_segments(w->v); ++i) {
-        if (segment_blocks(w, i) || log_of_segment(w, i)) {
+        uint32_t blocks = segment_blocks(w, i), left = BLOCKS_PER_SEGMENT - blocks;
+        int is_node = le16(segment_record(w, i)) >> SIT_TYPE_SHIFT >= DATA_SUMMARIES;
+        w->state[i] &= SEGMENT_DIRTY;
+        if (log_of_segment(w, i)) {
             w->state[i] |= SEGMENT_BUSY;
-        } else {
-            w->state[i] &= SEGMENT_DIRTY;
+        } else if (!blocks) {
             ++w->available;
+        } else {
+            w->state[i] |= left ? SEGMENT_BUSY | SEGMENT_SLACK : SEGMENT_BUSY;
+            w->slack[is_node] += left;
+            if (w->level[is_node] < (left + 1) / 2) w->level[is_node] = (left + 1) / 2;
         }
     }
 }
@@ -148,33 +202,44 @@ static void find_free_segments(F2_WRITER *w)
 static int is_fresh(const F2_WRITER *w, uint32_t address)
 {
     uint32_t segment = (address - w->v->main_blk) / BLOCKS_PER_SEGMENT;
-    if (w->state[segment] & SEGMENT_FRESH) return 1;
-    for (unsigned i = 0; i < LOGS; ++i)
-        if (w->log[i].start_segment == segment)
-            return (address - w->v->main_blk) % BLOCKS_PER_SEGMENT >= w->log[i].start;
-    return 0;
+    return !msb_bit(old_record(w, segment) + 2, (address - w->v->main_blk) % BLOCKS_PER_SEGMENT);
 }
 
-/* How many segments a log still has to take for this many blocks. It may
- * not end on a full one, because a checkpoint names its next free block. */
-static uint32_t new_segments(const F2_LOG *log, uint32_t blocks)
+/* How many free segments the logs need for these blocks. A log may not end
+ * on a full segment, because a checkpoint names its next free block. With
+ * reuse, a kind of log counts only if it does not fit into the slack. Each
+ * log but the last may leave most of one segment there unused. */
+static uint32_t new_segments(const F2_WRITER *w, const uint8_t step[LOGS], int reuse)
 {
-    if (!blocks) return log->next == BLOCKS_PER_SEGMENT;
-    return log->alloc == ALLOC_LFS ? (log->next + blocks) / BLOCKS_PER_SEGMENT : 1 + blocks / BLOCKS_PER_SEGMENT;
+    uint32_t total = 0;
+    for (unsigned kind = 0; kind < 2; ++kind) {
+        uint64_t blocks = 0;
+        uint32_t segments = 0;
+        for (unsigned i = kind * DATA_SUMMARIES; i < (kind ? LOGS : DATA_SUMMARIES); ++i) {
+            uint32_t count = w->pending[i] + step[i];
+            if (count < w->log[i].room) continue;
+            count -= w->log[i].room;
+            blocks += (blocks ? BLOCKS_PER_SEGMENT : 1u) + count;
+            segments += 1 + count / BLOCKS_PER_SEGMENT;
+        }
+        if (!reuse || blocks > w->slack[kind]) total += segments;
+    }
+    return total;
 }
 
 /* What one write to a file can change at most: a block of data, the inode
  * and three nodes below it, two of which only point to others. */
 static const uint8_t data_step[LOGS] = { [WARM_DATA] = 1, [WARM_NODE_LOG] = 2, [COLD_NODE_LOG] = 2 };
 
+static const uint8_t no_step[LOGS] = {0};
+
 /* Checked before each step, which then does not run out of segments. The
  * commit needs room for all changed nodes. Linux also expects its reserve
  * to be free, to clean the volume later. */
-static int check_room(const F2_WRITER *w, const uint8_t step[LOGS])
+static int check_room(const F2_WRITER *w, const uint8_t step[LOGS], uint32_t keep)
 {
-    uint64_t needed = w->keep;
-    for (unsigned i = 0; i < LOGS; ++i) needed += new_segments(&w->log[i], w->pending[i] + step[i]);
-    return w->available >= needed ? F2_OK : F2_FULL;
+    uint32_t needed = new_segments(w, step, 1);
+    return !needed || w->available >= (uint64_t)keep + needed ? F2_OK : F2_FULL;
 }
 
 /* Linux keeps the nodes of directories apart from those of files, and
@@ -206,44 +271,97 @@ static int store_summary(F2_WRITER *w, const F2_LOG *log)
     return write_fs_block(w, address, data);
 }
 
+/* A segment with many free blocks, or at least one that has any. */
+static int find_slack(F2_WRITER *w, int is_node, uint32_t *segment)
+{
+    uint32_t segments = main_segments(w->v), *cursor = &w->slack_cursor[is_node];
+    if (!w->slack[is_node]) return 0;
+    for (; w->level[is_node]; w->level[is_node] /= 2) {
+        for (uint32_t i = 0; i < segments; ++i) {
+            *cursor = (*cursor + 1) % segments;
+            if (!(w->state[*cursor] & SEGMENT_SLACK)) continue;
+            uint32_t old = le16(old_record(w, *cursor));
+            if (old >> SIT_TYPE_SHIFT >= DATA_SUMMARIES != is_node ||
+                BLOCKS_PER_SEGMENT - (old & SIT_COUNT_MASK) < w->level[is_node]) continue;
+            *segment = *cursor;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Linux takes the free blocks between others when space runs low, too. The
+ * summary keeps its entries for the blocks in use, also in the old
+ * checkpoint, and the rest of it may change on the disk at any time. */
+static int open_slack(F2_WRITER *w, unsigned index, uint32_t segment)
+{
+    F2_VOLUME *v = w->v;
+    F2_LOG *log = &w->log[index];
+    uint32_t per_block = v->block_size / SUMMARY_BYTES(v);
+    uint8_t *record;
+    int status = read_fs_block(v, v->ssa + segment / per_block, w->spare);
+    if (status != F2_OK) return status;
+    const uint8_t *stored = w->spare + (size_t)(segment % per_block) * SUMMARY_BYTES(v);
+    if (stored[SUMMARY_FOOTER(v)] != (index >= DATA_SUMMARIES)) return F2_BAD;
+    status = change_record(w, segment, &record);
+    if (status != F2_OK) return status;
+    put16(record, segment_blocks(w, segment) | index << SIT_TYPE_SHIFT);
+    memcpy(log->summary, stored, BLOCKS_PER_SEGMENT * SUMMARY_ENTRY_SIZE);
+    w->state[segment] &= ~SEGMENT_SLACK;
+    log->segment = segment;
+    log->next = next_free(w, segment, 0);
+    log->room = BLOCKS_PER_SEGMENT - (le16(old_record(w, segment)) & SIT_COUNT_MASK);
+    log->alloc = ALLOC_SSR;
+    w->slack[index >= DATA_SUMMARIES] -= log->room;
+    return F2_OK;
+}
+
 static int next_segment(F2_WRITER *w, unsigned index)
 {
     F2_VOLUME *v = w->v;
     F2_LOG *log = &w->log[index];
-    if (!w->available) return F2_FULL;
+    uint32_t segment;
+    uint8_t *record;
     int status = store_summary(w, log);
     if (status != F2_OK) return status;
+    /* Whole segments are faster and stay in order, but only while there are
+     * more of them than all logs may need. */
+    if (w->available <= (uint64_t)w->reserved + LOGS + new_segments(w, no_step, 0) &&
+        find_slack(w, index >= DATA_SUMMARIES, &segment)) return open_slack(w, index, segment);
+    if (!w->available) return F2_FULL;
     do {
         w->cursor = (w->cursor + 1) % main_segments(v);
     } while (w->state[w->cursor] & SEGMENT_BUSY);
+    status = change_record(w, w->cursor, &record);
+    if (status != F2_OK) return status;
     --w->available;
-    w->state[w->cursor] = SEGMENT_BUSY | SEGMENT_DIRTY | SEGMENT_FRESH;
-    uint8_t *record = segment_record(w, w->cursor);
+    w->state[w->cursor] |= SEGMENT_BUSY;
     put16(record, index << SIT_TYPE_SHIFT);
     memcpy(record + 2 + SIT_MAP_BYTES, w->pack + CP_ELAPSED, 8);
     log->segment = w->cursor;
     log->next = 0;
+    log->room = BLOCKS_PER_SEGMENT;
     log->alloc = ALLOC_LFS;
     memset(log->summary, 0, v->block_size);
     log->summary[SUMMARY_FOOTER(v)] = index >= DATA_SUMMARIES;
     return F2_OK;
 }
 
-/* Append only. A log that Linux left in slack reuse mode is not continued,
- * and blocks freed since the last commit are never taken again. */
+/* Blocks freed since the last commit are never taken again. */
 static int take_block(F2_WRITER *w, unsigned index, uint32_t nid, uint8_t version,
                       uint32_t slot, uint32_t *address)
 {
     F2_LOG *log = &w->log[index];
-    if (log->alloc != ALLOC_LFS || log->next == BLOCKS_PER_SEGMENT) {
-        int status = next_segment(w, index);
-        if (status != F2_OK) return status;
-    }
-    uint8_t *record = segment_record(w, log->segment);
-    uint32_t next = log->next++;
+    uint8_t *record;
+    int status = log->room ? F2_OK : next_segment(w, index);
+    if (status != F2_OK) return status;
+    status = change_record(w, log->segment, &record);
+    if (status != F2_OK) return status;
+    uint32_t next = log->next;
     put16(record, ((segment_blocks(w, log->segment) + 1) | index << SIT_TYPE_SHIFT));
     record[2 + next / 8] |= (uint8_t)(0x80u >> (next % 8));
-    w->state[log->segment] |= SEGMENT_DIRTY;
+    log->next = next_free(w, log->segment, next + 1);
+    --log->room;
     uint8_t *entry = log->summary + next * SUMMARY_ENTRY_SIZE;
     put32(entry, nid);
     entry[4] = version;
@@ -260,9 +378,10 @@ static int drop_block(F2_WRITER *w, uint32_t address, int is_node)
     uint8_t *record = segment_record(w, segment);
     if ((le16(record) >> SIT_TYPE_SHIFT >= DATA_SUMMARIES) != is_node || !msb_bit(record + 2, bit))
         return F2_BAD;
+    int status = change_record(w, segment, &record);
+    if (status != F2_OK) return status;
     put16(record, le16(record) - 1u);
     record[2 + bit / 8] &= (uint8_t)~(0x80u >> (bit % 8));
-    w->state[segment] |= SEGMENT_DIRTY;
     return F2_OK;
 }
 
@@ -555,7 +674,7 @@ static int replace_page(F2_WRITER *w, const F2_NODE *node, uint64_t page, uint32
     F2_VOLUME *v = w->v;
     F2_PLACE at;
     F2_DIRTY *leaf;
-    int status = node->kind == F2_DIR ? F2_OK : check_room(w, data_step);
+    int status = node->kind == F2_DIR ? F2_OK : check_room(w, data_step, w->keep);
     if (status != F2_OK) return status;
     status = find_page(w, node, page, &at);
     if (status == F2_OK && is_written(at.address))
@@ -573,6 +692,7 @@ static int replace_page(F2_WRITER *w, const F2_NODE *node, uint64_t page, uint32
     if (!at.address) {
         if (v->features & FEATURE_QUOTA) return F2_UNSUPPORTED;
         if (w->blocks + at.depth - at.found >= le64(w->pack + 8)) return F2_FULL;
+        if (node->kind != F2_DIR && check_room(w, data_step, w->reserved) != F2_OK) return F2_FULL;
     }
 
     status = change_node(w, at.nid[at.found], node->ino, at.offset[at.found], &leaf);
@@ -687,7 +807,7 @@ static int open_file(F2_WRITER *w, uint32_t ino, F2_NODE *node, uint8_t **page)
     if (node->kind != F2_FILE || node->unsupported || node->verity || node->cluster_pages ||
         (inode.page[3] & INODE_PINNED) || (le32(inode.page + 80) & INODE_FIXED))
         return F2_UNSUPPORTED;
-    status = check_room(w, data_step);
+    status = check_room(w, data_step, w->keep);
     if (status != F2_OK) return status;
     status = change_node(w, ino, ino, 0, &changed);
     if (status == F2_OK) *page = changed->page;
@@ -707,7 +827,7 @@ static int leave_inode(F2_WRITER *w, F2_NODE *node, uint8_t *p)
     if (v->features & FEATURE_QUOTA) return F2_UNSUPPORTED;
     if (w->blocks >= le64(w->pack + 8)) return F2_FULL;
     /* Once the contents are out of the inode, the block has to work out. */
-    int status = check_room(w, data_step);
+    int status = check_room(w, data_step, w->reserved);
     if (status != F2_OK) return status;
     memcpy(w->spare, p + node->data_start, bytes);
     /* The addresses start one word earlier than inline contents. */
@@ -1119,7 +1239,7 @@ static int check_name_room(const F2_WRITER *w, int adds)
     const F2_VOLUME *v = w->v;
     if (adds && (w->blocks + 8 > le64(w->pack + 8) || w->taken + 8 > v->nat_bytes * 8 * NAT_PER_BLOCK(v)))
         return F2_FULL;
-    return check_room(w, step);
+    return check_room(w, step, w->keep);
 }
 
 static void touch(uint8_t *inode, uint32_t field, const F2_TIME *now)
@@ -1431,7 +1551,8 @@ int f2_write(F2_WRITER *w, uint32_t ino, uint64_t offset, const uint8_t *data,
 {
     *done = 0;
     if (w->failed) return F2_IO;
-    w->keep = w->reserved;
+    /* Replacing blocks takes no space for good. New ones need the reserve. */
+    w->keep = w->reserved / 2;
     return length ? finish_request(w, write_file(w, ino, offset, data, length, now, done)) : F2_OK;
 }
 
@@ -1690,14 +1811,15 @@ int f2_is_changed(const F2_WRITER *w, uint32_t ino)
     return ino ? find_dirty(w, ino) != NULL : w->dirty_count != 0;
 }
 
-/* What Windows may promise to programs. Without cleaning, the free segments
- * matter as much as the user's share of the blocks. */
+/* What Windows may promise to programs. The logs need some of the space for
+ * themselves, so it can end before the user's share of the blocks does. */
 uint64_t f2_free_blocks(const F2_WRITER *w)
 {
-    uint64_t share = le64(w->pack + 8), room = 0, kept = w->reserved + LOGS;
+    uint64_t share = le64(w->pack + 8), room = w->log[WARM_DATA].room, kept = w->reserved + LOGS;
     share = share > w->blocks ? share - w->blocks : 0;
-    if (w->available > kept) room = (w->available - kept) * BLOCKS_PER_SEGMENT;
-    if (room && w->log[WARM_DATA].alloc == ALLOC_LFS) room += BLOCKS_PER_SEGMENT - w->log[WARM_DATA].next;
+    if (check_room(w, data_step, w->reserved) != F2_OK) return 0;
+    if (w->available > kept) room += (w->available - kept) * BLOCKS_PER_SEGMENT;
+    if (w->slack[0] > DATA_SUMMARIES * BLOCKS_PER_SEGMENT) room += w->slack[0] - DATA_SUMMARIES * BLOCKS_PER_SEGMENT;
     return share < room ? share : room;
 }
 
@@ -1799,7 +1921,7 @@ static int load_volume(F2_WRITER *w)
     if (used[1] != w->nodes || used[0] + used[1] > w->blocks) return F2_BAD;
     status = load_logs(w);
     if (status != F2_OK) return status;
-    w->cursor = w->log[WARM_DATA].segment;
+    w->cursor = w->slack_cursor[0] = w->slack_cursor[1] = w->log[WARM_DATA].segment;
     find_free_segments(w);
     return F2_OK;
 }
@@ -1808,7 +1930,9 @@ static void free_writer(F2_WRITER *w)
 {
     F2_WRITE_OPS ops = w->ops;
     drop_dirty(w);
+    forget_old_records(w);
     if (w->dirty) ops.release(ops.context, w->dirty);
+    if (w->old) ops.release(ops.context, w->old);
     if (w->pack) ops.release(ops.context, w->pack);
     ops.release(ops.context, w);
 }
@@ -1837,7 +1961,10 @@ int f2_writer_open(F2_VOLUME *v, const F2_WRITE_OPS *ops, F2_WRITER **writer)
     uint64_t pack = (uint64_t)(1 + v->payload) * v->block_size;
     uint64_t bytes = pack + (uint64_t)(LOGS + 2) * v->block_size + (uint64_t)segments * (SIT_RECORD_SIZE + 1);
     int status = F2_NO_MEMORY;
-    if (bytes <= UINT32_MAX) w->pack = ops->allocate(ops->context, (uint32_t)bytes);
+    uint32_t table = (segments / SIT_PER_BLOCK(v) + 1) * (uint32_t)sizeof(*w->old);
+    w->old = ops->allocate(ops->context, table);
+    if (w->old) memset(w->old, 0, table);
+    if (w->old && bytes <= UINT32_MAX) w->pack = ops->allocate(ops->context, (uint32_t)bytes);
     if (w->pack) {
         memset(w->pack, 0, (size_t)bytes);
         w->block = w->pack + pack;
