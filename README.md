@@ -7,8 +7,8 @@ for one of them. The driver runs in the Windows kernel without WSL or WinFsp.
 
 **Experimental.** Testing so far has used virtual disks in a Windows 11
 Hyper-V guest. Use a disposable copy of a trusted volume. The driver does
-not enforce Linux ownership, permissions or ACLs. Writing is new and not
-part of any release yet.
+not enforce Linux ownership, permissions or ACLs. Writing is new, so make
+a backup before you allow it.
 
 ## Supported volumes
 

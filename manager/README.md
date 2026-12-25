@@ -56,6 +56,9 @@ test signing while Secure Boot is on. Setup therefore takes these steps:
 With Secure Boot already off, one restart is enough. If you return with
 Secure Boot still on, nothing happens until you turn it off or cancel.
 
+To update, open the new `F2FSwin.exe` and choose **Update...**. The older
+driver keeps working until Windows restarts.
+
 ## On and off
 
 A file system driver cannot be unloaded while Windows runs. **Turn off**

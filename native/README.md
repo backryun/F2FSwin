@@ -324,7 +324,10 @@ These limits remain:
   Compressed, encrypted and fs-verity files cannot be changed.
 * Fragmented volumes are not cleaned, only [filled up](#write-engine), so
   large files end up in pieces. Linux cleans them in the background while
-  they are mounted there. The last few MiB of a volume stay unused.
+  they are mounted there.
+* Windows shows less free space than Linux. The driver keeps up to 30 MiB for
+  its own logs, or 120 MiB with 16 KiB blocks, and does not count the gaps
+  between nodes.
 * The [Windows file cache](#windows-file-cache) is off, so larger files are
   read from the disk each time.
 
