@@ -111,6 +111,7 @@ typedef struct _F2_VCB {
     ULONG NextOpenId;
     BOOLEAN DismountPending; /* logical dismount while the owner still holds VPB_LOCKED */
     BOOLEAN Purging;
+    BOOLEAN PurgeDetached; /* Closed files were left at the detach. */
     volatile LONG CacheCleanups; /* Can drop to zero without Gate. */
     BOOLEAN Dismounted;
     BOOLEAN Removing;
@@ -294,6 +295,7 @@ NTSTATUS F2SetInformation(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp)
 VOID F2FinishDelete(F2_VCB *v, F2_CCB *c);
 VOID F2DropKeptStreams(F2_VCB *v);
 VOID F2PurgeIdleStreams(F2_VCB *v, ULONG allowedOpens);
+VOID F2PurgeDetached(F2_VCB *v); /* At PASSIVE_LEVEL, in a request that Windows did not start inside another. */
 VOID F2Unlock(F2_VCB *v);
 /* The caller supplies room for F2_NAME_MAX characters. Names that Windows
  * cannot use contain substitutes, which F2EncodeName turns back into the

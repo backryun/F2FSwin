@@ -939,6 +939,14 @@ for random access. Read-ahead still in progress after the last close
 can delay a volume lock. The [read-ahead test](tests/Test-GuestReadAhead.ps1)
 uses random access as its control on the `--scattered` disk.
 
+Pages stay in memory after a file is closed, until Windows needs the space.
+Each of these files keeps about 2 KiB of nonpaged pool. The driver drops
+them when a program [locks the volume](#cancellation-and-dismount) and before
+the disk is removed, or right after that if it disappeared. The
+[idle test](tests/Test-GuestIdle.ps1) counts the disk requests of a file that
+was closed seconds before. On writable volumes, a program or mapped file
+leaves memory with its last handle.
+
 The driver's `FastIoRead` routine copies data that is already resident.
 It needs neither an IRP nor the volume lock, so threads reading cached
 data do not wait for each other. The routine declines and leaves the
@@ -1037,7 +1045,7 @@ reports zero bytes transferred.
 Closing the last user handle can leave a file mapped. The driver keeps
 the volume alive until the final close and rejects lock requests while
 the file is mapped. When locking a volume or querying device removal,
-the driver purges idle streams without active views and lets deferred
+the driver purges the pages of files without active views and lets deferred
 closes finish outside the volume lock. It then checks the file object
 count again before granting exclusive access.
 [Test-GuestDismount.ps1](tests/Test-GuestDismount.ps1) checks that a mapped

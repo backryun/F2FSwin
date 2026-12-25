@@ -910,6 +910,9 @@ static NTSTATUS DispatchVolume(PDEVICE_OBJECT device, PIRP irp, PIO_STACK_LOCATI
             status = GetExceptionCode();
             *written = 0;
         }
+        /* A paging request may already hold a stream that this would lock. */
+        if (sp->MajorFunction != IRP_MJ_CLEANUP && sp->MajorFunction != IRP_MJ_CLOSE &&
+            KeGetCurrentIrql() == PASSIVE_LEVEL && IoGetTopLevelIrp() == irp) F2PurgeDetached(v);
         if (v->Dismounted && !v->Retiring && !v->FileObjects) F2ScheduleRetirement(v);
         ExReleaseResourceLite(&v->Gate);
         F2FreeClosed(&closed);
@@ -917,9 +920,8 @@ static NTSTATUS DispatchVolume(PDEVICE_OBJECT device, PIRP irp, PIO_STACK_LOCATI
             ExWaitForRundownProtectionRelease(&cleanup->CachedReads);
             (void)CcUninitializeCacheMap(sp->FileObject, NULL, NULL);
         }
-        /* A mapped read can keep the last cleaned FILE_OBJECT referenced
-         * for minutes. Ask MM to discard unused sections, or mark them for
-         * deletion after the final mapping goes away. An in-use view stays
+        /* Ask MM to discard sections that nobody needs again, or mark them
+         * for deletion after the final mapping goes away. An in-use view stays
          * valid. MM may issue CLOSE for a different open synchronously.
          * The current CLEANUP IRP and its FCB stay live until completion. */
         if (sections) (void)MmForceSectionClosed(sections, TRUE);

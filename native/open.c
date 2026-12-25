@@ -117,18 +117,13 @@ VOID F2DropKeptStreams(F2_VCB *v)
     }
 }
 
-/* Cc may retain a cleaned file object even when no user has a view.
+/* The pages of a closed file stay in memory, and with them its file object.
  * Gate protects the list and pins. Calling Cc or MM can synchronously
- * reenter CLOSE, so retain only this stream and resume at its live link.
- * The lock/remove caller still checks every file object after the walk. */
-VOID F2PurgeIdleStreams(F2_VCB *v, ULONG allowedOpens)
+ * reenter CLOSE, so retain only this stream and resume at its live link. */
+static VOID PurgeStreams(F2_VCB *v, BOOLEAN detached)
 {
-    if (v->Purging || v->CacheCleanups || v->ActiveOpens != allowedOpens ||
-        v->Dismounted || v->Removing || v->LockOwner || v->FileObjects == allowedOpens)
-        return;
-    v->Purging = TRUE;
     PLIST_ENTRY link = v->Files.Flink;
-    while (link != &v->Files && !v->Dismounted && !v->Removing) {
+    while (link != &v->Files && (detached || (!v->Dismounted && !v->Removing))) {
         F2_FCB *f = CONTAINING_RECORD(link, F2_FCB, Link);
         if (!f->References || f->ActiveOpens || f->Node.kind != F2_FILE) {
             link = link->Flink;
@@ -155,6 +150,16 @@ VOID F2PurgeIdleStreams(F2_VCB *v, ULONG allowedOpens)
             if (AbnormalTermination()) v->Purging = FALSE;
         }
     }
+}
+
+/* The lock/remove caller still checks every file object after the walk. */
+VOID F2PurgeIdleStreams(F2_VCB *v, ULONG allowedOpens)
+{
+    if (v->Purging || v->CacheCleanups || v->ActiveOpens != allowedOpens ||
+        v->Dismounted || v->Removing || v->LockOwner || v->FileObjects == allowedOpens)
+        return;
+    v->Purging = TRUE;
+    PurgeStreams(v, FALSE);
     /* Deferred closes can take Gate. Drop all resources before waiting
      * and leave the final object count check to the caller. */
     if (v->FileObjects != allowedOpens && KeGetCurrentIrql() == PASSIVE_LEVEL) {
@@ -166,6 +171,17 @@ VOID F2PurgeIdleStreams(F2_VCB *v, ULONG allowedOpens)
             if (AbnormalTermination()) v->Purging = FALSE;
         }
     }
+    v->Purging = FALSE;
+}
+
+/* The disk is gone or belongs to somebody else now. Without this, closed
+ * files would keep the old volume alive until Windows needs their memory. */
+VOID F2PurgeDetached(F2_VCB *v)
+{
+    if (!v->PurgeDetached || v->Purging || v->CacheCleanups) return;
+    v->PurgeDetached = FALSE;
+    v->Purging = TRUE;
+    PurgeStreams(v, TRUE);
     v->Purging = FALSE;
 }
 
@@ -247,9 +263,12 @@ PSECTION_OBJECT_POINTERS F2ReleaseFile(F2_VCB *v, PFILE_OBJECT file, PEPROCESS p
         --f->ActiveOpens;
         F2Trace(v, L"cleanup", c, 0);
         SetFlag(file->Flags, FO_CLEANUP_COMPLETE);
-        /* Only the pending CLEANUP can keep this open alive for an
-         * out-of-gate MM call. Never pass a pointer out on final CLOSE. */
-        if (!closed && !c->Volume && f->Node.kind == F2_FILE && !f->ActiveOpens &&
+        /* The next open on a read-only volume finds the pages in memory. If
+         * there cannot be one, the caller lets go of them. Only the pending
+         * CLEANUP can keep this open alive for an out-of-gate MM call. Never
+         * pass a pointer out on final CLOSE. */
+        BOOLEAN keep = !v->Writable && !f->CacheDisabled && !v->Dismounted && !v->DismountPending && !v->Removing;
+        if (!closed && !keep && !c->Volume && f->Node.kind == F2_FILE && !f->ActiveOpens &&
             (f->Sections.DataSectionObject || f->Sections.ImageSectionObject))
             return &f->Sections;
     }

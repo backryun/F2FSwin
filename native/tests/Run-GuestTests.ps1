@@ -24,7 +24,7 @@ $boot = (Get-WinEvent -MaxEvents 1 -FilterHashtable @{
 # Test-GuestMount.ps1 option of each fixture, then its Test-Guest*.ps1 scripts.
 $plan = [ordered]@{
     ''                     = 'Read', 'Times', 'Sparse', 'Dirty', 'Space', 'Extents', 'Locks -Modern'
-    '-Sample'              = 'Dismount', 'Dismount -MappedView', 'Sample', 'Cancel', 'Cancel -Cached',
+    '-Sample'              = 'Idle', 'Dismount', 'Dismount -MappedView', 'Sample', 'Cancel', 'Cancel -Cached',
                              'Extents -Sample', 'Locks -Sample', 'FastRead', 'Programs', 'Open', 'Parallel', 'Pause'
     '-Links'               = 'Links', 'Locks', 'Stat'
     '-Lookup'              = 'Lookup', 'Lookup -Filtered', 'Lookup -ListedId'
