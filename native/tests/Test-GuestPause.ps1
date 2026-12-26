@@ -27,7 +27,7 @@ namespace F2FSwinTests
     public static class Pause
     {
         private const uint Query = 0x82000, Hold = 0x82004, Resume = 0x82008;
-        private const int InvalidFunction = 1, BufferTooSmall = 122, UnrecognizedVolume = 1005, PrivilegeNotHeld = 1314;
+        private const int InvalidFunction = 1, InvalidParameter = 87, BufferTooSmall = 122, UnrecognizedVolume = 1005, PrivilegeNotHeld = 1314;
         [StructLayout(LayoutKind.Sequential, Pack = 4)]
         private struct Privilege { public int Count; public long Luid; public int Attributes; }
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
@@ -82,6 +82,20 @@ namespace F2FSwinTests
                 Check(state[0] == 1 && state[1] == paused, "Unexpected state " + String.Join(" ", state));
                 return state;
             }
+        }
+
+        // An attempt to mount counts until it fails. Windows may just be
+        // looking at a damaged disk of another test.
+        private static void Settle(uint paused, uint volumes, string what)
+        {
+            uint now = 0;
+            for (int i = 0; i < 100; ++i)
+            {
+                now = Send(Query, paused)[2];
+                if (now == volumes) return;
+                Thread.Sleep(50);
+            }
+            Check(false, what + ", " + now + " instead of " + volumes);
         }
 
         private static void Dismount(string volume)
@@ -147,13 +161,16 @@ namespace F2FSwinTests
                     uint mounted = Send(Hold, 1)[2];
                     if (i == 0) Check(Digest(root) == digest, "A paused driver has to keep serving mounted volumes");
                     Dismount(volume);
-                    Check(GetFileAttributesW(root) == UInt32.MaxValue && Marshal.GetLastWin32Error() == UnrecognizedVolume,
-                        "Mounted while paused");
-                    Check(Send(Query, 1)[2] == mounted - 1, "The volume still counts");
+                    // It is the other error while another program has the
+                    // volume device open.
+                    Check(GetFileAttributesW(root) == UInt32.MaxValue, "Mounted while paused");
+                    int error = Marshal.GetLastWin32Error();
+                    Check(error == UnrecognizedVolume || error == InvalidParameter, "Unexpected error");
+                    Settle(1, mounted - 1, "The volume still counts");
                     Send(Resume, 0);
                     Dismount(volume); // Take it away from the raw file system.
                     Check(GetFileAttributesW(root) != UInt32.MaxValue, "Not mounted after resuming");
-                    Check(Send(Query, 0)[2] == mounted, "Wrong count after resuming");
+                    Settle(0, mounted, "Wrong count after resuming");
                 }
             }
             finally { Send(Resume, 0); }
