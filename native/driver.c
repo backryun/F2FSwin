@@ -818,6 +818,8 @@ static NTSTATUS VolumeRequest(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp,
 {
     UCHAR op = sp->MajorFunction;
     PFILE_OBJECT file = sp->FileObject;
+    if (op == IRP_MJ_CREATE || op == IRP_MJ_READ || op == IRP_MJ_WRITE || op == IRP_MJ_SET_INFORMATION ||
+        op == IRP_MJ_DIRECTORY_CONTROL) v->LastUse = KeQueryInterruptTime();
     if (op == IRP_MJ_SHUTDOWN || op == IRP_MJ_FLUSH_BUFFERS) {
         if (v->Dismounted || v->DismountPending || v->Removing || v->Retiring) return STATUS_SUCCESS;
         F2_CCB *flushed = file ? file->FsContext2 : NULL;

@@ -94,6 +94,11 @@ int f2_remove(F2_WRITER *w, uint32_t parent, const uint8_t *name, uint32_t lengt
 int f2_rename(F2_WRITER *w, uint32_t old_parent, const uint8_t *old_name, uint32_t old_length,
               uint32_t new_parent, const uint8_t *new_name, uint32_t new_length,
               int replace, const F2_TIME *now);
+/* Whether few segments are free as a whole, while another is at most half
+ * full. New files end up in pieces then. The caller can clean one segment at
+ * a time, f2_clean(w, 1), when nobody else needs the disk. That never moves
+ * more blocks than it frees. */
+int f2_is_worn(const F2_WRITER *w);
 /* Move at least one segment's worth of blocks together, and more until this
  * many have moved. The next commit then has free segments again. F2_FULL
  * means that there is nothing to gain. */

@@ -154,6 +154,7 @@ public static class Writes {
         Versions(t);
         Space(root, t);
         Fragments(root, t);
+        Quiet(root, t);
         Copies(t, work);
         Threads(t, work);
         Random(t, work);
@@ -637,6 +638,8 @@ public static class Writes {
         Done();
     }
 
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool DeviceIoControl(SafeFileHandle handle, uint code, IntPtr input, int size, IntPtr output, int capacity, out int got, IntPtr overlapped);
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern bool ReadFile(SafeFileHandle handle, IntPtr buffer, int length, out int read, IntPtr overlapped);
     static byte[] Unbuffered(string path) {
@@ -1140,6 +1143,68 @@ public static class Writes {
         Same(folder + "large", large);
         Directory.Delete(folder, true);
         using (SafeFileHandle volume = CreateFileW("\\\\.\\" + root.TrimEnd('\\'), 0x40000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero)) FlushFileBuffers(volume);
+        Done();
+    }
+
+    // In how many places on the volume the contents of a file are.
+    static int Pieces(string path) {
+        int count = 0;
+        long next = 0, last = -1;
+        IntPtr memory = Marshal.AllocHGlobal(65536);
+        try {
+            using (SafeFileHandle h = CreateFileW(path, 0x80000000, 7, IntPtr.Zero, 3, 0, IntPtr.Zero))
+            for (bool more = true; more;) {
+                int got;
+                Marshal.WriteInt64(memory, next);
+                more = !DeviceIoControl(h, 0x90073, memory, 8, memory, 65536, out got, IntPtr.Zero);
+                Is(!more || Marshal.GetLastWin32Error() == 234, "error " + Marshal.GetLastWin32Error() + " for the places of " + path);
+                long start = Marshal.ReadInt64(memory, 8);
+                for (int i = 0, n = Marshal.ReadInt32(memory); i < n; ++i) {
+                    next = Marshal.ReadInt64(memory, 16 + 16 * i);
+                    long at = Marshal.ReadInt64(memory, 24 + 16 * i);
+                    if (at != last) ++count;
+                    last = at + next - start;
+                    start = next;
+                }
+            }
+        } finally {
+            Marshal.FreeHGlobal(memory);
+        }
+        return count;
+    }
+
+    // Once nobody has used the volume for ten seconds, the driver empties
+    // segments. After that, a large file needs only a few places.
+    static void Quiet(string root, string t) {
+        DriveInfo drive = new DriveInfo(root);
+        if (drive.AvailableFreeSpace > 200 << 20) return; // Takes too long to fill.
+        Begin("a quiet volume is cleaned");
+        string folder = t + "quiet\\";
+        Directory.CreateDirectory(folder);
+        Action flush = () => {
+            using (SafeFileHandle volume = CreateFileW("\\\\.\\" + root.TrimEnd('\\'), 0x40000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero)) FlushFileBuffers(volume);
+        };
+        int n = 0;
+        try { for (; n < 5000; ++n) File.WriteAllBytes(folder + n, Data(n, 60000)); }
+        catch (IOException e) { Is((Marshal.GetHRForException(e) & 0xFFFF) == 112, "disk full: " + e.Message); }
+        for (int i = 0; i <= n; ++i) if (i % 4 != 0 || i == n) File.Delete(folder + i);
+        flush();
+        uint sectors, bytes, unused, total;
+        Is(GetDiskFreeSpaceW(root, out sectors, out bytes, out unused, out total), "block size");
+        byte[] large = Data(6, (int)Math.Min(4 * 512 * sectors * bytes, drive.AvailableFreeSpace / 4)); // Four segments.
+        File.WriteAllBytes(folder + "large", large);
+        int before = Pieces(folder + "large");
+        File.Delete(folder + "large");
+        flush();
+        Thread.Sleep(30000);
+        File.WriteAllBytes(folder + "large", large);
+        int after = Pieces(folder + "large");
+        // With larger blocks, a volume this small always keeps whole segments free.
+        Is(after <= 8 && (before > 3 * after || sectors * bytes > 4096), "a large file is in " + before + " places before and in " + after + " after a pause");
+        Same(folder + "large", large);
+        for (int i = 0; i < n; i += 4) Same(folder + i, Data(i, 60000));
+        Directory.Delete(folder, true);
+        flush();
         Done();
     }
 

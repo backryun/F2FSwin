@@ -6,7 +6,12 @@
  * Readers without Gate finish before anything changes. The engine shows every
  * change at once, but only a checkpoint makes it durable. One is due a few
  * seconds after a change. */
-#define COMMIT_DELAY (-5ll * 10 * 1000 * 1000)
+#define COMMIT_DELAY (5ll * 10 * 1000 * 1000)
+/* A worn volume gets cleaned after this time without requests, with pauses
+ * in between that are longer than the work. */
+#define QUIET_TIME (10ll * 10 * 1000 * 1000)
+#define CLEAN_PAUSE (2ll * 100 * 10 * 1000)
+#define CLEAN_REST 4
 /* How much one request may move to make room. */
 #define CLEAN_ROUNDS 8u
 #define CLEAN_BYTES (4u * 1024 * 1024)
@@ -105,6 +110,7 @@ static void Release(void *context, void *memory)
     ExFreePoolWithTag(memory, F2_TAG);
 }
 
+static VOID CleanQuietly(F2_VCB *v);
 static IO_WORKITEM_ROUTINE CommitWorker;
 _Use_decl_annotations_
 static VOID CommitWorker(PDEVICE_OBJECT device, PVOID context)
@@ -118,7 +124,8 @@ static VOID CommitWorker(PDEVICE_OBJECT device, PVOID context)
     FsRtlEnterFileSystem();
     F2AcquireGate(v);
     InterlockedExchange(&v->CommitQueued, 0);
-    if (!v->Dismounted && !v->Removing) (void)F2Commit(v);
+    v->CommitWaits = FALSE;
+    if (!v->Dismounted && !v->Removing && NT_SUCCESS(F2Commit(v))) CleanQuietly(v);
     F2PurgeLate(v);
     ExReleaseResourceLite(&v->Gate);
     FsRtlExitFileSystem();
@@ -220,7 +227,8 @@ static NTSTATUS Begin(F2_VCB *v)
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS End(F2_VCB *v, int code)
+/* What the engine said about a change. */
+static NTSTATUS Check(F2_VCB *v, int code)
 {
     if (v->Out.Failed) code = F2_IO;
     DropViews(v);
@@ -237,12 +245,26 @@ static NTSTATUS End(F2_VCB *v, int code)
         return NT_SUCCESS(status) ? STATUS_IO_DEVICE_ERROR : status;
     }
     }
-    if (f2_is_changed(v->Writer, 0) && !InterlockedExchange(&v->CommitQueued, 1)) {
-        LARGE_INTEGER delay;
-        delay.QuadPart = COMMIT_DELAY;
-        KeSetTimer(&v->CommitTimer, delay, &v->CommitDpc);
-    }
     return STATUS_SUCCESS;
+}
+
+/* Called with Gate held. Either a commit is due, or in quiet times another
+ * segment to clean. A commit does not wait for that. */
+static VOID Schedule(F2_VCB *v, LONGLONG delay, BOOLEAN quiet)
+{
+    if (InterlockedExchange(&v->CommitQueued, 1) &&
+        (quiet || !v->CommitWaits || !KeCancelTimer(&v->CommitTimer))) return;
+    LARGE_INTEGER due;
+    due.QuadPart = -delay;
+    v->CommitWaits = quiet;
+    KeSetTimer(&v->CommitTimer, due, &v->CommitDpc);
+}
+
+static NTSTATUS End(F2_VCB *v, int code)
+{
+    NTSTATUS status = Check(v, code);
+    if (NT_SUCCESS(status) && f2_is_changed(v->Writer, 0)) Schedule(v, COMMIT_DELAY, FALSE);
+    return status;
 }
 
 /* A checkpoint moves every inode that changed. */
@@ -261,6 +283,25 @@ NTSTATUS F2Commit(F2_VCB *v)
         if (f->Changed) Refresh(v, f);
     }
     return status;
+}
+
+/* Whole free segments keep large files in one piece. Get some back while
+ * nobody needs the disk, but only after something was written, so that a
+ * volume that is just read stays as it is. Every step ends with a commit. */
+static VOID CleanQuietly(F2_VCB *v)
+{
+    if (!v->Writer || v->Dismounted || v->DismountPending || v->Removing || v->LockOwner || v->Stopping ||
+        !f2_is_worn(v->Writer)) return;
+    ULONGLONG start = KeQueryInterruptTime(), quiet = start - v->LastUse;
+    if (quiet < QUIET_TIME) {
+        Schedule(v, QUIET_TIME - (LONGLONG)quiet, TRUE);
+        return;
+    }
+    if (!NT_SUCCESS(Begin(v))) return;
+    NTSTATUS status = Check(v, f2_clean(v->Writer, 1));
+    if (!NT_SUCCESS(F2Commit(v)) || !NT_SUCCESS(status)) return;
+    LONGLONG took = (LONGLONG)(KeQueryInterruptTime() - start);
+    Schedule(v, max(CLEAN_PAUSE, CLEAN_REST * took), TRUE);
 }
 
 /* Blocks that were freed since the last checkpoint come back with the next

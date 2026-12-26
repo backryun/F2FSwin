@@ -329,9 +329,8 @@ These limits remain:
   [New symbolic links](#hard-links-and-symbolic-links) need a relative
   target. A new hard link never replaces an existing file. Compressed,
   encrypted and fs-verity files cannot be changed.
-* Fragmented volumes are only [cleaned](#write-engine) when a request does
-  not find room otherwise, so large files can end up in pieces. Linux also
-  cleans in the background.
+* After heavy use, a large file can end up in pieces until the volume has
+  been quiet for a while and the driver could [clean it](#cleaning).
 * Windows shows less free space than Linux. The driver keeps up to 30 MiB for
   its own logs, or 120 MiB with 16 KiB blocks, and does not count the gaps
   between nodes.
@@ -376,6 +375,22 @@ opened without sharing write access while a writable view of it exists.
 
 After a failed write, a view still shows its changes, but flushing it fails
 and reading the file returns the last checkpoint.
+
+### Cleaning
+
+New data goes to whole free segments of 2 MiB, or 8 MiB with 16 KiB blocks,
+so that a large file stays in one piece. After a lot of use, few of them may
+be left, although there is enough free space between other data. When a
+volume that somebody wrote to has been quiet for ten seconds, the driver
+moves the blocks of the emptiest segment to other places, writes a checkpoint
+and then rests for at least four times as long as that took. A request in
+between waits for one segment at most.
+
+It goes on until an eighth of the volume is free in whole segments, at most
+512 of them. It only touches segments that are at most half full, so it never
+moves more than it gains, and a volume that nobody changed since it was
+mounted stays as it is. If a request finds the volume full before that, the
+[write engine](#write-engine) cleans at once, whatever the segments hold.
 
 ## Write engine
 
@@ -434,6 +449,8 @@ would not make up another segment. Pinned files stay where they are, and so
 does a segment whose reverse mapping is wrong. When a request finds the
 volume full, the driver commits first and then cleans up to eight times,
 about 4 MiB each. The free space that Windows shows counts on that.
+`f2_is_worn` tells the driver when [cleaning](#cleaning) is worth it before
+that.
 
 Contents stay in the inode as long as they fit, like in Linux. After that
 they get a block and never return. A gap in front of new data takes no

@@ -118,6 +118,8 @@ def bind_writer(dll):
     dll.f2_extents.restype = c.c_int
     dll.f2_clean.argtypes = [c.c_void_p, c.c_uint32]
     dll.f2_clean.restype = c.c_int
+    dll.f2_is_worn.argtypes = [c.c_void_p]
+    dll.f2_is_worn.restype = c.c_int
     dll.f2_commit.argtypes = [c.c_void_p]
     dll.f2_commit.restype = c.c_int
 
@@ -2026,6 +2028,63 @@ def test_cleaning(dll, name):
     assert total > 2, total
 
 
+def pieces(volume, node, size):
+    """In how many places the blocks of a file are."""
+    page, start, used, count, last = (c.c_int64 * 2)(), c.c_uint64(0), c.c_uint32(), 0, None
+    while start.value * size < node.size:
+        status = volume.dll.f2_extents(volume.handle, c.byref(node), c.byref(start), page, 1, c.byref(used), None)
+        assert status in (OK, END) and used.value == 1 and page[0] > start.value, status
+        count += page[1] != last
+        last = page[1] + page[0] - start.value
+        start.value = page[0]
+    return count
+
+
+def test_tidying(dll, name):
+    """What the driver does in quiet moments: whole segments become free, one
+    at a time, until there are enough. Then a large file stays in one piece."""
+    parts = []
+    for tidy in (False, True):
+        disk = Disk(load(name), mixed=True)
+        disk.log = None
+        with writing(dll, disk) as (volume, writer):
+            model, usage, rounds = Tree(volume), commit(dll, disk, writer), 0
+            size, reserve, segments = usage.size, u32(usage.head, 24), u32(disk.data, 1024 + 68)
+            enough = reserve + 6 + min(segments // 8, 512)
+            contents = tree(volume)
+            while tidy and dll.f2_is_worn(writer):
+                before, rounds = usage, rounds + 1
+                assert before.free < enough and rounds < segments, (before.free, enough, rounds)
+                assert dll.f2_clean(writer, 1) == OK
+                usage = commit(dll, disk, writer)
+                assert usage.valid == before.valid and len(usage.nat) == len(before.nat)
+                # A victim is at most half full, so this moves no more than it frees.
+                old, new = (Counter((at - u.main) // BLOCKS_PER_SEGMENT for at in u.live) for u in (before, usage))
+                gone = [count for segment, count in old.items() if segment not in new]
+                assert gone and min(gone) <= BLOCKS_PER_SEGMENT // 2, gone
+                assert len(usage.data.keys() - before.data.keys()) <= BLOCKS_PER_SEGMENT // 2
+            if tidy:
+                assert tree(volume) == contents == read_tree(dll, disk)[1]
+                check_disk(dll, disk, model)
+                left = Counter((at - usage.main) // BLOCKS_PER_SEGMENT for at in usage.live)
+                small = [segment for segment, count in left.items()
+                         if count <= BLOCKS_PER_SEGMENT // 2 and segment not in usage.current]
+                assert usage.free >= enough or len(small) <= 6, (usage.free, enough, len(small))
+            pages = min(dll.f2_free_blocks(writer) // 2, 3000)
+            ino = create(dll, writer, 3, b"large")
+            for at in range(0, pages, 256):
+                write(dll, writer, ino, at * size, random.Random(at).randbytes(min(pages - at, 256) * size))
+            commit(dll, disk, writer)
+            parts.append(pieces(volume, volume.inode(ino), size))
+    # A new volume has nothing to tidy.
+    if name.startswith("worn "):
+        assert rounds and parts[1] <= pages // BLOCKS_PER_SEGMENT + 2, (rounds, pages, parts)
+        assert pages < 1000 or parts[1] < parts[0], (rounds, pages, parts)
+    else:
+        assert not rounds and parts[0] == parts[1] <= pages // BLOCKS_PER_SEGMENT + 2, (rounds, pages, parts)
+    return rounds
+
+
 def test_cleaning_at_the_limit(dll, name):
     """Without a free segment to spare, only as much moves as has a place."""
     disk, rng, total = Disk(load(name), mixed=True), random.Random(5), 0
@@ -2668,6 +2727,7 @@ def main():
         ("test_slack_for_names", ["worn linux-7.3.8", "worn sizes-4096-7.4", "worn sizes-16384-7.4"],
          "new names stop before the logs of a commit run out of blocks"),
         ("test_cleaning", used + ["worn xattr-7.3.8"], "cleaning turns the free blocks between others into free segments"),
+        ("test_tidying", used + sizes, "a quiet volume gets whole free segments, and large files stay in one piece"),
         ("test_cleaning_at_the_limit", used, "cleaning does not take segments from the reserve"),
         ("test_cleaning_without_room", used, "cleaning leaves room for the nodes that move along"),
         ("test_cleaning_when_full", used, "a worn volume takes as much as it promises"),

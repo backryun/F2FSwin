@@ -12,6 +12,8 @@
 #define COLD_NODE_LOG (DATA_SUMMARIES + 2u)
 #define FOOTER_COLD 1u
 #define FOOTER_MARKS (LOG_FSYNC | LOG_DENTRY)
+/* With 4 KiB blocks, 1 GiB in one piece is enough for the next large files. */
+#define MOST_WHOLE_SEGMENTS 512u
 #define SEGMENT_BUSY 1u /* In use by the last checkpoint or taken since. */
 #define SEGMENT_DIRTY 2u /* The record differs from the SIT block. */
 #define SEGMENT_SLACK 4u /* Has free blocks between those in use. */
@@ -1870,8 +1872,9 @@ static int move_node(F2_WRITER *w, uint32_t address, uint32_t nid)
 }
 
 /* The segment with the fewest blocks that the free ones of others can take
- * in. Without that, cleaning would only move the free space around. */
-static int find_victim(const F2_WRITER *w, uint32_t *segment)
+ * in. Without that, cleaning would only move the free space around. Returns
+ * the number of its blocks, or zero if there is none. */
+static uint32_t find_victim(const F2_WRITER *w, uint32_t *segment)
 {
     uint32_t best = BLOCKS_PER_SEGMENT, segments;
     for (uint32_t i = 0; i < main_segments(w->v); ++i) {
@@ -1885,7 +1888,7 @@ static int find_victim(const F2_WRITER *w, uint32_t *segment)
         best = blocks;
         *segment = i;
     }
-    return best < BLOCKS_PER_SEGMENT;
+    return best < BLOCKS_PER_SEGMENT ? best : 0;
 }
 
 static int empty_segment(F2_WRITER *w, uint32_t segment, uint8_t *summary, uint32_t *moved)
@@ -1908,6 +1911,15 @@ static int empty_segment(F2_WRITER *w, uint32_t segment, uint8_t *summary, uint3
         *moved += status == F2_OK;
     }
     return status;
+}
+
+int f2_is_worn(const F2_WRITER *w)
+{
+    uint32_t segment, blocks, whole = main_segments(w->v) / 8;
+    if (whole > MOST_WHOLE_SEGMENTS) whole = MOST_WHOLE_SEGMENTS;
+    if (w->failed || w->available >= (uint64_t)w->reserved + LOGS + whole) return 0;
+    blocks = find_victim(w, &segment);
+    return blocks && blocks <= BLOCKS_PER_SEGMENT / 2;
 }
 
 int f2_clean(F2_WRITER *w, uint32_t blocks)

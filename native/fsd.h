@@ -148,6 +148,8 @@ typedef struct _F2_VCB {
     KDPC CommitDpc;
     PIO_WORKITEM CommitWork;
     volatile LONG CommitQueued;
+    BOOLEAN CommitWaits; /* Until the volume is quiet, since nothing has changed. */
+    ULONGLONG LastUse; /* The interrupt time of the last request for contents or names. */
     struct _F2_LINK_INDEX *LinkIndex;
     ULONG LinkEpoch; /* Changes whenever verification or detach drops the index. */
     struct _F2_NAMES *Names;
