@@ -676,7 +676,12 @@ static NTSTATUS FileSystemControl(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCA
         F2Unlock(v);
         return STATUS_SUCCESS;
     case FSCTL_DISMOUNT_VOLUME:
-        if (v->LockOwner != sp->FileObject || v->FileObjects != 1) return STATUS_ACCESS_DENIED;
+        if (v->LockOwner != sp->FileObject || v->FileObjects != 1) {
+            /* Windows asks this before it takes a disk offline, and does so
+             * whatever the answer is. */
+            if (!v->Dismounted && !v->Removing) (void)F2Commit(v);
+            return STATUS_ACCESS_DENIED;
+        }
         /* The exclusive owner must be able to unlock after dismount.
          * Do not publish a replacement VPB while that lock is held. */
         v->DismountPending = TRUE;

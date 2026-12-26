@@ -116,8 +116,24 @@ function Test-ClosedFile {
     Remove-Item -LiteralPath $path
     'PASS a closed file is read from memory, and a change of it is seen'
 }
+# Windows does not ask before it takes a disk offline. What a program wrote
+# just before that has to be there afterwards.
+function Test-Offline {
+    $path = $root + 'offline.bin'
+    $data = New-Object byte[] 300000
+    (New-Object Random 32).NextBytes($data)
+    [IO.File]::WriteAllBytes($path, $data)
+    Set-Disk -Number $part[0].DiskNumber -IsOffline $true
+    Set-Disk -Number $part[0].DiskNumber -IsOffline $false
+    for ($i = 0; $i -lt 40 -and !(Test-Path -LiteralPath $path); ++$i) { Start-Sleep -Milliseconds 250 }
+    $now = [IO.File]::ReadAllBytes($path)
+    if (![Linq.Enumerable]::SequenceEqual([byte[]]$now, [byte[]]$data)) { throw 'Lost the last change before the disk went offline.' }
+    Remove-Item -LiteralPath $path
+    'PASS a file written just before the disk goes offline'
+}
 if ($Phase -eq 'Change') {
     Test-ClosedFile
+    Test-Offline
     [F2FSwinTests.Writes]::Change($root, $work)
 }
 [F2FSwinTests.Writes]::Compare($root, $work)

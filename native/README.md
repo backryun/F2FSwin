@@ -309,8 +309,8 @@ not exist here: every user of the PC can change every file.
 Data goes to free blocks and only counts from the next checkpoint. After a
 crash or a power failure, the volume is as it was at the last one. The
 driver writes a checkpoint five seconds after a change, when a program
-flushes a file, before the volume is locked or safely removed, and at
-shutdown. With `FILE_FLAG_WRITE_THROUGH`, each request gets its own.
+flushes a file, before the volume is locked, taken offline or safely removed,
+and at shutdown. With `FILE_FLAG_WRITE_THROUGH`, each request gets its own.
 
 Since the blocks only have to be on the disk by then, [the driver](pending.c)
 collects adjacent ones in up to 2 MiB of memory and writes 1 MiB at a time.
