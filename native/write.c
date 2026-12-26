@@ -506,7 +506,7 @@ static UNICODE_STRING LastPart(PCUNICODE_STRING path)
 BOOLEAN F2IsReadOnly(const F2_NODE *node)
 {
     return node->kind != F2_DIR && node->kind != F2_SYMLINK &&
-        (!(node->mode & 0222) || node->unsupported || node->verity || node->cluster_pages || node->compression);
+        (!(node->mode & 0222) || node->unsupported || node->verity);
 }
 
 /* Write and truncate requests keep new sections out until they are done.

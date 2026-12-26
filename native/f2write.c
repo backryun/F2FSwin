@@ -32,6 +32,8 @@
 #define INODE_INHERITED (0x08u | 0x40u | 0x80u | INODE_DIRECTORY_ONLY) /* With sync, no dump, no atime. */
 #define DEFAULT_XATTR_WORDS 50u
 #define XATTR_DEFAULT_ACL 3u
+#define INODE_RELEASED 0x80u /* Linux does not change this compressed file either. */
+#define INODE_SAVED 384u /* What compression saves. These blocks stay counted. */
 #define INODE_EXTENT 348u /* The largest mapping, a hint that Linux reads through. */
 #define FEATURE_QUOTA 0x0080u
 #define CP_RESERVED_SEGMENTS 24u
@@ -87,6 +89,9 @@ struct F2_WRITER {
     F2_PENDING view; /* Lets the parser read what is not committed yet. */
     uint64_t blocks; /* Allocated and reserved, as counted by the checkpoint. */
     uint64_t promised; /* Kept for files that change in memory. */
+    /* While blocks of a compressed file go: pages in a cluster, whether the
+     * markers count, where the current cluster ends, and how much less it saves. */
+    struct { uint32_t pages, end; int counted; int64_t saved; } cut;
     uint32_t nodes, inodes;
     uint32_t taken; /* Node numbers that are not free before the next commit. */
     int failed;
@@ -590,6 +595,13 @@ static int drop_node(F2_WRITER *w, F2_DIRTY node)
 
 static int drop_data(F2_WRITER *w, uint32_t address, const F2_DIRTY *node, uint32_t slot)
 {
+    if (address == COMPRESS_ADDR) {
+        if (!w->cut.pages || slot % w->cut.pages) return F2_BAD;
+        w->cut.end = slot + w->cut.pages;
+        w->cut.saved += w->cut.pages;
+        return w->cut.counted ? count_block(w, node->ino, 0) : F2_OK;
+    }
+    if (slot < w->cut.end && address != UINT32_MAX) --w->cut.saved;
     if (address != UINT32_MAX) {
         int status = check_owned(w, w->v, address, node->nid, node->version, slot);
         if (status == F2_OK) status = drop_block(w, address, 0);
@@ -620,8 +632,8 @@ typedef struct {
 
 static int set_path(const F2_VOLUME *v, const F2_NODE *node, uint64_t page, F2_PLACE *at)
 {
-    uint32_t n = POINTERS(v), root;
-    uint64_t wide = (uint64_t)n * n;
+    uint32_t n = POINTERS(v), slots = direct_slots(v, node), root;
+    uint64_t wide = (uint64_t)slots * n;
     memset(at, 0, sizeof(*at));
     at->nid[0] = node->ino;
     if (page < node->addresses) {
@@ -630,28 +642,28 @@ static int set_path(const F2_VOLUME *v, const F2_NODE *node, uint64_t page, F2_P
         return F2_OK;
     }
     page -= node->addresses;
-    if (page < 2u * n) {
-        root = (uint32_t)(page / n);
+    if (page < 2u * slots) {
+        root = (uint32_t)(page / slots);
         at->depth = 1;
         at->offset[1] = 1 + root;
-    } else if ((page -= 2u * n) < 2u * wide) {
+    } else if ((page -= 2u * slots) < 2u * wide) {
         root = 2 + (uint32_t)(page / wide);
         at->depth = 2;
-        at->position[1] = (uint32_t)(page / n % n);
+        at->position[1] = (uint32_t)(page / slots % n);
         at->offset[1] = 3 + (root - 2) * (n + 1);
         at->offset[2] = at->offset[1] + 1 + at->position[1];
     } else if ((page -= 2u * wide) < wide * n) {
         root = 4;
         at->depth = 3;
         at->position[1] = (uint32_t)(page / wide);
-        at->position[2] = (uint32_t)(page / n % n);
+        at->position[2] = (uint32_t)(page / slots % n);
         at->offset[1] = 5 + 2 * n;
         at->offset[2] = at->offset[1] + 1 + at->position[1] * (n + 1);
         at->offset[3] = at->offset[2] + 1 + at->position[2];
     } else {
         return F2_BAD;
     }
-    at->slot = (uint32_t)(page % n);
+    at->slot = (uint32_t)(page % slots);
     at->position[0] = INODE_NIDS(v) + 4 * root;
     at->position[1] *= 4;
     at->position[2] *= 4;
@@ -749,19 +761,22 @@ static int replace_page(F2_WRITER *w, const F2_NODE *node, uint64_t page, uint32
 }
 
 /* Give back the pages of a subtree from the given one on. If that is its
- * first one, the node goes as well. Level 0 holds the addresses of data. */
-static int cut_node(F2_WRITER *w, uint32_t ino, uint32_t nid, uint32_t offset, uint32_t level, uint64_t first)
+ * first one, the node goes as well. Level 0 holds the addresses of data,
+ * but not always in all of its slots. */
+static int cut_node(F2_WRITER *w, uint32_t ino, uint32_t nid, uint32_t offset, uint32_t level, uint32_t direct,
+                    uint64_t first)
 {
     static const unsigned slots[] = { NODE_PAGE, CP_FIRST_PAGE, CP_SECOND_PAGE };
     uint32_t n = POINTERS(w->v);
-    uint64_t width = level == 0 ? 1 : level == 1 ? n : (uint64_t)n * n;
+    uint64_t width = level == 0 ? 1 : level == 1 ? direct : (uint64_t)direct * n;
     F2_DIRTY node, *changed;
     int status = look_node(w, nid, ino, offset, slots[level], &node);
+    w->cut.end = 0;
     for (uint32_t i = (uint32_t)(first / width); status == F2_OK && i < n; ++i) {
         uint32_t child = le32(node.page + 4 * i);
         uint64_t rest = i == first / width ? first % width : 0;
         if (!child) continue;
-        status = level ? cut_node(w, ino, child, offset + 1 + i * (level == 2 ? n + 1 : 1), level - 1, rest) :
+        status = level ? cut_node(w, ino, child, offset + 1 + i * (level == 2 ? n + 1 : 1), level - 1, direct, rest) :
             drop_data(w, child, &node, i);
         if (status != F2_OK || !first || rest) continue;
         status = change_node(w, nid, ino, offset, &changed);
@@ -772,16 +787,81 @@ static int cut_node(F2_WRITER *w, uint32_t ino, uint32_t nid, uint32_t offset, u
     return status == F2_OK && !first ? drop_node(w, node) : status;
 }
 
+/* The engine does not compress. Before it changes a compressed cluster, it
+ * stores the contents as plain pages up to node->size. Linux reads files with
+ * both kinds. All slots of a cluster are in one node. F2_FULL leaves the
+ * cluster as it was. */
+static int open_cluster(F2_WRITER *w, const F2_NODE *node, uint64_t page)
+{
+    F2_VOLUME *v = w->v;
+    uint32_t count = node->cluster_pages, size = v->block_size, packed = 0, before = 0, done = 0;
+    uint16_t step[LOGS] = { [WARM_NODE_LOG] = 2, [COLD_NODE_LOG] = 2 };
+    F2_PLACE at;
+    F2_DIRTY *leaf;
+    if (!count) return F2_OK;
+    page -= page % count;
+    int status = find_page(w, node, page, &at);
+    if (status != F2_OK || at.address != COMPRESS_ADDR) return status;
+    if (v->features & FEATURE_QUOTA) return F2_UNSUPPORTED;
+    uint64_t bytes = node->size > page * size ? node->size - page * size : 0;
+    if (bytes > (uint64_t)count * size) bytes = (uint64_t)count * size;
+    uint32_t after = (uint32_t)((bytes + size - 1) / size);
+    step[WARM_DATA] = (uint16_t)after;
+    status = change_node(w, at.nid[at.depth], node->ino, at.offset[at.depth], &leaf);
+    if (status != F2_OK) return status;
+    uint8_t *slots = leaf->page + at.position[at.depth];
+    for (uint32_t i = 1; i < count; ++i) {
+        packed += is_written(le32(slots + 4 * i));
+        before += le32(slots + 4 * i) != 0;
+    }
+    uint8_t *saved = find_dirty(w, node->ino)->page + INODE_SAVED;
+    if (le64(saved)) ++before; /* The marker. */
+    if (after > before && !has_space(w, after - before)) return F2_FULL;
+    status = check_room(w, step, w->reserved);
+    if (status != F2_OK) return status;
+    if (packed >= count || (le64(saved) && le64(saved) < count - packed)) return F2_UNSUPPORTED;
+
+    uint8_t *plain = w->ops.allocate(w->ops.context, count * size);
+    if (!plain) return F2_NO_MEMORY;
+    memset(plain, 0, (size_t)count * size);
+    status = bytes ? f2_read(v, node, page * size, plain, (uint32_t)bytes, &done) : F2_OK;
+    if (status == F2_OK && bytes && done != bytes) status = F2_BAD;
+    v->decoded = v->previous = NULL;
+    for (uint32_t i = 1; status == F2_OK && i < count; ++i) {
+        uint32_t address = le32(slots + 4 * i);
+        if (!is_written(address)) continue;
+        status = check_owned(w, v, address, leaf->nid, leaf->version, at.slot + i);
+        if (status == F2_OK) status = drop_block(w, address, 0);
+    }
+    for (uint32_t i = 0; status == F2_OK && i < count; ++i) {
+        uint32_t address = 0;
+        if (i < after) status = take_block(w, WARM_DATA, leaf->nid, leaf->version, at.slot + i, &address);
+        if (status == F2_OK && address) status = write_fs_block(w, address, plain + (size_t)i * size);
+        put32(slots + 4 * i, address);
+    }
+    w->ops.release(w->ops.context, plain);
+    if (status != F2_OK) return status == F2_FULL ? F2_BAD : status;
+    if (le64(saved)) put64(saved, le64(saved) - (count - packed));
+    uint8_t *total = find_dirty(w, node->ino)->page + 24;
+    if (le64(total) <= before || w->blocks <= before) return F2_BAD;
+    put64(total, le64(total) - before + after);
+    w->blocks = w->blocks - before + after;
+    memset(find_dirty(w, node->ino)->page + INODE_EXTENT, 0, 12);
+    return F2_OK;
+}
+
 /* Everything from node->size on reads as zero afterwards and has no block.
  * F2_FULL leaves the file as it was. */
 static int trim(F2_WRITER *w, const F2_NODE *node)
 {
     F2_VOLUME *v = w->v;
-    uint32_t n = POINTERS(v), rest = (uint32_t)(node->size % v->block_size);
+    uint32_t n = POINTERS(v), slots = direct_slots(v, node), rest = (uint32_t)(node->size % v->block_size);
     uint64_t first = node->size / v->block_size;
     int status = F2_OK;
     if (v->features & FEATURE_QUOTA) return F2_UNSUPPORTED;
-    if (rest) {
+    if (node->cluster_pages && node->size % ((uint64_t)node->cluster_pages * v->block_size))
+        status = open_cluster(w, node, first);
+    if (status == F2_OK && rest) {
         F2_PLACE at;
         status = find_page(w, node, first, &at);
         if (status == F2_OK && is_written(at.address)) {
@@ -795,13 +875,16 @@ static int trim(F2_WRITER *w, const F2_NODE *node)
 
     uint8_t *page = find_dirty(w, node->ino)->page;
     F2_DIRTY inode = *find_dirty(w, node->ino);
+    memset(&w->cut, 0, sizeof(w->cut));
+    w->cut.pages = node->cluster_pages;
+    w->cut.counted = node->cluster_pages && le64(page + INODE_SAVED);
     for (uint64_t i = first; status == F2_OK && i < node->addresses; ++i) {
         uint8_t *p = page + node->data_start + 4 * i;
         if (!le32(p)) continue;
         status = drop_data(w, le32(p), &inode, (uint32_t)i);
         put32(p, 0);
     }
-    uint64_t start = node->addresses, width = n;
+    uint64_t start = node->addresses, width = slots;
     uint32_t offset = 1;
     for (uint32_t root = 0; status == F2_OK && root < 5; ++root) {
         uint8_t *p = page + INODE_NIDS(v) + 4 * root;
@@ -809,27 +892,31 @@ static int trim(F2_WRITER *w, const F2_NODE *node)
         if (level && !(root % 2)) width *= n;
         if (le32(p) && first < start + width) {
             uint64_t kept = first > start ? first - start : 0;
-            status = cut_node(w, node->ino, le32(p), offset, level, kept);
+            status = cut_node(w, node->ino, le32(p), offset, level, slots, kept);
             if (!kept) put32(p, 0);
         }
         start += width;
         offset += level ? n + 1 : 1;
     }
     memset(page + INODE_EXTENT, 0, 12);
+    if (status == F2_OK && w->cut.counted) {
+        if (w->cut.saved < 0 || (uint64_t)w->cut.saved > le64(page + INODE_SAVED)) return F2_BAD;
+        put64(page + INODE_SAVED, le64(page + INODE_SAVED) - (uint64_t)w->cut.saved);
+    }
     return status;
 }
 
 /* Linux does not open larger files, whatever the inode has room for. */
-static uint64_t largest_size(const F2_VOLUME *v)
+static uint64_t largest_size(const F2_VOLUME *v, const F2_NODE *node)
 {
-    uint64_t bytes = external_slots(v, POINTERS(v)) * v->block_size;
+    uint64_t bytes = external_slots(v, direct_slots(v, node)) * v->block_size;
     return bytes < UINT64_C(1) << 44 ? bytes : UINT64_C(1) << 44;
 }
 
 static int is_fixed_file(const F2_NODE *node, const uint8_t *page)
 {
-    return node->kind != F2_FILE || node->unsupported || node->verity || node->cluster_pages ||
-        (page[3] & INODE_PINNED) || (le32(page + 80) & INODE_FIXED);
+    return node->kind != F2_FILE || node->unsupported || node->verity ||
+        (node->cluster_pages && (page[3] & INODE_RELEASED)) || (page[3] & INODE_PINNED) || (le32(page + 80) & INODE_FIXED);
 }
 
 /* Read the inode in its current state and make it writable. */
@@ -889,7 +976,7 @@ static int write_file(F2_WRITER *w, uint32_t ino, uint64_t offset, const uint8_t
     uint8_t *p;
     int status = open_file(w, ino, &node, &p);
     if (status != F2_OK) return status;
-    if (offset > largest_size(v) || length > largest_size(v) - offset) return F2_UNSUPPORTED;
+    if (offset > largest_size(v, &node) || length > largest_size(v, &node) - offset) return F2_UNSUPPORTED;
     if (node.inline_data && offset + length > inline_capacity(&node)) status = leave_inode(w, &node, p);
     if (status == F2_OK && node.inline_data) {
         uint8_t *contents = p + node.data_start;
@@ -904,7 +991,8 @@ static int write_file(F2_WRITER *w, uint32_t ino, uint64_t offset, const uint8_t
         uint32_t within = (uint32_t)((offset + *done) % v->block_size);
         uint32_t bytes = v->block_size - within;
         if (bytes > length - *done) bytes = length - *done;
-        status = replace_page(w, &node, (offset + *done) / v->block_size, within, data + *done, bytes);
+        status = open_cluster(w, &node, (offset + *done) / v->block_size);
+        if (status == F2_OK) status = replace_page(w, &node, (offset + *done) / v->block_size, within, data + *done, bytes);
         if (status == F2_OK) *done += bytes;
     }
     if (*done) finish_inode(v, p, offset + *done > node.size ? offset + *done : node.size, now);
@@ -919,7 +1007,7 @@ static int resize_file(F2_WRITER *w, uint32_t ino, uint64_t size, const F2_TIME 
     uint8_t *p;
     int status = open_file(w, ino, &node, &p);
     if (status != F2_OK) return status;
-    if (size > largest_size(v)) return F2_UNSUPPORTED;
+    if (size > largest_size(v, &node)) return F2_UNSUPPORTED;
     if (node.inline_data && size > inline_capacity(&node)) status = leave_inode(w, &node, p);
     if (size < node.size) node.size = size;
     if (status == F2_OK && node.inline_data) {
@@ -1408,8 +1496,8 @@ static int check_removal(F2_WRITER *w, const F2_NODE *node, const uint8_t *page)
         int status = find_any_name(w, node, page);
         return status == F2_END ? F2_OK : status == F2_OK ? F2_NOT_EMPTY : status;
     }
-    /* The block count of compressed files follows other rules. */
-    return node->links == 1 && (flags & INODE_COMPRESS) ? F2_UNSUPPORTED : F2_OK;
+    /* Linux compresses nothing but files. */
+    return node->links == 1 && node->kind != F2_FILE && (flags & INODE_COMPRESS) ? F2_UNSUPPORTED : F2_OK;
 }
 
 /* One name less. The last one takes the contents and the inode along. */
@@ -2194,17 +2282,20 @@ int f2_missing_blocks(F2_WRITER *w, uint32_t ino, uint64_t size, uint64_t *block
     if (w->failed) return F2_IO;
     int status = look_inode(w, ino, &node, &page);
     if (status != F2_OK) return status;
-    if (is_fixed_file(&node, page) || size > largest_size(v)) return F2_UNSUPPORTED;
+    if (is_fixed_file(&node, page) || size > largest_size(v, &node)) return F2_UNSUPPORTED;
     if (node.inline_data && size <= inline_capacity(&node)) return F2_OK;
     uint64_t n = POINTERS(v), pages = size / v->block_size + (size % v->block_size != 0);
     uint64_t total = 1 + (node.xattr_nid != 0) + pages;
     if (pages > node.addresses) {
-        uint64_t direct = (pages - node.addresses + n - 1) / n, indirect = direct > 2 ? (direct - 2 + n - 1) / n : 0;
+        uint32_t slots = direct_slots(v, &node);
+        uint64_t direct = (pages - node.addresses + slots - 1) / slots, indirect = direct > 2 ? (direct - 2 + n - 1) / n : 0;
         total += direct + indirect + (indirect > 2);
     }
     /* Blocks past the end of the file count as well, which is rare. */
     uint64_t used = le64(page + 24);
     if (total > used) *blocks = total - used;
+    /* Compressed clusters get all their blocks when somebody changes them. */
+    if (node.cluster_pages) *blocks += le64(page + INODE_SAVED);
     return *blocks && (v->features & FEATURE_QUOTA) ? F2_UNSUPPORTED : F2_OK;
 }
 

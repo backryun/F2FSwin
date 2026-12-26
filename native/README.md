@@ -329,8 +329,10 @@ These limits remain:
 
 * Alternate streams, extended attributes and junctions cannot be created.
   [New symbolic links](#hard-links-and-symbolic-links) need a relative
-  target. A new hard link never replaces an existing file. Compressed,
-  encrypted and fs-verity files cannot be changed.
+  target. A new hard link never replaces an existing file. Encrypted and
+  fs-verity files cannot be changed.
+* [Compressed files](#compressed-files) grow when something changes in them,
+  because the driver stores what it changes without compression.
 * After heavy use, a large file can end up in pieces until the volume has
   been quiet for a while and the driver could [clean it](#cleaning).
 * Windows shows less free space than Linux. The driver keeps up to 30 MiB for
@@ -363,7 +365,7 @@ Nobody can refuse such a change later. When a program creates a writable
 mapping, the driver therefore reserves blocks for all holes of the file, and
 the free space shrinks by as much. If they do not fit, creating the mapping
 fails with `ERROR_DISK_FULL`. Files that the engine does not change, such as
-compressed ones, and files with holes on volumes with quotas get
+encrypted ones, and files with holes on volumes with quotas get
 `ERROR_NOT_SUPPORTED`.
 
 From then on until the last handle and view are gone, the pages in memory
@@ -485,12 +487,12 @@ A file goes with its last name, together with all its blocks. There is no
 orphan list, so the caller must not remove a file that is still open.
 
 The engine refuses volumes that need recovery, `ro` images and sections of
-more than one segment. It does not write to compressed, encrypted,
-verity, pinned, immutable or append-only files, and does not delete
-compressed ones. On a volume with quota files it only replaces blocks that
-exist, because it does not update the quota. Folders with a default access
-control list take no new files. New files in a compressed folder are not
-compressed. Extended attributes cannot be created or changed yet.
+more than one segment. It does not write to encrypted, verity, pinned,
+immutable or append-only files. On a volume with quota files it only replaces
+blocks that exist, because it does not update the quota. Folders with a
+default access control list take no new files. New files in a compressed
+folder are not compressed. Extended attributes cannot be created or changed
+yet.
 
 The [write tests](tests/test_write.py) compare files and names with a
 separate model after each commit. They also follow every address and every
@@ -1260,6 +1262,13 @@ The driver validates the ownership of every packed block before reading
 the payload. It groups adjacent blocks up to the transfer limit and
 checks for cancellation between requests. Runs of ordinary blocks in
 a compressed file stop at the next cluster boundary.
+
+The write engine does not compress. Before it changes a compressed cluster, it
+decompresses all of it and stores the pages in blocks of their own, up to the
+end of the file. Other clusters stay as they are, and Linux compresses new
+data in the file again. Linux keeps counting the blocks that compression
+saves, unless somebody released them with `F2FS_IOC_RELEASE_COMPRESS_BLOCKS`.
+Such files can only be deleted, since Linux does not change them either.
 
 The driver caches the last complete decode. On 4 KiB volumes without
 replayed nodes or orphans, a backward seek in the same file can retain

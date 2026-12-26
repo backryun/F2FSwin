@@ -132,6 +132,8 @@ def bind_writer(dll):
 def load(name):
     if name.startswith("worn "):
         return worn(name.removeprefix("worn "))
+    if name.startswith("plus "):
+        return plus(name.removeprefix("plus "))
     path = FIXTURES / f"{name}.img.gz"
     if path.exists():
         return fixture(name)
@@ -365,6 +367,11 @@ class Geometry:
             words = 50
         self.start = 360 + extra
         self.slots = (self.nids - self.start) // 4 - words
+        # Compressed files keep the pages of a cluster in one node.
+        self.cluster = 1 << raw[393] if raw[1] & 0xF0 == 0x80 and u32(raw, 80) & 4 else 1
+        self.slots -= self.slots % self.cluster
+        self.direct = (len(raw) - 24) // 4
+        self.direct -= self.direct % self.cluster
         self.inline = bool(flags & 6)
         self.capacity = 4 * self.slots - 4  # Of contents inside the inode.
 
@@ -415,7 +422,7 @@ class Usage:
         for log in (0, 2):  # The NAT and SIT journals.
             assert not any(self.summary_block(log)[self.summary_size() // 8 * 7:-5]), "journal"
         self.read_nat(word(84))
-        self.blocks, self.data, self.reserved, self.compressed = {}, {}, 0, False
+        self.blocks, self.data, self.reserved, self.marks = {}, {}, 0, 0
         self.inodes, self.names, self.folders = {}, {}, {}
         for nid, (_, ino, _) in sorted(self.nat.items()):
             if nid == ino:
@@ -425,8 +432,8 @@ class Usage:
         assert not self.unseen, ("nodes without a parent", sorted(self.unseen)[:5])
         assert not self.unused, ("blocks without an owner", sorted(self.unused)[:5])
         self.valid = struct.unpack_from("<Q", head, 16)[0]
-        total = len(self.nat) + self.data_blocks + self.reserved
-        assert total == self.valid or self.compressed and total <= self.valid, (total, self.valid)
+        total = len(self.nat) + self.data_blocks + self.reserved + self.marks
+        assert total == self.valid, (total, self.valid)
         live = {at * self.units + i for at in self.live for i in range(self.units)}
         disk.live = live | set(range(pack * self.units, (pack + u32(head, 136)) * self.units))
 
@@ -513,10 +520,21 @@ class Usage:
     def count_data(self, raw, start, count, nid, ino, page):
         """Returns how many blocks these addresses count for."""
         result = 0
+        cluster, saved = self.place.cluster, u32(self.inodes[ino], 384)
         for slot, at in enumerate(struct.unpack_from(f"<{count}I", raw, start)):
-            if not at or at == COMPRESSED:
+            if slot % cluster == 0:
+                packed = at == COMPRESSED
+            if not at:
+                continue
+            if at == COMPRESSED:
+                assert cluster > 1 and slot % cluster == 0, ("marker", nid, slot)
+                self.saved += cluster
+                # Linux can give the saved blocks back. The marker goes with them.
+                self.marks += bool(saved)
+                result += bool(saved)
                 continue
             result += 1
+            self.saved -= packed and at != RESERVED
             if at == RESERVED:
                 self.reserved += 1
                 continue
@@ -538,13 +556,14 @@ class Usage:
         assert raw[self.size - 16] & 1 == self.cold, ("node of a directory", nid)
         if not level:
             return 1 + self.count_data(raw, 0, self.pointers, nid, ino, page)
-        width = self.pointers + 1 if level == 2 else 1
-        return 1 + sum(self.follow(child, ino, offset + 1 + i * width, level - 1, page + i * self.pointers ** level)
+        width, pages = self.pointers + 1 if level == 2 else 1, self.place.direct * self.pointers ** (level - 1)
+        return 1 + sum(self.follow(child, ino, offset + 1 + i * width, level - 1, page + i * pages)
                        for i, child in enumerate(struct.unpack_from(f"<{self.pointers}I", raw)) if child)
 
     def follow_inode(self, ino):
         raw = self.node(ino, ino, 0)
         place, blocks = Geometry(raw, self.features), 1
+        self.place, self.saved = place, 0
         self.data[ino], self.cold = 0, raw[self.size - 16] & 1
         self.hint = struct.unpack_from("<III", raw, 348)
         assert self.cold == (raw[1] & 0xF0 != 0x40), ("inode in the wrong log", ino)
@@ -561,15 +580,13 @@ class Usage:
         for i, (offset, level) in enumerate(((1, 0), (2, 0), (3, 1), (4 + n, 1), (5 + 2 * n, 2))):
             child = u32(raw, place.nids + 4 * i)
             blocks += self.follow(child, ino, offset, level, page) if child else 0
-            page += n ** (level + 1)
+            page += place.direct * n ** level
         if u32(raw, 76):
             self.node(u32(raw, 76), ino, XATTR_NODE)
             blocks += 1
-        compressed = bool(u32(raw, 80) & 4)
-        self.compressed |= compressed
-        assert compressed or struct.unpack_from("<Q", raw, 24)[0] == blocks, ("i_blocks", ino, blocks)
+        assert struct.unpack_from("<Q", raw, 24)[0] == blocks, ("i_blocks", ino, blocks)
+        assert place.cluster == 1 or struct.unpack_from("<Q", raw, 384)[0] in (0, self.saved), ("saved blocks", ino)
         return blocks
-
 
     def read_folder(self, ino, page, raw):
         """Every name must be where its hash says and stand for an inode."""
@@ -677,12 +694,18 @@ def discard(dll, disk, writer, usage):
 def claim_reserve(disk, change, share=None):
     """The same volume with another number of reserved segments, and maybe
     more blocks for the user."""
+    def claim(head, size):
+        struct.pack_into("<I", head, 24, change(u32(head, 32), size))  # From the free ones.
+        if share:
+            struct.pack_into("<Q", head, 8, share)
+    return change_checkpoint(disk, claim)
+
+
+def change_checkpoint(disk, change):
     data = bytearray(disk.flat().data)
     size, (pack, head) = 1 << u32(data, 1040), newest_pack(disk)
     head, end = bytearray(head), u32(head, 164)
-    struct.pack_into("<I", head, 24, change(u32(head, 32), size))  # From the free ones.
-    if share:
-        struct.pack_into("<Q", head, 8, share)
+    change(head, size)
     struct.pack_into("<I", head, end, crc32(head[end + 4:], crc32(head[:end])))
     for at in (pack, pack + u32(head, 136) - 1):
         data[at * size:(at + 1) * size] = head
@@ -711,6 +734,15 @@ def worn(name):
                 remove(library, writer, folder, names.pop())
             assert library.f2_commit(writer) == OK
     return claim_reserve(disk, lambda free, size: free - 2 * (size > BLOCK_SIZE))
+
+
+def plus(name):
+    """An image that has no plain file of many blocks gets one."""
+    disk = Disk(load(name))
+    with writing(library, disk) as (_, writer):
+        write(library, writer, create(library, writer, 3, b"plain"), 0, random.Random(name).randbytes(300 << 10))
+        assert library.f2_commit(writer) == OK
+    return disk.flat().data
 
 
 def test_empty_commit(dll, name):
@@ -782,10 +814,16 @@ class Model:
             if node.kind != FILE or node.ino in seen:
                 continue
             seen.add(node.ino)
-            if node.unsupported or node.verity or node.cluster_pages:
+            # The engine leaves those alone whose saved blocks were released.
+            if node.unsupported or node.verity or node.cluster_pages and self.released(volume.image, node):
                 self.refused.append(node)
             else:
                 self.files[node.ino] = [node, Contents(volume, node), None]
+
+    @staticmethod
+    def released(disk, node):
+        size = 1 << u32(disk.data, 1040)
+        return disk.bytes_at(node.block * size, size)[3] & 0x80
 
     def write(self, ino, offset, data, now=NOW):
         if data:
@@ -905,7 +943,7 @@ class Tree(Model):
     def removable(self, ino):
         if ino in self.folders:
             return NOT_EMPTY if self.folders[ino] else OK
-        return UNSUPPORTED if self.names(ino) == 1 and self.info[ino]["cluster_pages"] else OK
+        return OK
 
     def link(self, ino, parent, name, now=NOW):
         """Returns the expected status and changes the tree if it is OK."""
@@ -997,6 +1035,8 @@ class Tree(Model):
 
 def end_of_file(volume, node, size):
     """What the last block holds past the end of the file."""
+    if node.cluster_pages:
+        return b""  # The parser does not tell places in these files.
     page, start, used = (c.c_int64 * 2)(), c.c_uint64(node.size // size), c.c_uint32()
     status = volume.dll.f2_extents(volume.handle, c.byref(node), c.byref(start), page, 1, c.byref(used), None)
     assert status in (OK, END) and used.value == 1, status
@@ -1022,23 +1062,27 @@ def check_disk(dll, disk, model, trimmed=True, tail=True):
                 assert not any(end_of_file(volume, node, size)), ("data past the end", ino)
             # Contents that leave the inode get a block even if they are zero.
             blocks = len({at // usage.units for at in contents.pages})
+            if node.cluster_pages:
+                assert usage.data[ino] <= blocks, ("blocks past the end", ino)
+                continue
             assert not trimmed or blocks <= usage.data[ino] <= blocks + contents.inline, ("blocks past the end", ino)
     return usage
 
 
-def largest_size(size):
+def largest_size(size, node=None):
     """Linux does not count the slots of the inode and stops at 16 TiB."""
     n = (size - 24) // 4
-    return min(size * n * (2 + 2 * n + n * n), 1 << 44)
+    direct = n - n % (node.cluster_pages or 1) if node else n
+    return min(size * direct * (2 + 2 * n + n * n), 1 << 44)
 
 
 def edges(disk, node):
     """Sizes where the next byte needs another kind of node or the inode
     has no room for the contents."""
     size, place = 1 << u32(disk.data, 1040), geometry(disk, node)
-    n = (size - 24) // 4
-    pages = [0, 1, n, 2 * n, 3 * n, n * n + 2 * n, n * n + 4 * n, 2 * n * n + 2 * n, 2 * n * n + 3 * n,
-             3 * n * n + 2 * n]
+    n, m = (size - 24) // 4, place.direct
+    pages = [0, 1, m, 2 * m, 3 * m, n * m + 2 * m, n * m + 4 * m, 2 * n * m + 2 * m, 2 * n * m + 3 * m,
+             3 * n * m + 2 * m]
     return sorted({0, place.capacity, size, *((place.slots + p) * size for p in pages)})
 
 
@@ -1051,7 +1095,8 @@ def random_changes(dll, writer, disk, model, rng, count, now):
         if rng.random() < 0.5:
             at = at // size * size
         at = max(0, at + rng.choice((0, 0, -1, 1, -size, size, rng.randrange(-20000, 20000))))
-        at = min(at, largest_size(size) - 40000)
+        # The parser does not show holes in compressed files, so keep them small.
+        at = min(at, largest_size(size, node) - 40000, 16 << 20 if node and node.cluster_pages else 1 << 44)
         if rng.random() < 0.3:
             resize(dll, writer, ino, at, now=now)
             model.resize(ino, at, now)
@@ -1080,7 +1125,8 @@ def test_changes(dll, name):
 
 def largest(model):
     """A file in blocks and without holes."""
-    dense = [n for n, _, _ in model.files.values() if n and n.size and not n.sparse and not n.inline_data]
+    dense = [n for n, _, _ in model.files.values()
+             if n and n.size and not n.sparse and not n.inline_data and not n.cluster_pages]
     return max(dense, key=lambda n: n.size)
 
 
@@ -1310,9 +1356,7 @@ def test_remove_all(dll, name):
                     model.remove(parent, text)
             usage = commit(dll, disk, writer)
             check_disk(dll, disk, model)
-        kept = [ino for ino in model.info if ino != 3 and ino not in model.folders]
-        assert all(model.info[ino]["cluster_pages"] for ino in kept)
-        assert kept or usage.valid == usage.blocks[3] and len(usage.nat) == 1
+        assert set(model.info) == {3} and usage.valid == usage.blocks[3] and len(usage.nat) == 1
 
 
 def inode_field(disk, volume, ino, at, form="<I"):
@@ -2259,6 +2303,123 @@ def test_label(dll, name):
     return tests
 
 
+def test_compressed(dll, name):
+    """A change turns its cluster into plain pages. The others stay packed."""
+    disk, rng, opened_clusters = Disk(load(name)), random.Random(name), 0
+    size = 1 << u32(disk.data, 1040)
+    with writing(dll, disk) as (volume, writer):
+        model, usage, now = Tree(volume), commit(dll, disk, writer), NOW
+        packed = [node for node, _, _ in model.files.values() if node.cluster_pages]
+        assert packed
+
+        def step(action, ino, *arguments):
+            nonlocal usage, now
+            now += 1
+            {"write": write, "resize": resize}[action](dll, writer, ino, *arguments, now=now)
+            getattr(model, action)(ino, *arguments, now)
+            model.files[ino][1].check(volume, volume.inode(ino))
+            before, usage = usage, commit(dll, disk, writer)
+            check_disk(dll, disk, model)
+            return before, usage
+
+        def marks(usage, ino):
+            """Clusters of this file that are still compressed."""
+            raw = usage.inodes[ino]
+            place, found, todo = Geometry(raw, usage.features), 0, []
+            found += struct.unpack_from(f"<{place.slots}I", raw, place.start).count(COMPRESSED)
+            for i, level in enumerate((0, 0, 1, 1, 2)):
+                todo.append((u32(raw, place.nids + 4 * i), level))
+            while todo:
+                nid, level = todo.pop()
+                if nid:
+                    below = struct.unpack_from(f"<{usage.pointers}I", usage.read_block(usage.nat[nid][2]))
+                    found += below.count(COMPRESSED) if not level else 0
+                    todo += [(child, level - 1) for child in below] if level else []
+            return found
+
+        for node in packed:
+            ino, cluster, end = node.ino, node.cluster_pages * size, model.files[node.ino][1].size
+            count = marks(usage, ino)
+            # One byte opens one cluster at most, and another one there none.
+            at = rng.randrange(end)
+            before, after = step("write", ino, at, b"!")
+            assert 0 <= count - marks(after, ino) <= 1
+            opened_clusters += count - marks(after, ino)
+            count = marks(after, ino)
+            step("write", ino, at // cluster * cluster, rng.randbytes(10))
+            assert marks(usage, ino) == count
+            # Across two clusters, past the end, and with a gap.
+            step("write", ino, max(0, end // cluster * cluster - 5), rng.randbytes(2 * size))
+            step("write", ino, model.files[ino][1].size, rng.randbytes(3 * size + 1))
+            step("write", ino, model.files[ino][1].size + 2 * cluster + 7, b"far")
+            # Cut within a cluster, at its start, and all of it.
+            end = model.files[ino][1].size
+            for new in (end // 2 + 1, max(0, end // 2 - cluster) // cluster * cluster, 1, 0):
+                step("resize", ino, new)
+            assert not marks(usage, ino) and usage.blocks[ino] == 1 + bool(node.xattr_nid)
+            step("write", ino, 0, rng.randbytes(cluster + 5))
+            last = largest_size(size, node)
+            write(dll, writer, ino, last - 5, b"large", now=now)
+            write(dll, writer, ino, last - 4, b"large", UNSUPPORTED)
+            data, done, big = (c.c_uint8 * 5)(), c.c_uint32(), volume.inode(ino)
+            assert big.size == last
+            assert dll.f2_read(volume.handle, c.byref(big), last - 5, data, 5, c.byref(done)) == OK
+            assert bytes(data) == b"large"
+            model.files[ino][1].size = last
+            step("resize", ino, cluster + 5)
+            blocks = c.c_uint64()
+            assert dll.f2_missing_blocks(writer, ino, 4 * cluster, c.byref(blocks)) == OK
+            place, pages = geometry(disk, node), 4 * node.cluster_pages
+            nodes = max(0, pages - place.slots + place.direct - 1) // place.direct
+            assert blocks.value == pages + nodes - (cluster + 5 + size - 1) // size
+    # Without a place for the plain pages, nothing changes.
+    disk = Disk(claim_reserve(Disk(load(name)), lambda free, size: free))
+    with writing(dll, disk) as (volume, writer):
+        ino, done, when, data = create(dll, writer, 3, b"filler"), c.c_uint32(), c.byref(Time(NOW, 0)), bytes(size)
+        at = status = 0
+        while status == OK:
+            status = dll.f2_write(writer, ino, at, data, size, when, c.byref(done))
+            at += done.value
+        assert status == FULL and at
+        model = Tree(volume)
+        for node in packed:
+            before = tree(volume)
+            write(dll, writer, node.ino, 0, b"x", FULL)
+            assert tree(volume) == before
+        commit(dll, disk, writer)
+        check_disk(dll, disk, model)
+    # Linux can give back the blocks that compression saves. It does not write
+    # to such a file any more, and the engine only deletes it.
+    disk = Disk(load(name))
+    node = next(n for n in packed if n.size <= n.addresses * size)
+    place, saved = geometry(disk, node), u32(disk.bytes_at(node.block * size, size), 384)
+
+    def release(raw):
+        for at in range(place.start, place.start + 4 * place.slots, 4):
+            if u32(raw, at) == RESERVED:
+                struct.pack_into("<I", raw, at, 0)
+        struct.pack_into("<Q", raw, 24, u32(raw, 24) - saved)
+        struct.pack_into("<Q", raw, 384, 0)
+        raw[3] |= 0x80
+
+    rewrite_inode(disk, node, release, size)
+    fewer = lambda head, _: struct.pack_into("<Q", head, 16, u32(head, 16) - saved)
+    disk = Disk(change_checkpoint(disk, fewer))
+    with writing(dll, disk) as (volume, writer):
+        model = Tree(volume)
+        assert saved and node.ino in [n.ino for n in model.refused] and node.ino not in model.files
+        write(dll, writer, node.ino, 0, b"x", UNSUPPORTED)
+        resize(dll, writer, node.ino, 0, UNSUPPORTED)
+        commit(dll, disk, writer)
+        model.check(volume)
+        parent, text = next((i, n) for i, f in model.folders.items() for n, child in f.items() if child == node.ino)
+        remove(dll, writer, parent, text)
+        model.remove(parent, text)
+        commit(dll, disk, writer)
+        check_disk(dll, disk, model)
+    return opened_clusters
+
+
 def test_cleaning_at_the_limit(dll, name):
     """Without a free segment to spare, only as much moves as has a place."""
     disk, rng, total = Disk(load(name), mixed=True), random.Random(5), 0
@@ -2823,6 +2984,7 @@ def test_io_errors(dll, name):
         node = largest(model)
         far = edges(Disk(base), node)[-1]
         inside = [n.ino for n, _, _ in model.files.values() if n.inline_data][:1]
+        inside += [n.ino for n, _, _ in model.files.values() if n.cluster_pages][:1]
         parent, stored = next((i, n) for i, f in model.folders.items() for n, child in f.items() if child == node.ino)
     version, before = read_tree(dll, Disk(base))
     when, done = c.byref(Time(NOW, 700)), c.c_uint32()
@@ -2887,7 +3049,7 @@ def main():
          "a folder grows over several levels and empties again"),
         ("test_status", ["links-7.3.8", "xattr-7.3.8", *sizes, *sealed],
          "times and permissions change, and a closed writer leaves nothing"),
-        ("test_remove_all", [n for n in CLEAN if n not in SMALL], "every kind of file can go, except compressed ones"),
+        ("test_remove_all", [n for n in CLEAN if n not in SMALL], "every kind of file can go"),
         ("test_name_rules", [*sizes, *sealed], "new inodes take over the right settings, and the rest is refused"),
         ("test_links", [*sizes, "links-7.3.8", "casefold-7.3.8", "worn combined-7.3.8"],
          "a file has several names and goes with the last one"),
@@ -2906,6 +3068,8 @@ def main():
          "new names stop before the logs of a commit run out of blocks"),
         ("test_cleaning", used + ["worn xattr-7.3.8"], "cleaning turns the free blocks between others into free segments"),
         ("test_tidying", used + sizes, "a quiet volume gets whole free segments, and large files stay in one piece"),
+        ("test_compressed", ["lz4-7.3.8", "lzo-7.3.8", "wide-7.3.8", "wide-7.4"],
+         "a change of a compressed file stores its cluster as plain pages"),
         ("test_stale", ["sector-4096-512", "casefold-7.3.8", "links-7.3.8"],
          "segments that wait to be discarded are neither forgotten nor in use"),
         ("test_label", [*large, *sizes, "casefold-7.3.8"], "both superblocks take a new name, and one is always good"),
@@ -2923,8 +3087,8 @@ def main():
         ("test_wrong_owner", ["sample"], "a block of another owner is not replaced or freed"),
         ("test_wrong_summary", ["worn sizes-4096-7.4", "worn sizes-16384-7.4"],
          "a segment with a wrong summary is not used"),
-        ("test_power_cut", [*large, *sizes, *used[2:]], "a power cut leaves the old or the new checkpoint"),
-        ("test_io_errors", [*large, *sizes, *used[2:]], "each failed read, write or flush leaves the old checkpoint"),
+        ("test_power_cut", [*large, *sizes, *used[2:], "plus lz4-7.3.8", "plus lzo-7.3.8"], "a power cut leaves the old or the new checkpoint"),
+        ("test_io_errors", [*large, *sizes, *used[2:], "plus lz4-7.3.8", "plus lzo-7.3.8"], "each failed read, write or flush leaves the old checkpoint"),
     ]
     with ProcessPoolExecutor(6) as pool:
         jobs = [(test, name, pool.submit(run, sys.argv[1], test, name)) for test, names, _ in groups for name in names]

@@ -218,6 +218,60 @@ public static class Writes {
         return true;
     }
 
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern uint GetCompressedFileSizeW(string name, out uint high);
+
+    // Files that Linux compressed. Every kind of change unpacks what it
+    // touches, and they can go. FALSE if there are none.
+    public static bool Compressed(string root) {
+        Begin("changing compressed files");
+        int count = 0;
+        foreach (FileInfo file in new DirectoryInfo(root).GetFiles("*", SearchOption.AllDirectories)) {
+            uint high, low = GetCompressedFileSizeW(file.FullName, out high);
+            string path = file.FullName;
+            if (path.StartsWith(root + "test\\") || path.StartsWith(root + "System") || file.Length < 20000 || high != 0 || low >= file.Length) continue;
+            if ((file.Attributes & FileAttributes.ReadOnly) != 0) {
+                Is(Fails(() => File.OpenWrite(path).Dispose()) == 5, path + " is read-only");
+                continue; // Protected by fs-verity.
+            }
+            byte[] data = File.ReadAllBytes(path);
+            using (FileStream f = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.Read, 1)) {
+                Action<int, byte[]> write = (at, bytes) => {
+                    f.Position = at;
+                    f.Write(bytes, 0, bytes.Length);
+                    if (at + bytes.Length > data.Length) Array.Resize(ref data, at + bytes.Length);
+                    Array.Copy(bytes, 0, data, at, bytes.Length);
+                };
+                write(data.Length / 2, Data(count, 3));
+                write(0, Data(count + 1, 9000));
+                write(data.Length, Data(count + 2, 70000));
+            }
+            Same(path, data);
+            GetCompressedFileSizeW(path, out high);
+            using (MemoryMappedFile map = MemoryMappedFile.CreateFromFile(path, FileMode.Open))
+            using (MemoryMappedViewAccessor view = map.CreateViewAccessor(0, data.Length)) {
+                byte[] bytes = Data(count + 3, 5000);
+                view.WriteArray(data.Length / 3, bytes, 0, bytes.Length);
+                Array.Copy(bytes, 0, data, data.Length / 3, bytes.Length);
+            }
+            Same(path, data);
+            using (FileStream f = new FileStream(path, FileMode.Open, FileAccess.Write)) f.SetLength(data.Length / 5);
+            Array.Resize(ref data, data.Length / 5);
+            Same(path, data);
+            if (++count % 3 == 0) {
+                File.WriteAllBytes(path, Data(count, 100000));
+                Same(path, Data(count, 100000));
+            } else if (count % 3 == 1) {
+                File.Delete(path);
+                Is(!File.Exists(path), path + " is still there");
+            }
+        }
+        if (count == 0) return false;
+        Console.WriteLine("       {0} files", count);
+        Done();
+        return true;
+    }
+
     public static void Change(string root, string work) {
         uint serial, component, flags;
         StringBuilder label = new StringBuilder(64), name = new StringBuilder(64);
