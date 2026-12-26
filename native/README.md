@@ -320,12 +320,11 @@ belong to a request that succeeded before. The driver then goes back to the
 last checkpoint and accepts no more changes until the next mount, and
 flushing a file fails.
 
+Programs can also [change files through memory](#writable-mappings), as some
+databases do.
+
 These limits remain:
 
-* Shared writable mappings fail with `ERROR_NOT_SUPPORTED`. Programs that
-  write to files through memory, such as some databases, do not work.
-  Writing to a file that is mapped for reading fails with
-  `ERROR_USER_MAPPED_FILE`.
 * Alternate streams, extended attributes and junctions cannot be created.
   [New symbolic links](#hard-links-and-symbolic-links) need a relative
   target. A new hard link never replaces an existing file. Compressed,
@@ -349,6 +348,35 @@ cache is updated in place.
 on NTFS and compares every result and error. The [test record](tests/HyperV.md)
 also covers power failures and disks that are pulled out during writes.
 
+### Writable mappings
+
+What a program changes through a mapping stays in memory at first. It gets
+to the driver when the program flushes the view or the file, when the file is
+closed and its last view is gone, and before the volume is locked, taken
+offline, removed or shut down. While a view stays open, Windows also writes
+pages by itself, but slowly: after seven minutes, a third of a 3 MB file was
+still missing in a test. A crash or a power failure loses what is not
+written yet.
+
+Nobody can refuse such a change later. When a program creates a writable
+mapping, the driver therefore reserves blocks for all holes of the file, and
+the free space shrinks by as much. If they do not fit, creating the mapping
+fails with `ERROR_DISK_FULL`. Files that the engine does not change, such as
+compressed ones, and files with holes on volumes with quotas get
+`ERROR_NOT_SUPPORTED`.
+
+From then on until the last handle and view are gone, the pages in memory
+count, not the volume. All buffered reads and writes of the file go through
+them. Writes are passed on to the engine at once, after reserving what they
+need, so a full disk is still reported by the request that hits it.
+Unbuffered reads write the pages first. The same rules apply once somebody
+writes to a file that is mapped for reading. A mapped file can grow, but
+cutting it fails with `ERROR_USER_MAPPED_FILE`, as on NTFS. A file cannot be
+opened without sharing write access while a writable view of it exists.
+
+After a failed write, a view still shows its changes, but flushing it fails
+and reading the file returns the last checkpoint.
+
 ## Write engine
 
 [f2write.c](f2write.c) changes a volume on behalf of the driver. It is
@@ -359,6 +387,7 @@ tests use the same code on image files.
 its size. `f2_create`, `f2_link`, `f2_remove` and `f2_rename` change the names
 of files and directories, and `f2_set_status` changes times and permissions.
 `f2_make_symlink` turns an empty file or directory into a symbolic link.
+`f2_promise` keeps blocks free for files that can no longer be refused any.
 `f2_commit` makes all changes since the last commit durable at once:
 
 1. Data and names go to free blocks as they arrive. A block that is new
@@ -971,18 +1000,19 @@ the disk is removed, or right after that if it disappeared. The
 was closed seconds before. On writable volumes, a program leaves memory with
 its last handle, so that it can be replaced right after it ended.
 
-Writes do not go through this cache, and it never holds anything that the
-disk still has to get. A write takes the lock of the file, drops the pages
-that it changes and only then changes the file. Cached reads share that
-lock, so they cannot bring the old contents back in between. Virus scanners
-can, because they read through mappings of their own. If a page was read in
-that moment, the driver drops the changed pages again after the write. After a
-failed write the volume is back at its last checkpoint. The driver then drops
-all pages, and files that were in use before are read without the cache.
+Unless a program has [mapped the file](#writable-mappings), writes do not go
+through this cache, and it holds nothing that the disk still has to get. A
+write takes the lock of the file, drops the pages that it changes and only
+then changes the file. Cached reads share that lock, so they cannot bring the
+old contents back in between. Virus scanners can, because they read through
+mappings of their own. If a page was read in that moment, the driver drops the
+changed pages again after the write. After a failed write the volume is back
+at its last checkpoint. The driver then drops all pages, and files that were
+in use before are read without the cache.
 
 When a file shrinks, Windows clears the rest of its last page and writes the
-page back. The driver accepts that request without doing anything, because
-the volume already has the same contents.
+page back. If nobody has mapped the file, the driver accepts that request
+without doing anything, because the volume already has the same contents.
 
 The driver's `FastIoRead` routine copies data that is already resident.
 It needs neither an IRP nor the volume lock, so threads reading cached
@@ -1093,7 +1123,7 @@ lock. It exercises both drive letters and volume GUID paths.
 files with and without fs-verity. Its [x64 probe](tests/mapped.c) closes
 the file and mapping handles before touching the views, then reads the
 pages in reverse order and checks the file hash and zero padding at EOF.
-It also checks that shared writable mappings fail. A separate test disk
+It also checks that shared writable mappings of these files fail. A separate test disk
 contains a changed LZ4 literal with a valid cluster CRC. The first access
 to the damaged page raises an in-page error with `STATUS_CRC_ERROR`.
 See the [Hyper-V test procedure](tests/HyperV.md) for build and staging

@@ -39,6 +39,11 @@ typedef struct _F2_FCB {
     BOOLEAN Gone; /* The inode does not exist any more. */
     BOOLEAN Changed; /* Used by F2Commit. */
     ULONG PageReads; /* Requests that filled pages, counted under Gate. */
+    /* The pages in memory can be newer than the volume, because a program can
+     * change them through a mapping. From then on, buffered requests of all
+     * handles use these pages. Set with Resource held exclusively and Gate. */
+    BOOLEAN PagesLead;
+    ULONGLONG Promised; /* Blocks that the engine keeps for the holes of such a file. */
     UCHAR DeleteName[F2_NAME_MAX];
     ULONG DeleteBytes, DeleteParent;
     F2_NODE Node; /* Changes under Gate, and only on a writable volume. */
@@ -130,6 +135,7 @@ typedef struct _F2_VCB {
     F2_WRITER *Writer; /* NULL when nothing may change (any more). */
     BOOLEAN Writable; /* Fixed at mount, for paths that do not take Gate. */
     BOOLEAN Stopping; /* Windows shuts down. Commit every change at once. */
+    ULONGLONG Promised; /* The sum over all files. */
     ULONG ReadEpoch; /* Private readers copy the volume again when it differs. */
     struct {
         PUCHAR Data;
@@ -295,6 +301,11 @@ NTSTATUS F2WriteFile(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp, PVOI
 NTSTATUS F2SetInformation(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp);
 NTSTATUS F2SetReparse(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp);
 VOID F2FinishDelete(F2_VCB *v, F2_CCB *c);
+/* These release Gate. Afterwards, check the request again. */
+NTSTATUS F2WritePages(F2_VCB *v, F2_FCB *f, LONGLONG offset, ULONG length);
+NTSTATUS F2WriteAllPages(F2_VCB *v, F2_FCB *only);
+VOID F2StartCache(F2_FCB *f, PFILE_OBJECT file); /* With Resource held exclusively, without Gate. May raise. */
+VOID F2ForgetPages(F2_VCB *v, F2_FCB *f);
 VOID F2DropKeptStreams(F2_VCB *v);
 VOID F2PurgeIdleStreams(F2_VCB *v, ULONG allowedOpens);
 VOID F2PurgeLate(F2_VCB *v); /* At PASSIVE_LEVEL, in a request that Windows did not start inside another. */

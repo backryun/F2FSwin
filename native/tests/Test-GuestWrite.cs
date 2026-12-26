@@ -144,6 +144,10 @@ public static class Writes {
         Program(t);
         Watching(t);
         Waiting(t);
+        MappedWrites(work + "\\", "changes through mappings, on NTFS");
+        MappedWrites(t, "changes through mappings");
+        MappedHoles(root, t);
+        Database(t);
         Growing(t);
         Cached(work + "\\", "cached reads of a changing file, on NTFS");
         Cached(t, "cached reads of a changing file");
@@ -499,12 +503,16 @@ public static class Writes {
                 byte[] back = new byte[data.Length];
                 view.ReadArray(0, back, 0, back.Length);
                 Is(back.SequenceEqual(data), "mapped contents");
-                Is(Fails(() => { f.Write(data, 0, 10); f.Flush(); }) == 1224, "write below a view");
+                byte[] change = Data(80, 5000);
+                f.Position = 70000;
+                f.Write(change, 0, change.Length);
+                f.Flush();
+                Buffer.BlockCopy(change, 0, data, 70000, change.Length);
+                view.ReadArray(0, back, 0, back.Length);
+                Is(back.SequenceEqual(data), "a write below a view");
                 Is(Fails(() => f.SetLength(5)) == 1224, "cut below a view");
             }
         }
-        using (FileStream f = new FileStream(path, FileMode.Open, FileAccess.ReadWrite))
-            Is(Fails(() => MemoryMappedFile.CreateFromFile(f, null, 0, MemoryMappedFileAccess.ReadWrite, null, HandleInheritability.None, true).Dispose()) == 50, "writable mapping");
         // A view outlives its handles and keeps the file.
         string other = t + "mapped.new";
         File.WriteAllBytes(other, Data(9, 70000));
@@ -626,6 +634,290 @@ public static class Writes {
         if (error != null) throw error;
         for (int k = 0; k < 2; ++k) Same(paths[k], data[k]);
         foreach (string path in Directory.GetFiles(top, "new *")) File.Delete(path);
+        Done();
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool ReadFile(SafeFileHandle handle, IntPtr buffer, int length, out int read, IntPtr overlapped);
+    static byte[] Unbuffered(string path) {
+        byte[] result = new byte[4096];
+        IntPtr memory = Marshal.AllocHGlobal(8192), aligned = new IntPtr((memory.ToInt64() + 4095) & ~4095L);
+        try {
+            using (SafeFileHandle h = CreateFileW(path, 0x80000000, 7, IntPtr.Zero, 3, 0x20000000, IntPtr.Zero)) {
+                int read;
+                Is(!h.IsInvalid && ReadFile(h, aligned, 4096, out read, IntPtr.Zero) && read == 4096, "error " + Marshal.GetLastWin32Error() + " in an unbuffered read");
+            }
+            Marshal.Copy(aligned, result, 0, 4096);
+        } finally {
+            Marshal.FreeHGlobal(memory);
+        }
+        return result;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern IntPtr CreateFileMappingW(SafeFileHandle file, IntPtr security, uint protection, uint high, uint low, string name);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern IntPtr MapViewOfFile(IntPtr section, uint access, uint high, uint low, IntPtr bytes);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool FlushViewOfFile(IntPtr address, IntPtr bytes);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool UnmapViewOfFile(IntPtr address);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool CloseHandle(IntPtr handle);
+
+    // A writable view of a whole file. The one of .NET flushes when it is
+    // closed, but most programs do not.
+    sealed class View : IDisposable {
+        IntPtr address;
+        public View(FileStream f, long size) {
+            IntPtr section = CreateFileMappingW(f.SafeFileHandle, IntPtr.Zero, 4, (uint)(size >> 32), (uint)size, null);
+            if (section == IntPtr.Zero) throw new Win32Exception();
+            address = MapViewOfFile(section, 2, 0, 0, IntPtr.Zero);
+            int error = Marshal.GetLastWin32Error();
+            CloseHandle(section);
+            if (address == IntPtr.Zero) throw new Win32Exception(error);
+        }
+        public void Write(long at, byte[] data, int length) { Marshal.Copy(data, 0, new IntPtr(address.ToInt64() + at), length); }
+        public void Read(long at, byte[] data, int length) { Marshal.Copy(new IntPtr(address.ToInt64() + at), data, 0, length); }
+        public void Flush() { if (!FlushViewOfFile(address, IntPtr.Zero)) throw new Win32Exception(); }
+        public void Dispose() {
+            if (address != IntPtr.Zero && !UnmapViewOfFile(address)) throw new Win32Exception();
+            address = IntPtr.Zero;
+        }
+    }
+
+    // Views, ReadFile and WriteFile of several handles change and read one
+    // file. A copy in memory says what is right. Small files matter as much
+    // as large ones, since the driver usually keeps them elsewhere.
+    static void MappedWrites(string t, string name) {
+        Begin(name);
+        string path = t + "views.bin";
+        Random r = new Random(12);
+        Func<FileStream> open = () => new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete, 1);
+        foreach (int start in new[] {100, 3000, 20000, 700000}) {
+            List<byte> model = new List<byte>(Data(start, start));
+            File.WriteAllBytes(path, model.ToArray());
+            FileStream[] files = {open(), open()};
+            View[] views = new View[2];
+            int[] sizes = new int[2];
+            Action<int> unmap = k => { if (views[k] != null) { views[k].Dispose(); views[k] = null; } };
+            try {
+                for (int i = 0; i < 900; ++i) {
+                    int k = r.Next(2), kind = r.Next(16);
+                    FileStream f = files[k];
+                    if (views[k] == null && kind < 9) {
+                        // A mapping can be larger than the file, which then grows.
+                        int size = r.Next(4) == 0 && model.Count < 1200000 ? model.Count + r.Next(1, 50000) : model.Count;
+                        views[k] = new View(f, size == model.Count ? 0 : size);
+                        sizes[k] = size;
+                        model.AddRange(new byte[size - model.Count]);
+                    } else if (kind < 5) {
+                        int length = Math.Min(sizes[k], r.Next(5) == 0 ? 1 + r.Next(60000) : 1 + r.Next(5000)), at = r.Next(sizes[k] - length + 1);
+                        byte[] part = Data(i, length);
+                        views[k].Write(at, part, length);
+                        for (int j = 0; j < length; ++j) model[at + j] = part[j];
+                    } else if (kind < 7) {
+                        int length = Math.Min(sizes[k], 1 + r.Next(60000)), at = r.Next(sizes[k] - length + 1);
+                        byte[] part = new byte[length];
+                        views[k].Read(at, part, length);
+                        for (int j = 0; j < length; ++j) Is(part[j] == model[at + j], "the view differs at " + (at + j) + " in step " + i + " from " + start);
+                    } else if (kind == 7) {
+                        views[k].Flush();
+                        if (r.Next(3) == 0) f.Flush(true);
+                    } else if (kind == 8) {
+                        if (r.Next(3) == 0) unmap(k);
+                    } else if (kind < 12) {
+                        int length = r.Next(4) == 0 ? 1 + r.Next(200000) : 1 + r.Next(6000), at = r.Next(model.Count + 1);
+                        byte[] part = new byte[length];
+                        f.Position = at;
+                        int count = f.Read(part, 0, length);
+                        Is(count == Math.Min(length, model.Count - at), "read " + count + " bytes in step " + i);
+                        for (int j = 0; j < count; ++j) Is(part[j] == model[at + j], "differs at " + (at + j) + " in step " + i + " from " + start);
+                    } else if (kind < 14) {
+                        int length = 1 + r.Next(r.Next(4) == 0 ? 150000 : 5000), at = r.Next(5) == 0 ? model.Count : r.Next(model.Count + 1);
+                        if (at + length > 1300000) continue;
+                        byte[] part = Data(i, length);
+                        f.Position = at;
+                        f.Write(part, 0, length);
+                        int over = Math.Min(length, model.Count - at);
+                        for (int j = 0; j < over; ++j) model[at + j] = part[j];
+                        model.AddRange(part.Skip(over));
+                    } else if (kind == 14) {
+                        int size = r.Next(2) == 0 ? model.Count + r.Next(5000) : Math.Max(1, model.Count - r.Next(5000));
+                        if (size < model.Count && (views[0] != null || views[1] != null)) {
+                            Is(Fails(() => f.SetLength(size)) == 1224, "cut below a view");
+                            continue;
+                        }
+                        f.SetLength(size);
+                        if (size < model.Count) model.RemoveRange(size, model.Count - size);
+                        else model.AddRange(new byte[size - model.Count]);
+                    } else if (r.Next(3) == 0) {
+                        // Without any handle, what the view changed has to stay.
+                        unmap(0);
+                        unmap(1);
+                        foreach (FileStream old in files) old.Dispose();
+                        if (r.Next(2) == 0) Same(path, model.ToArray());
+                        files[0] = open();
+                        files[1] = open();
+                    }
+                }
+            } finally {
+                unmap(0);
+                unmap(1);
+                foreach (FileStream f in files) f.Dispose();
+            }
+            Same(path, model.ToArray());
+        }
+        // A view outlives every handle and still changes the file.
+        byte[] data = Data(3, 300000);
+        File.WriteAllBytes(path, data);
+        FileStream alone = open();
+        View view = new View(alone, 0);
+        alone.Dispose();
+        byte[] late = Data(4, 100000);
+        view.Write(50000, late, late.Length);
+        Buffer.BlockCopy(late, 0, data, 50000, late.Length);
+        Is(Fails(() => File.ReadAllBytes(path)) == 32, "opened without write sharing below a writable view");
+        using (FileStream f = open()) {
+            byte[] back = new byte[data.Length];
+            Is(f.Read(back, 0, back.Length) == back.Length && back.SequenceEqual(data), "changed without a handle");
+        }
+        view.Dispose();
+        Same(path, data);
+        // What a view changed stays when the file is cut in the same page.
+        using (FileStream f = open()) {
+            using (View v = new View(f, 0)) v.Write(200000, Data(5, 50000), 50000);
+            f.SetLength(230001);
+        }
+        Buffer.BlockCopy(Data(5, 50000), 0, data, 200000, 50000);
+        Array.Resize(ref data, 230001);
+        Same(path, data);
+        // Unbuffered reads see what a view changed just before. A time that a
+        // program sets is not overwritten by earlier changes.
+        DateTime when = new DateTime(2021, 2, 3, 4, 5, 6, DateTimeKind.Utc);
+        using (FileStream f = open()) {
+            using (View v = new View(f, 0)) {
+                v.Write(7, new byte[] {7}, 1);
+                Is(Unbuffered(path)[7] == 7, "unbuffered read");
+                v.Write(5000, new byte[] {8}, 1);
+            }
+            File.SetLastWriteTimeUtc(path, when);
+            data[7] = 7;
+            data[5000] = 8;
+        }
+        Same(path, data);
+        Is(File.GetLastWriteTimeUtc(path) == when, "last write time " + File.GetLastWriteTimeUtc(path));
+        File.Delete(path);
+        Done();
+    }
+
+    // What a program writes to a view cannot be refused any more, so its
+    // blocks have to be there even when others fill the volume.
+    static void MappedHoles(string root, string t) {
+        DriveInfo drive = new DriveInfo(root);
+        if (drive.AvailableFreeSpace > 200 << 20) return; // Takes too long to fill.
+        Begin("mapped holes on a full volume");
+        string path = t + "holes.bin";
+        int size = (int)(drive.AvailableFreeSpace / 3) & ~65535;
+        // This one has all its blocks. Changing them still takes new ones.
+        FileStream solid = new FileStream(t + "solid.bin", FileMode.Create, FileAccess.ReadWrite, FileShare.ReadWrite, 1);
+        solid.Write(Data(7, 3000000), 0, 3000000);
+        View solidView = new View(solid, 0);
+        using (FileStream f = new FileStream(path, FileMode.Create, FileAccess.ReadWrite, FileShare.ReadWrite, 1)) {
+            Is(Fails(() => new View(f, drive.TotalSize * 2).Dispose()) == 112, "a mapping that does not fit");
+            f.SetLength(size);
+            long before = drive.AvailableFreeSpace;
+            using (View view = new View(f, 0)) {
+                long kept = before - drive.AvailableFreeSpace;
+                Is(kept >= size && kept < size + (2 << 20), "kept " + kept + " bytes for " + size);
+                byte[] fill = Data(5, 1 << 20);
+                using (FileStream other = new FileStream(t + "other.bin", FileMode.Create, FileAccess.Write, FileShare.None, 1))
+                    Is(Fails(() => { for (int i = 0; i < 1000; ++i) other.Write(fill, 0, fill.Length); }) == 112, "the volume fills up");
+                byte[] data = Data(6, size);
+                view.Write(0, data, size);
+                solidView.Write(0, Data(8, 3000000), 3000000);
+                view.Flush();
+                f.Flush(true);
+                byte[] back = new byte[size];
+                f.Position = 0;
+                Is(f.Read(back, 0, size) == size && back.SequenceEqual(data), "contents");
+            }
+        }
+        Same(path, Data(6, size));
+        // A request that does not fit changes neither the file nor its pages.
+        solid.Position = 3000000;
+        Is(Fails(() => { for (int i = 0; i < 1000; ++i) solid.Write(Data(9, 1 << 20), 0, 1 << 20); }) == 112, "appending to a mapped file on a full volume");
+        long length = solid.Length;
+        Is((length - 3000000) % (1 << 20) == 0, "length " + length);
+        solidView.Dispose();
+        solid.Dispose();
+        byte[] all = File.ReadAllBytes(t + "solid.bin");
+        Is(all.Length == length && all.Take(3000000).SequenceEqual(Data(8, 3000000)), "the changed file");
+        for (int at = 3000000; at < length; at += 1 << 20) Is(all.Skip(at).Take(1 << 20).SequenceEqual(Data(9, 1 << 20)), "appended at " + at);
+        File.Delete(t + "solid.bin");
+        File.Delete(path);
+        File.Delete(t + "other.bin");
+        using (SafeFileHandle volume = CreateFileW("\\\\.\\" + root.TrimEnd('\\'), 0x40000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero)) FlushFileBuffers(volume);
+        Done();
+    }
+
+    [DllImport("winsqlite3.dll")]
+    static extern int sqlite3_open(byte[] name, out IntPtr database);
+    [DllImport("winsqlite3.dll")]
+    static extern int sqlite3_close(IntPtr database);
+    [DllImport("winsqlite3.dll")]
+    static extern int sqlite3_busy_timeout(IntPtr database, int milliseconds);
+    delegate int Row(IntPtr context, int columns, IntPtr values, IntPtr names);
+    [DllImport("winsqlite3.dll")]
+    static extern int sqlite3_exec(IntPtr database, byte[] text, Row row, IntPtr context, out IntPtr error);
+    static string Sql(IntPtr database, string text) {
+        string result = "";
+        IntPtr error;
+        Row row = (context, columns, values, names) => {
+            result += Marshal.PtrToStringAnsi(Marshal.ReadIntPtr(values)) + ";";
+            return 0;
+        };
+        int code = sqlite3_exec(database, Encoding.UTF8.GetBytes(text + "\0"), row, IntPtr.Zero, out error);
+        Is(code == 0, "SQLite error " + code + " " + (error == IntPtr.Zero ? "" : Marshal.PtrToStringAnsi(error)) + " in " + text);
+        return result;
+    }
+
+    // SQLite keeps the index of its write-ahead log in a writable mapping
+    // that several connections share, and can read the database through one.
+    static void Database(string t) {
+        Begin("a database with a shared memory file");
+        string path = t + "data.db";
+        byte[] name = Encoding.UTF8.GetBytes(path + "\0");
+        IntPtr first;
+        Is(sqlite3_open(name, out first) == 0, "open");
+        Is(Sql(first, "PRAGMA journal_mode=WAL") == "wal;", "write-ahead log");
+        Sql(first, "PRAGMA mmap_size=268435456; CREATE TABLE t(id INTEGER PRIMARY KEY, worker INT, text BLOB); CREATE INDEX i ON t(worker, id);");
+        List<Exception> errors = new List<Exception>();
+        Thread[] threads = Enumerable.Range(0, 4).Select(id => new Thread(() => {
+            try {
+                IntPtr mine;
+                Is(sqlite3_open(name, out mine) == 0, "open");
+                sqlite3_busy_timeout(mine, 60000);
+                Sql(mine, "PRAGMA mmap_size=268435456; PRAGMA wal_autocheckpoint=50;");
+                for (int i = 0; i < 30; ++i) {
+                    Sql(mine, "BEGIN IMMEDIATE; WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 20) INSERT INTO t(worker, text) SELECT " + id + ", randomblob(900) FROM n; " +
+                        (i % 7 == 6 ? "DELETE FROM t WHERE id IN (SELECT id FROM t WHERE worker = " + id + " LIMIT 20); " : "") + "COMMIT;");
+                    string count = Sql(mine, "SELECT count(*) FROM t WHERE worker = " + id);
+                    Is(count == (i + 1 - (i + 1) / 7) * 20 + ";", "rows " + count + " in round " + i);
+                }
+                sqlite3_close(mine);
+            } catch (Exception e) { lock (errors) errors.Add(e); }
+        })).ToArray();
+        foreach (Thread thread in threads) thread.Start();
+        foreach (Thread thread in threads) thread.Join();
+        if (errors.Count != 0) throw new Exception(step + ": " + errors[0]);
+        Is(File.Exists(path + "-shm"), "no shared memory file");
+        Is(Sql(first, "PRAGMA integrity_check") == "ok;", "integrity");
+        Is(Sql(first, "SELECT count(*) FROM t") == 4 * 26 * 20 + ";", "all rows " + Sql(first, "SELECT count(*) FROM t"));
+        Sql(first, "PRAGMA wal_checkpoint(TRUNCATE)");
+        Is(sqlite3_close(first) == 0, "close");
+        Is(sqlite3_open(name, out first) == 0 && Sql(first, "PRAGMA integrity_check") == "ok;" && Sql(first, "SELECT count(*) FROM t") == 4 * 26 * 20 + ";", "after opening again");
+        sqlite3_close(first);
         Done();
     }
 

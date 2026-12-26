@@ -97,6 +97,7 @@ static F2_FCB *ReleaseStream(F2_VCB *v, F2_FCB *f)
 {
     if (--f->References) return NULL;
     NT_ASSERT(!f->ActiveOpens);
+    if (f->PagesLead) F2ForgetPages(v, f);
     if (!v->Dismounted && !v->DismountPending && !v->Purging && !f->CacheDisabled && !f->Gone) {
         InsertHeadList(&v->Kept, &f->Kept);
         if (++v->KeptCount <= KEPT_STREAMS) return NULL;
@@ -117,6 +118,47 @@ VOID F2DropKeptStreams(F2_VCB *v)
     }
 }
 
+/* Send what programs changed through mappings to the engine. Windows does it
+ * by itself as well, but takes up to five minutes. The caller keeps the
+ * stream. It may have locked it, which Gate must not wait for. CcFlushCache
+ * would miss pages that a process has changed in a view it still uses. */
+NTSTATUS F2WritePages(F2_VCB *v, F2_FCB *f, LONGLONG offset, ULONG length)
+{
+    IO_STATUS_BLOCK result = {0};
+    LARGE_INTEGER at;
+    at.QuadPart = offset;
+    ExReleaseResourceLite(&v->Gate);
+    __try {
+        ExAcquireResourceExclusiveLite(&f->Resource, TRUE);
+        CcCoherencyFlushAndPurgeCache(&f->Sections, length ? &at : NULL, length, &result, CC_FLUSH_AND_PURGE_NO_PURGE |
+            (MmDoesFileHaveUserWritableReferences(&f->Sections) ? 0 : CC_FLUSH_AND_PURGE_WRITEABLE_VIEWS_NOTSEEN));
+        ExReleaseResourceLite(&f->Resource);
+    } __finally {
+        F2AcquireGate(v);
+    }
+    return result.Status;
+}
+
+NTSTATUS F2WriteAllPages(F2_VCB *v, F2_FCB *only)
+{
+    NTSTATUS result = STATUS_SUCCESS;
+    PLIST_ENTRY link = v->Files.Flink;
+    while (link != &v->Files) {
+        F2_FCB *f = CONTAINING_RECORD(link, F2_FCB, Link);
+        if ((only && f != only) || !f->PagesLead || f->Gone || !f->References || !f->Sections.DataSectionObject) {
+            link = link->Flink;
+            continue;
+        }
+        ++f->References;
+        NTSTATUS status = F2WritePages(v, f, 0, 0);
+        if (!NT_SUCCESS(status)) result = status;
+        link = f->Link.Flink;
+        f = ReleaseStream(v, f);
+        if (f) DestroyFcb(f);
+    }
+    return result;
+}
+
 /* The pages of a closed file stay in memory, and with them its file object.
  * Gate protects the list and pins. Calling Cc or MM can synchronously
  * reenter CLOSE, so retain only this stream and resume at its live link. */
@@ -126,6 +168,8 @@ static VOID PurgeStreams(F2_VCB *v, BOOLEAN late)
     while (link != &v->Files && (late || (!v->Dismounted && !v->Removing))) {
         F2_FCB *f = CONTAINING_RECORD(link, F2_FCB, Link);
         BOOLEAN open = f->ActiveOpens != 0;
+        /* After a failed write, there is nowhere to save them. */
+        BOOLEAN save = (BOOLEAN)(f->PagesLead && !late && v->Writer != NULL);
         if (!f->References || (open && (!late || v->Dismounted)) || f->Node.kind != F2_FILE) {
             link = link->Flink;
             continue;
@@ -136,7 +180,10 @@ static VOID PurgeStreams(F2_VCB *v, BOOLEAN late)
             ExAcquireResourceExclusiveLite(&f->Resource, TRUE);
             __try {
                 /* Query only. A live user mapping prevents the purge. */
-                if (MmCanFileBeTruncated(&f->Sections, NULL)) {
+                IO_STATUS_BLOCK written = {0};
+                BOOLEAN unused = MmCanFileBeTruncated(&f->Sections, NULL);
+                if (unused && save) CcFlushCache(&f->Sections, NULL, 0, &written);
+                if (unused && NT_SUCCESS(written.Status)) {
                     (void)CcPurgeCacheSection(&f->Sections, NULL, 0, FALSE);
                     if (!open) (void)MmForceSectionClosed(&f->Sections, TRUE);
                 }
@@ -271,7 +318,8 @@ PSECTION_OBJECT_POINTERS F2ReleaseFile(F2_VCB *v, PFILE_OBJECT file, PEPROCESS p
          * can keep this open alive for an out-of-gate MM call. Never pass a
          * pointer out on final CLOSE. */
         BOOLEAN keep = !f->CacheDisabled && !v->Dismounted && !v->DismountPending && !v->Removing &&
-            (!v->Writable || (!f->Sections.ImageSectionObject && !f->DeletePending && !c->DeleteOnClose && !f->Gone));
+            (!v->Writable || (!f->Sections.ImageSectionObject && !f->DeletePending && !c->DeleteOnClose &&
+                              !f->Gone && !f->PagesLead));
         if (!closed && !keep && !c->Volume && f->Node.kind == F2_FILE && !f->ActiveOpens &&
             (f->Sections.DataSectionObject || f->Sections.ImageSectionObject))
             return &f->Sections;
@@ -408,6 +456,13 @@ NTSTATUS F2Open(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp, PULONG_PTR result)
     if (!NT_SUCCESS(status)) {
         FreeOpen(c);
         return status;
+    }
+    /* A view can still change the file although its handles are closed. */
+    if (!FlagOn(sp->Parameters.Create.ShareAccess, FILE_SHARE_WRITE) && f->PagesLead &&
+        FlagOn(access, FILE_READ_DATA | FILE_EXECUTE | FILE_WRITE_DATA | FILE_APPEND_DATA | DELETE) &&
+        MmDoesFileHaveUserWritableReferences(&f->Sections)) {
+        FreeOpen(c);
+        return STATUS_SHARING_VIOLATION;
     }
     if (f->Share.OpenCount) {
         status = IoCheckShareAccess(access, sp->Parameters.Create.ShareAccess, file, &f->Share, TRUE);

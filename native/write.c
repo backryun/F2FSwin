@@ -2,13 +2,15 @@
 #include "fsd.h"
 
 /* Changes to a volume, all with Gate held. They go straight to the write
- * engine, never through the Windows cache. Readers without Gate finish
- * before anything changes. The engine shows every change at once, but only a
- * checkpoint makes it durable. One is due a few seconds after a change. */
+ * engine, not through the Windows cache, unless a program has mapped the file.
+ * Readers without Gate finish before anything changes. The engine shows every
+ * change at once, but only a checkpoint makes it durable. One is due a few
+ * seconds after a change. */
 #define COMMIT_DELAY (-5ll * 10 * 1000 * 1000)
 /* How much one request may move to make room. */
 #define CLEAN_ROUNDS 8u
 #define CLEAN_BYTES (4u * 1024 * 1024)
+#define MAPPED_STEP (1024u * 1024) /* A power of two. */
 #define EPOCH_OFFSET 116444736000000000ll /* 1970 in Windows time. */
 
 static UNICODE_STRING ServiceKey;
@@ -29,44 +31,6 @@ static F2_TIME Now(VOID)
     LARGE_INTEGER now;
     KeQuerySystemTimePrecise(&now);
     return UnixTime(now.QuadPart);
-}
-
-/* A mapping that could change a file would bypass everything below. Windows
- * leaves the lock of the stream to a file system that wants to see these
- * requests, on every volume. It has entered a critical region already. */
-static NTSTATUS AcquireSection(PFS_FILTER_CALLBACK_DATA data, PVOID *context)
-{
-    UNREFERENCED_PARAMETER(context);
-    const F2_VCB *v = data->DeviceObject->DeviceExtension;
-    F2_FCB *f = data->FileObject->FsContext;
-    if (v->Writable && data->Parameters.AcquireForSectionSynchronization.SyncType == SyncTypeCreateSection &&
-        FlagOn(data->Parameters.AcquireForSectionSynchronization.PageProtection,
-               PAGE_READWRITE | PAGE_EXECUTE_READWRITE)) return STATUS_NOT_SUPPORTED;
-    ExAcquireResourceExclusiveLite(f->Header.Resource, TRUE);
-    return STATUS_FSFILTER_OP_COMPLETED_SUCCESSFULLY;
-}
-
-static NTSTATUS ReleaseSection(PFS_FILTER_CALLBACK_DATA data, PVOID *context)
-{
-    UNREFERENCED_PARAMETER(context);
-    F2_FCB *f = data->FileObject->FsContext;
-    ExReleaseResourceLite(f->Header.Resource);
-    return STATUS_FSFILTER_OP_COMPLETED_SUCCESSFULLY;
-}
-
-/* If anything here fails, all volumes stay read-only. */
-VOID F2StartWrites(PDRIVER_OBJECT driver, PUNICODE_STRING servicePath)
-{
-    InitializeListHead(&Mounts);
-    ServiceKey.Buffer = ExAllocatePool2(POOL_FLAG_PAGED, servicePath->Length + sizeof(WCHAR), F2_TAG);
-    if (!ServiceKey.Buffer) return;
-    ServiceKey.MaximumLength = (USHORT)(servicePath->Length + sizeof(WCHAR));
-    RtlCopyUnicodeString(&ServiceKey, servicePath);
-    FS_FILTER_CALLBACKS callbacks = {.SizeOfFsFilterCallbacks = sizeof(callbacks),
-                                     .PreAcquireForSectionSynchronization = AcquireSection,
-                                     .PreReleaseForSectionSynchronization = ReleaseSection};
-    Ready = NT_SUCCESS(ExInitializeResourceLite(&MountLock)) &&
-        NT_SUCCESS(FsRtlRegisterFileSystemFilterCallbacks(driver, &callbacks));
 }
 
 BOOLEAN F2SupportsWrites(VOID)
@@ -123,7 +87,16 @@ static int Flush(void *context)
 static void *Allocate(void *context, uint32_t bytes)
 {
     UNREFERENCED_PARAMETER(context);
-    return ExAllocatePool2(POOL_FLAG_PAGED | POOL_FLAG_UNINITIALIZED, bytes, F2_TAG);
+    /* The engine cannot go on without it, and Windows may be writing mapped
+     * files right now to get memory back. Give it a second. */
+    for (ULONG i = 0; i < 100; ++i) {
+        void *memory = ExAllocatePool2(POOL_FLAG_PAGED | POOL_FLAG_UNINITIALIZED, bytes, F2_TAG);
+        if (memory) return memory;
+        LARGE_INTEGER delay;
+        delay.QuadPart = -100000; /* 10 ms */
+        KeDelayExecutionThread(KernelMode, FALSE, &delay);
+    }
+    return NULL;
 }
 
 static void Release(void *context, void *memory)
@@ -240,7 +213,7 @@ VOID F2DetachWriter(F2_VCB *v)
 static NTSTATUS Begin(F2_VCB *v)
 {
     if (!v->Writer) return STATUS_MEDIA_WRITE_PROTECTED;
-    if (KeGetCurrentIrql() != PASSIVE_LEVEL) return STATUS_INVALID_DEVICE_REQUEST;
+    if (KeGetCurrentIrql() > APC_LEVEL) return STATUS_INVALID_DEVICE_REQUEST;
     ExWaitForRundownProtectionRelease(&v->Reads);
     ExReInitializeRundownProtection(&v->Reads);
     ++v->ReadEpoch;
@@ -319,7 +292,8 @@ VOID F2CommitAll(VOID)
         ExReleaseResourceAndLeaveCriticalRegion(&MountLock);
         if (!v) return;
         F2AcquireGate(v);
-        (void)F2Commit(v);
+        if (!v->Dismounted && !v->Removing) (void)F2WriteAllPages(v, NULL);
+        if (!v->Dismounted && !v->Removing) (void)F2Commit(v);
         ExReleaseResourceLite(&v->Gate);
         ExReleaseRundownProtection(&v->Lifetime);
     }
@@ -329,6 +303,98 @@ static NTSTATUS Finish(F2_VCB *v, const FILE_OBJECT *file, NTSTATUS status)
 {
     return NT_SUCCESS(status) && (v->Stopping || (file && FlagOn(file->Flags, FO_WRITE_THROUGH))) ?
         F2Commit(v) : status;
+}
+
+static VOID SetPromise(F2_VCB *v, F2_FCB *f, ULONGLONG blocks)
+{
+    v->Promised += blocks - f->Promised;
+    f->Promised = blocks;
+    if (v->Writer) f2_promise(v->Writer, v->Promised);
+}
+
+/* No file object is left, and so no mapping. */
+VOID F2ForgetPages(F2_VCB *v, F2_FCB *f)
+{
+    SetPromise(v, f, 0);
+    f->PagesLead = FALSE;
+}
+
+/* When a page is written, nobody can refuse it any more. Make sure before
+ * that this file gets its blocks, whatever other files take meanwhile. */
+static NTSTATUS Reserve(F2_VCB *v, F2_FCB *f, uint64_t blocks)
+{
+    if (blocks > f->Promised && f2_free_blocks(v->Writer) < blocks - f->Promised) {
+        /* Something deleted may only come back with the next checkpoint. */
+        NTSTATUS status = F2Commit(v);
+        if (!NT_SUCCESS(status)) return status;
+        if (!v->Writer) return STATUS_MEDIA_WRITE_PROTECTED;
+        if (f2_free_blocks(v->Writer) < blocks - f->Promised) return STATUS_DISK_FULL;
+    }
+    SetPromise(v, f, blocks);
+    return STATUS_SUCCESS;
+}
+
+/* A writable mapping needs a file that the engine can change, and blocks for
+ * all its holes. */
+static NTSTATUS PrepareMapping(F2_VCB *v, F2_FCB *f, uint64_t size)
+{
+    uint64_t blocks;
+    if (!v->Writer || f->Gone || f->CacheDisabled) return STATUS_MEDIA_WRITE_PROTECTED;
+    switch (f2_missing_blocks(v->Writer, f->Node.ino, size, &blocks)) {
+    case F2_OK: break;
+    case F2_UNSUPPORTED: return STATUS_NOT_SUPPORTED;
+    default: return STATUS_IO_DEVICE_ERROR;
+    }
+    NTSTATUS status = Reserve(v, f, blocks);
+    if (NT_SUCCESS(status)) f->PagesLead = TRUE;
+    return status;
+}
+
+/* Windows leaves the lock of the stream to a file system that wants to see
+ * these requests, on every volume. It has entered a critical region already.
+ * A writable mapping can start here. */
+static NTSTATUS AcquireSection(PFS_FILTER_CALLBACK_DATA data, PVOID *context)
+{
+    UNREFERENCED_PARAMETER(context);
+    F2_VCB *v = data->DeviceObject->DeviceExtension;
+    F2_FCB *f = data->FileObject->FsContext;
+    ExAcquireResourceExclusiveLite(f->Header.Resource, TRUE);
+    if (v->Writable && data->Parameters.AcquireForSectionSynchronization.SyncType == SyncTypeCreateSection &&
+        FlagOn(data->Parameters.AcquireForSectionSynchronization.PageProtection,
+               PAGE_READWRITE | PAGE_EXECUTE_READWRITE)) {
+        F2AcquireGate(v);
+        NTSTATUS status = v->Dismounted || v->DismountPending || v->Removing ? STATUS_VOLUME_DISMOUNTED :
+            f->Node.kind != F2_FILE ? STATUS_INVALID_FILE_FOR_SECTION : PrepareMapping(v, f, f->Node.size);
+        ExReleaseResourceLite(&v->Gate);
+        if (!NT_SUCCESS(status)) {
+            ExReleaseResourceLite(f->Header.Resource);
+            return status;
+        }
+    }
+    return STATUS_FSFILTER_OP_COMPLETED_SUCCESSFULLY;
+}
+
+static NTSTATUS ReleaseSection(PFS_FILTER_CALLBACK_DATA data, PVOID *context)
+{
+    UNREFERENCED_PARAMETER(context);
+    F2_FCB *f = data->FileObject->FsContext;
+    ExReleaseResourceLite(f->Header.Resource);
+    return STATUS_FSFILTER_OP_COMPLETED_SUCCESSFULLY;
+}
+
+/* If anything here fails, all volumes stay read-only. */
+VOID F2StartWrites(PDRIVER_OBJECT driver, PUNICODE_STRING servicePath)
+{
+    InitializeListHead(&Mounts);
+    ServiceKey.Buffer = ExAllocatePool2(POOL_FLAG_PAGED, servicePath->Length + sizeof(WCHAR), F2_TAG);
+    if (!ServiceKey.Buffer) return;
+    ServiceKey.MaximumLength = (USHORT)(servicePath->Length + sizeof(WCHAR));
+    RtlCopyUnicodeString(&ServiceKey, servicePath);
+    FS_FILTER_CALLBACKS callbacks = {.SizeOfFsFilterCallbacks = sizeof(callbacks),
+                                     .PreAcquireForSectionSynchronization = AcquireSection,
+                                     .PreReleaseForSectionSynchronization = ReleaseSection};
+    Ready = NT_SUCCESS(ExInitializeResourceLite(&MountLock)) &&
+        NT_SUCCESS(FsRtlRegisterFileSystemFilterCallbacks(driver, &callbacks));
 }
 
 static VOID Report(F2_VCB *v, PCUNICODE_STRING path, ULONG filter, ULONG action)
@@ -370,9 +436,8 @@ static NTSTATUS LockStream(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp
 }
 
 /* Drop the pages from the first changed byte on, or all after it without a
- * length. No mapping can change a file here. One that only reads would
- * still show the old contents, so a mapped file keeps them. */
-static NTSTATUS DropPages(F2_FCB *f, uint64_t offset, ULONG length)
+ * length. While a program has mapped the file, they have to stay. */
+static NTSTATUS DropPages(F2_FCB *f, uint64_t offset, ULONG length, BOOLEAN wait)
 {
     if (f->Sections.ImageSectionObject && !MmFlushImageSection(&f->Sections, MmFlushForWrite))
         return STATUS_USER_MAPPED_FILE;
@@ -383,9 +448,10 @@ static NTSTATUS DropPages(F2_FCB *f, uint64_t offset, ULONG length)
     if (bytes > MAXULONG - PAGE_SIZE) bytes = 0;
     /* Both also fail for a moment while Windows takes down a section that
      * was closed. */
-    for (ULONG i = 0; i < 20; ++i) {
+    for (ULONG i = 0; i < (wait ? 20u : 1u); ++i) {
         if (MmCanFileBeTruncated(&f->Sections, NULL) &&
             CcPurgeCacheSection(&f->Sections, &start, (ULONG)bytes, FALSE)) return STATUS_SUCCESS;
+        if (!wait) break;
         LARGE_INTEGER delay;
         delay.QuadPart = -50000; /* 5 ms */
         KeDelayExecutionThread(KernelMode, FALSE, &delay);
@@ -396,20 +462,23 @@ static NTSTATUS DropPages(F2_FCB *f, uint64_t offset, ULONG length)
 /* Called with the stream locked, before the change. Mm can close another
  * file object of this driver, which needs Gate. The locked stream stays as
  * it is meanwhile, and nobody can read the pages in again. */
-static NTSTATUS PrepareStream(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp, uint64_t offset, ULONG length)
+static NTSTATUS PrepareStream(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp, uint64_t offset, ULONG length,
+                              BOOLEAN wait)
 {
     F2_FCB *f = c->Fcb;
     if (!f->Sections.ImageSectionObject && !f->Sections.DataSectionObject) return STATUS_SUCCESS;
     ExReleaseResourceLite(&v->Gate);
-    NTSTATUS status = DropPages(f, offset, length);
+    NTSTATUS status = DropPages(f, offset, length, wait);
     F2AcquireGate(v);
     return F2CheckRequest(v, c, irp, sp, status);
 }
 
-/* Called with the stream locked, after its size changed. */
-static VOID ResizeCache(F2_VCB *v, F2_FCB *f, PFILE_OBJECT file)
+/* Called with the stream locked, after its size changed. A section that
+ * nobody reads through Cc grows when somebody asks for a larger one. Windows
+ * may be creating it right now and would wait for itself here. */
+static VOID ResizeCache(F2_VCB *v, F2_FCB *f, PFILE_OBJECT file, BOOLEAN grown)
 {
-    if (!f->Sections.SharedCacheMap && !f->Sections.DataSectionObject) return;
+    if (!f->Sections.SharedCacheMap && (grown || !f->Sections.DataSectionObject)) return;
     CC_FILE_SIZES sizes = {f->Header.AllocationSize, f->Header.FileSize, f->Header.ValidDataLength};
     ExReleaseResourceLite(&v->Gate);
     NTSTATUS status = CcSetFileSizesEx(file, &sizes);
@@ -417,15 +486,112 @@ static VOID ResizeCache(F2_VCB *v, F2_FCB *f, PFILE_OBJECT file)
     if (!NT_SUCCESS(status)) f->CacheDisabled = TRUE;
 }
 
-/* Buffered readers hold the lock of the stream. Windows and virus scanners do
- * not when they read pages in through a section of their own, so old contents
- * may have come back after PrepareStream. In that case drop them once more,
- * now that the file has changed. */
-static VOID DropOldPages(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp, ULONG reads, uint64_t offset, ULONG length)
+/* Every request that writes contents ends here. */
+static NTSTATUS WriteBytes(F2_VCB *v, F2_FCB *f, uint64_t offset, const UCHAR *data, ULONG length, PULONG done)
 {
-    if (c->Fcb->PageReads == reads || PrepareStream(v, c, irp, sp, offset, length) != STATUS_USER_MAPPED_FILE) return;
-    c->Fcb->CacheDisabled = TRUE; /* Somebody uses them. Read the disk instead. */
-    v->PurgeLate = TRUE;
+    ULONG tries = 0;
+    uint32_t part;
+    int code;
+    F2_TIME now = Now();
+    do {
+        code = f2_write(v->Writer, f->Node.ino, offset + *done, data + *done, length - *done, &now, &part);
+        *done += part;
+    } while (Reclaim(v, code, &tries));
+    NTSTATUS status = End(v, code);
+    if (v->Writer) Refresh(v, f);
+    return status;
+}
+
+static NTSTATUS SetSize(F2_VCB *v, F2_FCB *f, PFILE_OBJECT file, uint64_t size)
+{
+    uint64_t before = f->Node.size;
+    F2_TIME now = Now();
+    ULONG tries = 0;
+    int code;
+    do code = f2_resize(v->Writer, f->Node.ino, size, &now);
+    while (Reclaim(v, code, &tries));
+    NTSTATUS status = End(v, code);
+    if (v->Writer) Refresh(v, f);
+    if (f->Node.size != before) ResizeCache(v, f, file, f->Node.size > before);
+    return status;
+}
+
+/* Windows wants to write pages, on its own or for one of the calls in this
+ * file. Whoever asks may hold the lock of the stream or not, so take none.
+ * Without a writable mapping, the pages hold nothing new. Windows only tries
+ * because it has cleared the rest of the last page of a file that shrank. */
+static NTSTATUS WritePaging(F2_VCB *v, F2_FCB *f, uint64_t offset, const UCHAR *data, ULONG length,
+                            PULONG_PTR written)
+{
+    *written = length;
+    if (!f->PagesLead || f->Gone || offset >= f->Node.size) return STATUS_SUCCESS;
+    NTSTATUS status = Begin(v);
+    if (!NT_SUCCESS(status)) return status;
+    /* The holes were promised to this file. */
+    uint64_t before = f2_used_blocks(v->Writer);
+    f2_promise(v->Writer, 0);
+    ULONG done = 0;
+    status = WriteBytes(v, f, offset, data, (ULONG)min(length, f->Node.size - offset), &done);
+    if (!v->Writer) return NT_SUCCESS(status) ? STATUS_IO_DEVICE_ERROR : status;
+    uint64_t after = f2_used_blocks(v->Writer);
+    SetPromise(v, f, f->Promised - min(f->Promised, after > before ? after - before : 0));
+    return Finish(v, NULL, status);
+}
+
+/* A program has mapped this file. Put the new contents into the same pages
+ * and send them to the engine at once, which can still refuse them. Called
+ * with the stream locked. */
+static NTSTATUS WriteMapped(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp, uint64_t offset,
+                            const UCHAR *data, ULONG length, PULONG done)
+{
+    PFILE_OBJECT file = sp->FileObject;
+    F2_FCB *f = c->Fcb;
+    ExReleaseResourceLite(&v->Gate);
+    BOOLEAN running = f->Sections.ImageSectionObject && !MmFlushImageSection(&f->Sections, MmFlushForWrite);
+    F2AcquireGate(v);
+    NTSTATUS status = F2CheckRequest(v, c, irp, sp, running || f->CacheDisabled ? STATUS_USER_MAPPED_FILE : STATUS_SUCCESS);
+    if (NT_SUCCESS(status)) status = Begin(v);
+    if (!NT_SUCCESS(status)) return status;
+    /* Enough for this request, or less if the whole file needs less. */
+    ULONGLONG promised = f->Promised;
+    uint64_t missing, pages = length / v->Fs.block_size + 2;
+    switch (f2_missing_blocks(v->Writer, f->Node.ino, max(f->Node.size, offset + length), &missing)) {
+    case F2_OK: status = Reserve(v, f, min(missing, promised + pages + pages / 512 + 4)); break;
+    case F2_UNSUPPORTED: break; /* The engine says why, or writes holes of a volume with quotas. */
+    default: status = STATUS_IO_DEVICE_ERROR;
+    }
+    if (NT_SUCCESS(status) && offset + length > f->Node.size) status = SetSize(v, f, file, offset + length);
+    if (!NT_SUCCESS(status)) {
+        SetPromise(v, f, min(f->Promised, promised));
+        return status;
+    }
+    f->PagesLead = TRUE;
+    ExReleaseResourceLite(&v->Gate);
+    __try {
+        __try {
+            F2StartCache(f, file);
+            while (NT_SUCCESS(status) && *done < length) {
+                LARGE_INTEGER at;
+                IO_STATUS_BLOCK result = {0};
+                at.QuadPart = (LONGLONG)(offset + *done);
+                ULONG part = min(length - *done, MAPPED_STEP - (at.LowPart & (MAPPED_STEP - 1)));
+                (void)CcCopyWrite(file, &at, part, TRUE, (PVOID)(data + *done));
+                CcFlushCache(&f->Sections, &at, part, &result);
+                status = result.Status;
+                if (NT_SUCCESS(status)) *done += part;
+            }
+        } __except (FsRtlIsNtstatusExpected(GetExceptionCode()) ?
+                    EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+            status = GetExceptionCode();
+        }
+    } __finally {
+        F2AcquireGate(v);
+        /* Keep only what a writable mapping still needs. */
+        if (!promised || !v->Writer ||
+            f2_missing_blocks(v->Writer, f->Node.ino, f->Node.size, &missing) != F2_OK) missing = promised;
+        SetPromise(v, f, min(f->Promised, missing));
+    }
+    return F2CheckRequest(v, c, irp, sp, status);
 }
 
 NTSTATUS F2WriteFile(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp, PVOID data, ULONG length,
@@ -434,13 +600,9 @@ NTSTATUS F2WriteFile(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp, PVOI
     PFILE_OBJECT file = sp->FileObject;
     F2_FCB *f = c->Fcb;
     if (!v->Writable) return STATUS_MEDIA_WRITE_PROTECTED;
-    if (FlagOn(irp->Flags, IRP_PAGING_IO)) {
-        /* When a file shrinks, Cc clears the rest of its last page and wants
-         * to write it. No program can change a page, see AcquireSection, so
-         * it holds nothing that the volume does not know. */
-        *written = length;
-        return STATUS_SUCCESS;
-    }
+    if (FlagOn(irp->Flags, IRP_PAGING_IO))
+        return WritePaging(v, f, (uint64_t)sp->Parameters.Write.ByteOffset.QuadPart, data, length, written);
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) return STATUS_INVALID_DEVICE_REQUEST;
     if (c->Volume || f->Node.kind != F2_FILE) return STATUS_INVALID_DEVICE_REQUEST;
     if (!length) return STATUS_SUCCESS;
     NTSTATUS status = LockStream(v, c, irp, sp);
@@ -460,24 +622,26 @@ NTSTATUS F2WriteFile(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp, PVOI
             status = STATUS_FILE_LOCK_CONFLICT;
             __leave;
         }
-        ULONG reads = f->PageReads;
-        status = PrepareStream(v, c, irp, sp, (uint64_t)at.QuadPart, length);
-        if (NT_SUCCESS(status)) status = Begin(v);
-        if (!NT_SUCCESS(status)) __leave;
         uint64_t before = f->Node.size;
-        uint32_t done = 0, part;
-        ULONG tries = 0;
-        int code;
-        F2_TIME now = Now();
-        do {
-            code = f2_write(v->Writer, f->Node.ino, (uint64_t)at.QuadPart + done, (PUCHAR)data + done,
-                            length - done, &now, &part);
-            done += part;
-        } while (Reclaim(v, code, &tries));
-        status = End(v, code);
-        if (v->Writer) Refresh(v, f);
-        if (f->Node.size != before) ResizeCache(v, f, file);
-        if (done) DropOldPages(v, c, irp, sp, reads, (uint64_t)at.QuadPart, done);
+        ULONG done = 0, reads = f->PageReads;
+        status = f->PagesLead ? STATUS_USER_MAPPED_FILE :
+            PrepareStream(v, c, irp, sp, (uint64_t)at.QuadPart, length, FALSE);
+        if (status == STATUS_USER_MAPPED_FILE) {
+            status = WriteMapped(v, c, irp, sp, (uint64_t)at.QuadPart, data, length, &done);
+        } else {
+            if (NT_SUCCESS(status)) status = Begin(v);
+            if (!NT_SUCCESS(status)) __leave;
+            status = WriteBytes(v, f, (uint64_t)at.QuadPart, data, length, &done);
+            if (f->Node.size != before) ResizeCache(v, f, file, f->Node.size > before);
+            /* Buffered readers hold the lock of the stream. Windows and virus
+             * scanners do not when they read pages in through a section of
+             * their own, so old contents may have come back. In that case
+             * drop them once more, now that the file has changed. */
+            ULONG same = 0;
+            if (done && f->PageReads != reads &&
+                PrepareStream(v, c, irp, sp, (uint64_t)at.QuadPart, done, TRUE) == STATUS_USER_MAPPED_FILE &&
+                NT_SUCCESS(status)) status = WriteMapped(v, c, irp, sp, (uint64_t)at.QuadPart, data, done, &same);
+        }
         if (done) Report(v, &c->Name, FILE_NOTIFY_CHANGE_LAST_WRITE |
                          (f->Node.size != before ? FILE_NOTIFY_CHANGE_SIZE : 0), FILE_ACTION_MODIFIED);
         status = Finish(v, file, status);
@@ -495,24 +659,36 @@ static NTSTATUS Resize(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp, LO
 {
     F2_FCB *f = c->Fcb;
     if (c->Volume || f->Node.kind != F2_FILE || size < 0) return STATUS_INVALID_PARAMETER;
+    /* Only while Windows creates a mapping that is larger than the file. */
+    BOOLEAN mapping = ExIsResourceAcquiredExclusiveLite(&f->Resource);
     NTSTATUS status = LockStream(v, c, irp, sp);
     if (!NT_SUCCESS(status)) return status;
     __try {
-        if ((uint64_t)size == f->Node.size || (shrinkOnly && (uint64_t)size > f->Node.size)) __leave;
         uint64_t before = f->Node.size;
         ULONG reads = f->PageReads;
-        status = PrepareStream(v, c, irp, sp, min((uint64_t)size, before), 0);
+        if ((uint64_t)size == before || (shrinkOnly && (uint64_t)size > before)) __leave;
+        /* The rest of the last page is zero, in memory as well, so a file can
+         * grow with its pages. Before it shrinks, save what stays. */
+        if ((uint64_t)size < before) {
+            if (f->PagesLead && size % PAGE_SIZE)
+                status = F2CheckRequest(v, c, irp, sp, F2WritePages(v, f, size & ~(LONGLONG)(PAGE_SIZE - 1), PAGE_SIZE));
+            if (NT_SUCCESS(status)) status = PrepareStream(v, c, irp, sp, (uint64_t)size, 0, TRUE);
+        } else if (mapping && f->PagesLead) {
+            status = PrepareMapping(v, f, (uint64_t)size);
+        }
         if (NT_SUCCESS(status)) status = Begin(v);
         if (!NT_SUCCESS(status)) __leave;
-        F2_TIME now = Now();
-        ULONG tries = 0;
-        int code;
-        do code = f2_resize(v->Writer, f->Node.ino, (uint64_t)size, &now);
-        while (Reclaim(v, code, &tries));
-        status = End(v, code);
-        if (v->Writer) Refresh(v, f);
-        if (f->Node.size != before) ResizeCache(v, f, sp->FileObject);
-        if (f->Node.size < before) DropOldPages(v, c, irp, sp, reads, (uint64_t)size, 0);
+        status = SetSize(v, f, sp->FileObject, (uint64_t)size);
+        /* As in F2WriteFile. If somebody uses these pages, save the others
+         * and read the volume from now on. */
+        if (f->Node.size < before && f->PageReads != reads &&
+            PrepareStream(v, c, irp, sp, (uint64_t)size, 0, TRUE) == STATUS_USER_MAPPED_FILE) {
+            if (f->PagesLead) (void)F2WritePages(v, f, 0, 0);
+            f->CacheDisabled = TRUE;
+        }
+        uint64_t missing;
+        if (f->Promised && v->Writer && f2_missing_blocks(v->Writer, f->Node.ino, f->Node.size, &missing) == F2_OK &&
+            missing < f->Promised) SetPromise(v, f, missing);
         if (NT_SUCCESS(status))
             Report(v, &c->Name, FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_ACTION_MODIFIED);
         status = Finish(v, sp->FileObject, status);
@@ -536,6 +712,13 @@ static NTSTATUS SetBasic(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp)
     PFILE_BASIC_INFORMATION info = irp->AssociatedIrp.SystemBuffer;
     if (sp->Parameters.SetFile.Length < sizeof(*info)) return STATUS_INFO_LENGTH_MISMATCH;
     if (c->Volume) return STATUS_INVALID_PARAMETER;
+    if (f->PagesLead) {
+        /* Earlier changes must not set another time later. */
+        (void)F2WritePages(v, f, 0, 0);
+        NTSTATUS checked = F2CheckRequest(v, c, irp, sp, STATUS_SUCCESS);
+        if (!NT_SUCCESS(checked)) return checked;
+        if (f->Gone) return STATUS_FILE_DELETED;
+    }
     if (FlagOn(info->FileAttributes, FILE_ATTRIBUTE_DIRECTORY) && f->Node.kind != F2_DIR) return STATUS_INVALID_PARAMETER;
     /* Zero leaves a time alone. -1 and -2 control automatic updates. */
     const LONGLONG given[4] = {info->LastAccessTime.QuadPart, info->LastWriteTime.QuadPart,

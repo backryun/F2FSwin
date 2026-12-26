@@ -827,7 +827,7 @@ NTSTATUS F2Verify(F2_VCB *v, PVPB vpb)
     /* A view can outlive its handle. Never purge a live mapping or
      * serve future buffered reads from a pre-verify cache map. */
     for (PLIST_ENTRY entry = v->Files.Flink; entry != &v->Files; entry = entry->Flink)
-        CONTAINING_RECORD(entry, F2_FCB, Link)->CacheDisabled = TRUE;
+        CONTAINING_RECORD(entry, F2_FCB, Link)->CacheDisabled |= !CONTAINING_RECORD(entry, F2_FCB, Link)->PagesLead;
     F2DrainReads(v);
     F2DropLinkIndex(v);
     F2DropNames(v);

@@ -215,7 +215,7 @@ NTSTATUS F2CheckRequest(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp, N
 
 /* Cc acquires the stream around read-ahead on its worker threads, so a
  * purge waits for it. Cc can also do so while retiring a shared cache map.
- * No data is writable, but refusing the acquisition can defer CLOSE. */
+ * Refusing the acquisition can defer CLOSE. */
 static BOOLEAN AcquireCacheWork(PVOID context, BOOLEAN wait)
 {
     F2_FCB *f = context;
@@ -323,25 +323,41 @@ static CACHE_MANAGER_CALLBACKS CacheCallbacks = {
     AcquireCacheWork, ReleaseCacheWork, AcquireCacheWork, ReleaseCacheWork
 };
 
+/* Cc detects sequential reads itself and skips read-ahead on opens for
+ * random access. Nothing is left for it to write later, see WriteMapped, but
+ * do not turn that off with CcSetAdditionalCacheAttributes. Cc would treat
+ * the cache map as one that was created that way, and Windows crashes when
+ * a file of more than 2 MiB grows. */
+VOID F2StartCache(F2_FCB *f, PFILE_OBJECT file)
+{
+    if (file->PrivateCacheMap) return;
+    CC_FILE_SIZES sizes = CacheSizes(f);
+    CcInitializeCacheMap(file, &sizes, FALSE, &CacheCallbacks, f);
+    CcSetReadAheadGranularity(file, F2_READ_AHEAD);
+}
+
 /* Cc can issue a paging IRP on this very stream. Never enter it with
  * Gate held or use the lower-read pin, which verification drains under
- * Gate. CLEANUP waits for the handle pin only after dropping Gate. The
- * cache never holds anything that the disk still has to get. A write drops
- * the pages that it changes, and the lock of the stream keeps others from
- * reading them in again before it is done. */
+ * Gate. CLEANUP waits for the handle pin only after dropping Gate.
+ *
+ * Usually the cache holds nothing that the disk still has to get. A write
+ * drops the pages that it changes, and the lock of the stream keeps others
+ * from reading them in again before it is done. Once a program can change
+ * the file through a mapping, all buffered requests have to use the same
+ * pages instead, however small the file or large the request is. */
 static BOOLEAN TryCachedRead(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp,
                              LONGLONG offset, OUTPUT *out, uint32_t *done, NTSTATUS *status)
 {
     PFILE_OBJECT file = sp->FileObject;
     F2_FCB *f = c->Fcb;
+    BOOLEAN lead = f->PagesLead;
     if (FlagOn(irp->Flags, IRP_PAGING_IO | IRP_NOCACHE) ||
-        !FlagOn(file->Flags, FO_CACHE_SUPPORTED) ||
         FlagOn(file->Flags, FO_NO_INTERMEDIATE_BUFFERING) ||
-        out->Length > F2_CACHE_READ_LIMIT || KeGetCurrentIrql() != PASSIVE_LEVEL ||
-        f->CacheDisabled || f->CacheStarting || !ExAcquireRundownProtection(&c->CachedReads))
+        (!lead && (!FlagOn(file->Flags, FO_CACHE_SUPPORTED) || out->Length > F2_CACHE_READ_LIMIT || f->CacheStarting)) ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL || f->CacheDisabled || !ExAcquireRundownProtection(&c->CachedReads))
         return FALSE;
 
-    BOOLEAN initialize = file->PrivateCacheMap == NULL;
+    BOOLEAN initialize = !lead && file->PrivateCacheMap == NULL;
     if (initialize) f->CacheStarting = TRUE;
     LARGE_INTEGER at;
     at.QuadPart = offset;
@@ -349,24 +365,21 @@ static BOOLEAN TryCachedRead(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION 
     IO_STATUS_BLOCK result = {0};
     BOOLEAN copied = FALSE;
     ExReleaseResourceLite(&v->Gate);
-    if (v->Writable) ExAcquireResourceSharedLite(&f->Resource, TRUE);
+    BOOLEAN start = lead && !file->PrivateCacheMap;
+    if (start) ExAcquireResourceExclusiveLite(&f->Resource, TRUE);
+    else if (v->Writable) ExAcquireResourceSharedLite(&f->Resource, TRUE);
     __try {
         __try {
+            if (start) {
+                F2StartCache(f, file);
+                ExConvertExclusiveToSharedLite(&f->Resource);
+            }
             /* The size may have changed since Gate was released. */
             CC_FILE_SIZES sizes = CacheSizes(f);
             if (offset >= sizes.FileSize.QuadPart) ExRaiseStatus(STATUS_END_OF_FILE);
             length = (ULONG)min(out->Length, sizes.FileSize.QuadPart - offset);
             if (ReadBooleanAcquire(&f->CacheDisabled)) __leave;
-            if (initialize) {
-                CcInitializeCacheMap(file, &sizes, FALSE, &CacheCallbacks, f);
-                /* Cc detects sequential reads itself and skips read-ahead on
-                 * opens for random access. There is never anything to write,
-                 * but do not turn that off with CcSetAdditionalCacheAttributes.
-                 * Cc would treat the cache map as one that was created that
-                 * way, and Windows crashes when a file of more than 2 MiB
-                 * grows. */
-                CcSetReadAheadGranularity(file, F2_READ_AHEAD);
-            }
+            if (initialize) F2StartCache(f, file);
             copied = CcCopyRead(file, &at, length, TRUE, out->Data, &result);
         } __except (FsRtlIsNtstatusExpected(GetExceptionCode()) ?
                     EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
@@ -382,7 +395,7 @@ static BOOLEAN TryCachedRead(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION 
      * decode and verify data next to the request. Read a damaged compressed
      * or fs-verity file directly, so that only errors in the requested range
      * count. Recheck the handle, media and cancellation before that. */
-    if (result.Status == STATUS_INSUFFICIENT_RESOURCES ||
+    if ((result.Status == STATUS_INSUFFICIENT_RESOURCES && !lead) ||
         (!NT_SUCCESS(result.Status) && (f->Node.verity || f->Node.cluster_pages))) {
         *status = F2CheckRequest(v, c, irp, sp, STATUS_SUCCESS);
         return !NT_SUCCESS(*status);
@@ -485,6 +498,14 @@ static NTSTATUS ReadFileData(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION 
         if (!FsRtlFastCheckLockForRead(c->Fcb->Locks, &start, &length, sp->Parameters.Read.Key,
                                        sp->FileObject, IoGetRequestorProcess(irp)))
             return STATUS_FILE_LOCK_CONFLICT;
+    }
+    /* Unbuffered requests read the volume, so everything that programs changed
+     * in memory has to be there first. */
+    if (!paging && c->Fcb->PagesLead && (FlagOn(irp->Flags, IRP_NOCACHE) ||
+        FlagOn(sp->FileObject->Flags, FO_NO_INTERMEDIATE_BUFFERING)) && KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        NTSTATUS flushed = F2CheckRequest(v, c, irp, sp, F2WritePages(v, c->Fcb, offset, out->Length));
+        if (!NT_SUCCESS(flushed)) return flushed;
+        if ((ULONGLONG)offset >= c->Fcb->Node.size) return STATUS_END_OF_FILE;
     }
     uint32_t received = 0;
     /* Leave an outstanding lower-device read alone until its completion
@@ -679,6 +700,7 @@ static NTSTATUS FileSystemControl(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCA
         if (v->LockOwner != sp->FileObject || v->FileObjects != 1) {
             /* Windows asks this before it takes a disk offline, and does so
              * whatever the answer is. */
+            (void)F2WriteAllPages(v, NULL);
             if (!v->Dismounted && !v->Removing) (void)F2Commit(v);
             return STATUS_ACCESS_DENIED;
         }
@@ -798,7 +820,12 @@ static NTSTATUS VolumeRequest(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp,
     PFILE_OBJECT file = sp->FileObject;
     if (op == IRP_MJ_SHUTDOWN || op == IRP_MJ_FLUSH_BUFFERS) {
         if (v->Dismounted || v->DismountPending || v->Removing || v->Retiring) return STATUS_SUCCESS;
+        F2_CCB *flushed = file ? file->FsContext2 : NULL;
+        NTSTATUS pages = flushed && KeGetCurrentIrql() == PASSIVE_LEVEL ?
+            F2WriteAllPages(v, flushed->Volume ? NULL : flushed->Fcb) : STATUS_SUCCESS;
+        if (v->Dismounted || v->Removing) return STATUS_VOLUME_DISMOUNTED;
         NTSTATUS status = F2Commit(v);
+        if (!NT_SUCCESS(pages)) return pages;
         /* A write can fail long after its request. Do not call it safe. */
         return NT_SUCCESS(status) && v->Writable && !v->Writer ? STATUS_IO_DEVICE_ERROR : status;
     }
@@ -950,7 +977,8 @@ static NTSTATUS DispatchVolume(PDEVICE_OBJECT device, PIRP irp, PIO_STACK_LOCATI
         }
         /* A paging request may already hold a stream that this would lock. */
         if (sp->MajorFunction != IRP_MJ_CLEANUP && sp->MajorFunction != IRP_MJ_CLOSE &&
-            KeGetCurrentIrql() == PASSIVE_LEVEL && IoGetTopLevelIrp() == irp) F2PurgeLate(v);
+            !FlagOn(irp->Flags, IRP_PAGING_IO) && KeGetCurrentIrql() == PASSIVE_LEVEL &&
+            IoGetTopLevelIrp() == irp) F2PurgeLate(v);
         if (v->Dismounted && !v->Retiring && !v->FileObjects) F2ScheduleRetirement(v);
         ExReleaseResourceLite(&v->Gate);
         F2FreeClosed(&closed);
@@ -961,7 +989,8 @@ static NTSTATUS DispatchVolume(PDEVICE_OBJECT device, PIRP irp, PIO_STACK_LOCATI
             if (v->Writable) ExReleaseResourceLite(&cleanup->Fcb->Resource);
         }
         /* Ask MM to discard sections that nobody needs again, or mark them
-         * for deletion after the final mapping goes away. An in-use view stays
+         * for deletion after the final mapping goes away. It writes what
+         * programs changed in them before that. An in-use view stays
          * valid. MM may issue CLOSE for a different open synchronously.
          * The current CLEANUP IRP and its FCB stay live until completion. */
         if (sections) (void)MmForceSectionClosed(sections, TRUE);
