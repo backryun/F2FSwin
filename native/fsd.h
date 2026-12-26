@@ -134,6 +134,7 @@ typedef struct _F2_VCB {
     F2_SCRATCH *Scratch;
     F2_WRITER *Writer; /* NULL when nothing may change (any more). */
     BOOLEAN Writable; /* Fixed at mount, for paths that do not take Gate. */
+    BOOLEAN Discards; /* The disk wants to know which blocks are free. */
     BOOLEAN Stopping; /* Windows shuts down. Commit every change at once. */
     ULONGLONG Promised; /* The sum over all files. */
     ULONG ReadEpoch; /* Private readers copy the volume again when it differs. */
@@ -240,6 +241,12 @@ int F2ReadDevice(F2_VCB *v, uint64_t block, uint32_t count, uint8_t *out);
 NTSTATUS F2WriteDevice(F2_VCB *v, uint64_t block, uint32_t count, PVOID data);
 NTSTATUS F2FlushDevice(F2_VCB *v);
 BOOLEAN F2IsDiskWritable(F2_VCB *v);
+typedef struct {
+    DEVICE_MANAGE_DATA_SET_ATTRIBUTES Head;
+    DEVICE_DATA_SET_RANGE Range[32]; /* In bytes. */
+} F2_DISCARD;
+BOOLEAN F2CanDiscard(F2_VCB *v);
+NTSTATUS F2DiscardBlocks(F2_VCB *v, F2_DISCARD *request, ULONG count);
 VOID F2UpdateBlock(F2_VCB *v, uint64_t block, const uint8_t *data);
 VOID F2DropBlocks(F2_VCB *v);
 /* FALSE leaves the request to the normal read path. Both can release Gate. */
@@ -294,6 +301,7 @@ int F2SendWrites(F2_VCB *v);
 VOID F2DropWrites(F2_VCB *v);
 BOOLEAN F2PatchBlocks(const F2_VCB *v, uint64_t block, uint32_t count, uint8_t *out);
 NTSTATUS F2Commit(F2_VCB *v);
+NTSTATUS F2CommitLast(F2_VCB *v); /* Before the disk goes to somebody else. */
 VOID F2CommitAll(VOID); /* Without Gate. */
 BOOLEAN F2IsReadOnly(const F2_NODE *node);
 NTSTATUS F2CreateFile(F2_VCB *v, PIO_STACK_LOCATION sp, F2_CCB *c, BOOLEAN directory, F2_NODE *node);

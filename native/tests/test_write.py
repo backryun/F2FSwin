@@ -30,6 +30,7 @@ SYMLINK = 4
 RESERVED, COMPRESSED = 0xFFFFFFFF, 0xFFFFFFFE  # Addresses without a block.
 XATTR_NODE = 0x1FFFFFFF
 ZERO = bytes(BLOCK_SIZE)
+DISCARDED = b"\xdb" * BLOCK_SIZE
 FIELD_NAMES = [name for name, _ in Node._fields_ if name != "block"]
 
 # Clean images of both block sizes. The others need a replay or have no SSA.
@@ -118,6 +119,8 @@ def bind_writer(dll):
     dll.f2_extents.restype = c.c_int
     dll.f2_clean.argtypes = [c.c_void_p, c.c_uint32]
     dll.f2_clean.restype = c.c_int
+    dll.f2_take_stale.argtypes = [c.c_void_p, c.c_uint32, c.POINTER(c.c_uint64)]
+    dll.f2_take_stale.restype = c.c_uint32
     dll.f2_is_worn.argtypes = [c.c_void_p]
     dll.f2_is_worn.restype = c.c_int
     dll.f2_commit.argtypes = [c.c_void_p]
@@ -149,6 +152,7 @@ class Disk(Image):
         self.fail_after = None  # Reads, writes and flushes until the first error.
         self.live = set()
         self.misplaced = []
+        self.filled = None, set()  # Segments in use at the last commit of a writer.
         self.write_callback = WRITE(self.write_blocks)
         self.flush_callback = FLUSH(self.flush)
 
@@ -430,7 +434,7 @@ class Usage:
     def read_sit(self, table, segments):
         head, per_block, free = self.head, self.size // 74, 0
         half, self.live, self.unused, nodes = u32(head, 156) * 8, set(), set(), 0
-        self.kinds = {}
+        self.kinds, self.empty = {}, set()
         for segment in range(segments):
             index, slot = divmod(segment, per_block)
             second = bool(head[192 + index // 8] & 0x80 >> index % 8)
@@ -446,7 +450,9 @@ class Usage:
                 self.unused |= used
             nodes += valid * (kind >= 3)
             assert not valid or self.current.get(segment, kind) == kind, segment
-            free += not valid and segment not in self.current
+            if not valid and segment not in self.current:
+                self.empty.add(segment)
+                free += 1
         self.data_blocks = len(self.unused)
         assert free == u32(head, 32) and nodes == u32(head, 144), (free, nodes)
         self.free = free
@@ -641,7 +647,29 @@ def commit(dll, disk, writer):
     """Later writes must stay away from the blocks in use now. In an image
     from Linux some of them are in a journal, so tests commit once first."""
     assert dll.f2_commit(writer) == OK
-    return Usage(disk)
+    usage = Usage(disk)
+    discard(dll, disk, writer, usage)
+    return usage
+
+
+def discard(dll, disk, writer, usage):
+    """Nothing may depend on the segments that the disk is told to forget.
+    They include all that the last commit still used, but no more."""
+    units, base = BLOCKS_PER_SEGMENT * usage.units, usage.main * usage.units
+    first, freed, most = c.c_uint64(), set(), (1, 3, 1000)[usage.valid % 3]
+    while count := dll.f2_take_stale(writer, most * units + 5, c.byref(first)):
+        start, rest = divmod(first.value - base, units)
+        assert not rest and not count % units and count <= most * units, (first.value, count)
+        segments = set(range(start, start + count // units))
+        assert not segments & freed and segments <= usage.empty, ("not free", start, count)
+        freed |= segments
+        disk.modified |= dict.fromkeys(range(first.value, first.value + count), DISCARDED)
+        if disk.log is not None:  # A few of them are enough for the power cuts.
+            disk.log += [(block, DISCARDED) for block in range(first.value, first.value + count, 61)]
+    known, filled = disk.filled
+    assert known != writer.value or usage.empty & filled <= freed, "a free segment that nobody named"
+    disk.filled = writer.value, set(usage.kinds) - usage.empty
+    return freed
 
 
 def claim_reserve(disk, change, share=None):
@@ -2085,6 +2113,64 @@ def test_tidying(dll, name):
     return rounds
 
 
+def test_stale(dll, name):
+    """Segments wait until somebody asks for them. Those that a change takes
+    in the meantime are not named, and the others are not forgotten."""
+    disk, rng, kept, reused = Disk(load(name), mixed=True), random.Random(name), 0, 0
+    with writing(dll, disk) as (volume, writer):
+        model = Tree(volume)
+        commit(dll, disk, writer)
+        units = BLOCKS_PER_SEGMENT * ((1 << u32(disk.data, 1040)) // BLOCK_SIZE)
+        base, first = u32(disk.data, 1024 + 92) * units // BLOCKS_PER_SEGMENT, c.c_uint64()
+
+        def put(text, now, count):
+            ino, data = create(dll, writer, 3, text, now=now), rng.randbytes(count * units * BLOCK_SIZE // 2)
+            model.create(3, text, ino, 0o100644, now)
+            write(dll, writer, ino, 0, data, now=now)
+            model.write(ino, 0, data, now)
+
+        # Most of the free space, so that the logs come back to it later.
+        part = dll.f2_free_blocks(writer) * 2 // BLOCKS_PER_SEGMENT // 4
+        for step in range(2):
+            for i in range(3):
+                put(b"stale %d %d" % (step, i), NOW + step, part)
+            assert dll.f2_commit(writer) == OK
+            used = Usage(disk)
+            for i in range(3):
+                remove(dll, writer, 3, b"stale %d %d" % (step, i), now=NOW + step)
+                model.remove(3, b"stale %d %d" % (step, i), NOW + step)
+            assert dll.f2_commit(writer) == OK
+            usage = Usage(disk)
+            waiting = usage.empty - used.empty
+            assert waiting
+            # Another commit, and then changes that nobody has committed.
+            put(b"stays %d" % step, NOW + step, 1)
+            assert dll.f2_commit(writer) == OK
+            waiting &= Usage(disk).empty
+            start, taken, named, new = len(disk.log), set(), set(), 0
+            while not taken & waiting and dll.f2_free_blocks(writer) > BLOCKS_PER_SEGMENT:
+                put(b"new %d" % new, NOW + step, 1)
+                new += 1
+                taken = {(entry[0] - base) // units for entry in disk.log[start:] if entry and entry[0] >= base}
+            reused += len(taken & waiting)
+            while count := dll.f2_take_stale(writer, units, c.byref(first)):
+                assert count == units and not (first.value - base) % units
+                named.add((first.value - base) // units)
+                disk.modified |= dict.fromkeys(range(first.value, first.value + count), DISCARDED)
+            assert not named & taken and waiting - taken <= named, (named & taken, waiting - taken - named)
+            kept += len(waiting - taken)
+            disk.filled = None, set()  # Not every commit here went through commit().
+            model.check(volume)
+            commit(dll, disk, writer)
+            check_disk(dll, disk, model)
+            for i in range(new):
+                remove(dll, writer, 3, b"new %d" % i, now=NOW + step)
+                model.remove(3, b"new %d" % i, NOW + step)
+            commit(dll, disk, writer)
+    assert kept and reused, (kept, reused)
+    return kept
+
+
 def test_cleaning_at_the_limit(dll, name):
     """Without a free segment to spare, only as much moves as has a place."""
     disk, rng, total = Disk(load(name), mixed=True), random.Random(5), 0
@@ -2574,7 +2660,8 @@ def test_power_cut(dll, name):
     base, mixed = load(name), name.startswith("worn")
     disk = Disk(base, mixed=mixed)
     states = commits(dll, disk, name not in SMALL)
-    log, rng, checked = disk.log, random.Random(3), 0
+    end = len(disk.log) - disk.log[::-1].index(None)
+    log, late, rng, checked = disk.log[:end], disk.log[end:], random.Random(3), 0
     cuts_per_epoch = 2 if name == "sample" else 12
     assert log.count(None) == 2 * (len(states) - 1)
 
@@ -2622,7 +2709,10 @@ def test_power_cut(dll, name):
                         check(durable | dict(epoch) | {block: torn}, {old})
         durable |= dict(epoch)
         epoch, flushes = [], flushes + 1
-    assert not epoch
+    # What the disk discards after the last commit is not part of it.
+    assert all(raw is DISCARDED for _, raw in late)
+    for count in {0, len(late) // 2, len(late)}:
+        check(durable | dict(late[:count]), {len(states) - 1})
 
     # Go on after a cut in the middle of the last commit.
     end = len(log) - 1 - log[::-1].index(None, 1)
@@ -2728,6 +2818,8 @@ def main():
          "new names stop before the logs of a commit run out of blocks"),
         ("test_cleaning", used + ["worn xattr-7.3.8"], "cleaning turns the free blocks between others into free segments"),
         ("test_tidying", used + sizes, "a quiet volume gets whole free segments, and large files stay in one piece"),
+        ("test_stale", ["sector-4096-512", "casefold-7.3.8", "links-7.3.8"],
+         "segments that wait to be discarded are neither forgotten nor in use"),
         ("test_cleaning_at_the_limit", used, "cleaning does not take segments from the reserve"),
         ("test_cleaning_without_room", used, "cleaning leaves room for the nodes that move along"),
         ("test_cleaning_when_full", used, "a worn volume takes as much as it promises"),

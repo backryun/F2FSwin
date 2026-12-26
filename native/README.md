@@ -392,6 +392,19 @@ moves more than it gains, and a volume that nobody changed since it was
 mounted stays as it is. If a request finds the volume full before that, the
 [write engine](#write-engine) cleans at once, whatever the segments hold.
 
+### Free blocks on an SSD
+
+An SSD works better if it knows which blocks nobody needs. When a commit has
+left whole segments free, the driver tells the disk to discard them. It does
+so only after the last flush of that commit. From then on, no checkpoint that
+a mount would choose refers to these segments. One request covers up to 32
+runs and 4 GiB. The rest follows after a pause, like in [cleaning](#cleaning).
+
+The driver asks the disk at mount time whether it supports this, and stops for
+good if a request fails. It does not discard single blocks between others, nor
+segments that were already free when the volume was mounted. Linux does both,
+and `fstrim` there covers the whole volume.
+
 ## Write engine
 
 [f2write.c](f2write.c) changes a volume on behalf of the driver. It is
@@ -403,6 +416,7 @@ its size. `f2_create`, `f2_link`, `f2_remove` and `f2_rename` change the names
 of files and directories, and `f2_set_status` changes times and permissions.
 `f2_make_symlink` turns an empty file or directory into a symbolic link.
 `f2_promise` keeps blocks free for files that can no longer be refused any.
+`f2_take_stale` names segments that the disk may discard.
 `f2_commit` makes all changes since the last commit durable at once:
 
 1. Data and names go to free blocks as they arrive. A block that is new

@@ -124,6 +124,74 @@ public static class Writes {
         Done();
     }
 
+    // The disk forgets a file soon after it is gone. device is the whole disk,
+    // and the volume starts at this offset. FALSE if the disk does not discard,
+    // or if the volume is too full to tell.
+    public static bool Discards(string root, string device, long start) {
+        Begin("the disk discards a deleted file");
+        string path = root + "discard.bin";
+        IntPtr memory = Marshal.AllocHGlobal(65536);
+        try {
+            using (SafeFileHandle disk = CreateFileW(device, 0x80000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero)) {
+                int got;
+                Is(!disk.IsInvalid, "open the disk, error " + Marshal.GetLastWin32Error());
+                Marshal.WriteInt32(memory, 8); // StorageDeviceTrimProperty
+                Marshal.WriteInt32(memory, 4, 0);
+                if (!DeviceIoControl(disk, 0x2D1400, memory, 12, memory, 65536, out got, IntPtr.Zero) || got < 9 ||
+                    Marshal.ReadByte(memory, 8) == 0) return false;
+                uint sectors, bytes, unused, total;
+                Is(GetDiskFreeSpaceW(root, out sectors, out bytes, out unused, out total), "block size");
+                long block = sectors * bytes;
+                // Large enough to fill some segments as a whole.
+                int size = (int)Math.Min(40 << 20, new DriveInfo(root).AvailableFreeSpace / 2 / block * block);
+                if (size < 3 * 512 * block) return false;
+                byte[] data = Data(77, size), found = new byte[size];
+                File.WriteAllBytes(path, data);
+                List<long> places = new List<long>();
+                using (SafeFileHandle h = CreateFileW(path, 0x40000000, 7, IntPtr.Zero, 3, 0, IntPtr.Zero)) Is(FlushFileBuffers(h), "flush");
+                using (SafeFileHandle h = CreateFileW(path, 0x80000000, 7, IntPtr.Zero, 3, 0, IntPtr.Zero)) {
+                    Marshal.WriteInt64(memory, 0);
+                    Is(DeviceIoControl(h, 0x90073, memory, 8, memory, 65536, out got, IntPtr.Zero), "places");
+                    long next = Marshal.ReadInt64(memory, 8);
+                    for (int i = 0, n = Marshal.ReadInt32(memory); i < n; ++i) {
+                        long end = Marshal.ReadInt64(memory, 16 + 16 * i), at = Marshal.ReadInt64(memory, 24 + 16 * i);
+                        for (; next < end; ++next, ++at) places.Add(at);
+                    }
+                }
+                Is(places.Count == size / block, places.Count + " blocks");
+                Func<int> same = () => {
+                    int count = 0;
+                    byte[] raw = new byte[block];
+                    using (FileStream s = new FileStream(device, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, (int)block))
+                        for (int i = 0; i < places.Count; ++i) {
+                            s.Position = start + places[i] * block;
+                            for (int done = 0; done < block;) done += s.Read(raw, done, (int)block - done);
+                            bool equal = true;
+                            for (int k = 0; k < block && equal; ++k) equal = raw[k] == data[i * block + k];
+                            count += equal ? 1 : 0;
+                        }
+                    return count;
+                };
+                int before = same();
+                Is(before == places.Count, "only " + before + " of " + places.Count + " blocks are on the disk");
+                File.Delete(path);
+                int left = 0;
+                for (int i = 0; i < 20; ++i) {
+                    Thread.Sleep(1000);
+                    left = same();
+                    if (left < places.Count / 4) break;
+                }
+                // Both ends of the file share a segment with others.
+                Is(left < places.Count / 4, left + " of " + places.Count + " blocks are still there");
+            }
+        } finally {
+            Marshal.FreeHGlobal(memory);
+            File.Delete(path);
+        }
+        Done();
+        return true;
+    }
+
     public static void Change(string root, string work) {
         uint serial, component, flags;
         StringBuilder label = new StringBuilder(64), name = new StringBuilder(64);
@@ -1199,8 +1267,8 @@ public static class Writes {
         Thread.Sleep(30000);
         File.WriteAllBytes(folder + "large", large);
         int after = Pieces(folder + "large");
-        // With larger blocks, a volume this small always keeps whole segments free.
-        Is(after <= 8 && (before > 3 * after || sectors * bytes > 4096), "a large file is in " + before + " places before and in " + after + " after a pause");
+        // With larger blocks, a volume this small has too few segments for that.
+        Is(sectors * bytes > 4096 || (before > 3 * after && after <= 8), "a large file is in " + before + " places before and in " + after + " after a pause");
         Same(folder + "large", large);
         for (int i = 0; i < n; i += 4) Same(folder + i, Data(i, 60000));
         Directory.Delete(folder, true);

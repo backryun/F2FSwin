@@ -12,6 +12,8 @@
 #define QUIET_TIME (10ll * 10 * 1000 * 1000)
 #define CLEAN_PAUSE (2ll * 100 * 10 * 1000)
 #define CLEAN_REST 4
+/* How much one request tells the disk to forget. */
+#define DISCARD_BYTES (4ull * 1024 * 1024 * 1024)
 /* How much one request may move to make room. */
 #define CLEAN_ROUNDS 8u
 #define CLEAN_BYTES (4u * 1024 * 1024)
@@ -110,7 +112,7 @@ static void Release(void *context, void *memory)
     ExFreePoolWithTag(memory, F2_TAG);
 }
 
-static VOID CleanQuietly(F2_VCB *v);
+static VOID WorkQuietly(F2_VCB *v);
 static IO_WORKITEM_ROUTINE CommitWorker;
 _Use_decl_annotations_
 static VOID CommitWorker(PDEVICE_OBJECT device, PVOID context)
@@ -125,7 +127,7 @@ static VOID CommitWorker(PDEVICE_OBJECT device, PVOID context)
     F2AcquireGate(v);
     InterlockedExchange(&v->CommitQueued, 0);
     v->CommitWaits = FALSE;
-    if (!v->Dismounted && !v->Removing && NT_SUCCESS(F2Commit(v))) CleanQuietly(v);
+    if (!v->Dismounted && !v->Removing && NT_SUCCESS(F2Commit(v))) WorkQuietly(v);
     F2PurgeLate(v);
     ExReleaseResourceLite(&v->Gate);
     FsRtlExitFileSystem();
@@ -157,6 +159,7 @@ VOID F2AttachWriter(PDEVICE_OBJECT device)
     F2_WRITE_OPS ops = {WriteBlocks, Flush, Allocate, Release, v};
     if (f2_writer_open(&v->Fs, &ops, &v->Writer) != F2_OK) return;
     v->Writable = TRUE;
+    v->Discards = F2CanDiscard(v);
     ClearFlag(device->Characteristics, FILE_READ_ONLY_DEVICE);
     ExEnterCriticalRegionAndAcquireResourceExclusive(&MountLock);
     InsertTailList(&Mounts, &v->MountLink);
@@ -285,13 +288,19 @@ NTSTATUS F2Commit(F2_VCB *v)
     return status;
 }
 
+/* Longer than the work since then took, so that others get the disk, too. */
+static VOID Rest(F2_VCB *v, ULONGLONG start)
+{
+    LONGLONG took = (LONGLONG)(KeQueryInterruptTime() - start);
+    Schedule(v, max(CLEAN_PAUSE, CLEAN_REST * took), TRUE);
+}
+
 /* Whole free segments keep large files in one piece. Get some back while
  * nobody needs the disk, but only after something was written, so that a
  * volume that is just read stays as it is. Every step ends with a commit. */
 static VOID CleanQuietly(F2_VCB *v)
 {
-    if (!v->Writer || v->Dismounted || v->DismountPending || v->Removing || v->LockOwner || v->Stopping ||
-        !f2_is_worn(v->Writer)) return;
+    if (!f2_is_worn(v->Writer)) return;
     ULONGLONG start = KeQueryInterruptTime(), quiet = start - v->LastUse;
     if (quiet < QUIET_TIME) {
         Schedule(v, QUIET_TIME - (LONGLONG)quiet, TRUE);
@@ -300,8 +309,46 @@ static VOID CleanQuietly(F2_VCB *v)
     if (!NT_SUCCESS(Begin(v))) return;
     NTSTATUS status = Check(v, f2_clean(v->Writer, 1));
     if (!NT_SUCCESS(F2Commit(v)) || !NT_SUCCESS(status)) return;
-    LONGLONG took = (LONGLONG)(KeQueryInterruptTime() - start);
-    Schedule(v, max(CLEAN_PAUSE, CLEAN_REST * took), TRUE);
+    Rest(v, start);
+}
+
+/* An SSD works better when it knows which blocks nobody needs any more. After
+ * a commit, that is true for all segments that became free. FALSE if there
+ * are none. */
+static BOOLEAN Discard(F2_VCB *v)
+{
+    F2_DISCARD request;
+    ULONG count = 0;
+    if (!v->Discards || !v->Writer || v->LockOwner) return FALSE;
+    for (uint32_t left = (uint32_t)(DISCARD_BYTES / F2_BLOCK), blocks; count < RTL_NUMBER_OF(request.Range); left -= blocks) {
+        uint64_t first;
+        blocks = f2_take_stale(v->Writer, left, &first);
+        if (!blocks) break;
+        request.Range[count].StartingOffset = (LONGLONG)first * F2_BLOCK;
+        request.Range[count++].LengthInBytes = (ULONGLONG)blocks * F2_BLOCK;
+    }
+    if (!count) return FALSE;
+    /* A disk that refuses is not asked again. No data depends on it. */
+    NTSTATUS status = F2DiscardBlocks(v, &request, count);
+    F2Trace(v, L"discard", NULL, (ULONG)status);
+    v->Discards = NT_SUCCESS(status);
+    return TRUE;
+}
+
+/* With Gate held, after everything was committed. */
+static VOID WorkQuietly(F2_VCB *v)
+{
+    ULONGLONG start = KeQueryInterruptTime();
+    if (!v->Writer || v->Dismounted || v->DismountPending || v->Removing || v->LockOwner || v->Stopping) return;
+    if (Discard(v)) Rest(v, start);
+    else CleanQuietly(v);
+}
+
+NTSTATUS F2CommitLast(F2_VCB *v)
+{
+    NTSTATUS status = F2Commit(v);
+    if (NT_SUCCESS(status)) (void)Discard(v);
+    return status;
 }
 
 /* Blocks that were freed since the last checkpoint come back with the next
@@ -334,7 +381,7 @@ VOID F2CommitAll(VOID)
         if (!v) return;
         F2AcquireGate(v);
         if (!v->Dismounted && !v->Removing) (void)F2WriteAllPages(v, NULL);
-        if (!v->Dismounted && !v->Removing) (void)F2Commit(v);
+        if (!v->Dismounted && !v->Removing) (void)F2CommitLast(v);
         ExReleaseResourceLite(&v->Gate);
         ExReleaseRundownProtection(&v->Lifetime);
     }
@@ -1136,10 +1183,6 @@ static ULONG EncodeTarget(PCWCH text, ULONG units, PUCHAR raw)
     return used > 1 && raw[0] == '/' && raw[1] == '/' ? 0 : used;
 }
 
-/* Turn a new file or folder into a symbolic link, which is how Windows makes
- * one. Linux knows no drive letters, so only relative targets work, and those
- * from the root of the volume. Like all other links, it cannot lead away from
- * the volume, so this does not need the privilege that NTFS asks for. */
 NTSTATUS F2SetReparse(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp)
 {
     const REPARSE_DATA_BUFFER *data = irp->AssociatedIrp.SystemBuffer;

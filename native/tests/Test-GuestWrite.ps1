@@ -132,6 +132,9 @@ function Test-Offline {
     'PASS a file written just before the disk goes offline'
 }
 if ($Phase -eq 'Change') {
+    if (![F2FSwinTests.Writes]::Discards($root, "\\.\PhysicalDrive$($part[0].DiskNumber)", $part[0].Offset)) {
+        'SKIP a disk that discards nothing, or a volume without room for the test'
+    }
     Test-ClosedFile
     Test-Offline
     [F2FSwinTests.Writes]::Change($root, $work)

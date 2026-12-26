@@ -103,6 +103,11 @@ int f2_is_worn(const F2_WRITER *w);
  * many have moved. The next commit then has free segments again. F2_FULL
  * means that there is nothing to gain. */
 int f2_clean(F2_WRITER *w, uint32_t blocks);
+/* Whole segments that became free since the volume was opened, so that the
+ * disk can discard them. Returns up to this many adjacent 4 KiB units, or zero
+ * after the last ones, and names each segment only once. The next change can
+ * already take them, so discard them before that. */
+uint32_t f2_take_stale(F2_WRITER *w, uint32_t blocks, uint64_t *first);
 /* Write a checkpoint, also when nothing has changed. After an error the
  * disk holds the old or the new checkpoint and the writer is unusable. */
 int f2_commit(F2_WRITER *w);

@@ -18,6 +18,7 @@
 #define SEGMENT_DIRTY 2u /* The record differs from the SIT block. */
 #define SEGMENT_SLACK 4u /* Has free blocks between those in use. */
 #define SEGMENT_FIXED 8u /* Holds something that cannot move. */
+#define SEGMENT_STALE 16u /* Free, but the disk still keeps what was there. */
 #define INODE_PINNED 0x40u
 #define INODE_ADVICE_LOST_PARENT 0x02u /* The name in the inode may not exist. */
 #define INODE_INLINE_DATA 0x02u
@@ -77,6 +78,7 @@ struct F2_WRITER {
     uint32_t dirty_count, dirty_capacity;
     uint32_t available, reserved, keep; /* The current request leaves keep segments free. */
     uint32_t cursor, next_nid;
+    uint32_t stale; /* The first segment that may be stale. */
     /* Segments with slack, for data and for nodes: all their free blocks,
      * the least that is worth a move, and the last segment looked at. */
     uint64_t slack[2];
@@ -184,17 +186,19 @@ static void find_free_segments(F2_WRITER *w)
         for (uint32_t bit = log->next; bit < BLOCKS_PER_SEGMENT; bit = next_free(w, log->segment, bit + 1)) ++log->room;
     }
     w->taken = w->nodes;
-    w->available = 0;
+    w->available = w->stale = 0;
     memset(w->slack, 0, sizeof(w->slack));
     memset(w->level, 0, sizeof(w->level));
     for (uint32_t i = 0; i < main_segments(w->v); ++i) {
         uint32_t blocks = segment_blocks(w, i), left = BLOCKS_PER_SEGMENT - blocks;
         int is_node = le16(segment_record(w, i)) >> SIT_TYPE_SHIFT >= DATA_SUMMARIES;
+        int written = w->state[i] & (SEGMENT_BUSY | SEGMENT_STALE);
         w->state[i] &= SEGMENT_DIRTY | SEGMENT_FIXED;
         if (log_of_segment(w, i)) {
             w->state[i] |= SEGMENT_BUSY;
         } else if (!blocks) {
             ++w->available;
+            if (written) w->state[i] |= SEGMENT_STALE;
         } else {
             w->state[i] |= left ? SEGMENT_BUSY | SEGMENT_SLACK : SEGMENT_BUSY;
             w->slack[is_node] += left;
@@ -360,7 +364,7 @@ static int next_segment(F2_WRITER *w, unsigned index)
     status = change_record(w, w->cursor, &record);
     if (status != F2_OK) return status;
     --w->available;
-    w->state[w->cursor] = (uint8_t)((w->state[w->cursor] | SEGMENT_BUSY) & ~SEGMENT_FIXED);
+    w->state[w->cursor] = (uint8_t)((w->state[w->cursor] | SEGMENT_BUSY) & ~(SEGMENT_FIXED | SEGMENT_STALE));
     put16(record, index << SIT_TYPE_SHIFT);
     memcpy(record + 2 + SIT_MAP_BYTES, w->pack + CP_ELAPSED, 8);
     log->segment = w->cursor;
@@ -2024,7 +2028,7 @@ static int write_sit(F2_WRITER *w)
         int changed = 0;
         for (uint32_t i = first; i < first + count; ++i) {
             changed |= w->state[i] & SEGMENT_DIRTY;
-            w->state[i] &= SEGMENT_BUSY | SEGMENT_FIXED;
+            w->state[i] &= SEGMENT_BUSY | SEGMENT_FIXED | SEGMENT_STALE;
         }
         if (!changed) continue;
         uint32_t index = first / SIT_PER_BLOCK(v);
@@ -2124,6 +2128,22 @@ int f2_commit(F2_WRITER *w)
     status = f2_inode(w->v, 3, &w->v->root);
     w->failed = status != F2_OK;
     return status;
+}
+
+uint32_t f2_take_stale(F2_WRITER *w, uint32_t blocks, uint64_t *first)
+{
+    uint32_t units = w->v->block_size / F2_BLOCK * BLOCKS_PER_SEGMENT, count = 0;
+    *first = 0;
+    for (; !w->failed && w->stale < main_segments(w->v) && blocks - count >= units; ++w->stale) {
+        if (!(w->state[w->stale] & SEGMENT_STALE)) {
+            if (count) break;
+            continue;
+        }
+        if (!count) *first = (uint64_t)w->v->main_blk * (units / BLOCKS_PER_SEGMENT) + (uint64_t)w->stale * units;
+        w->state[w->stale] &= ~SEGMENT_STALE;
+        count += units;
+    }
+    return count;
 }
 
 int f2_is_changed(const F2_WRITER *w, uint32_t ino)

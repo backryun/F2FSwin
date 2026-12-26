@@ -27,23 +27,33 @@ NTSTATUS F2Status(F2_VCB *v, int code)
     return ReadStatus(&v->Io, code);
 }
 
-static NTSTATUS LengthOfDevice(PDEVICE_OBJECT target, PULONGLONG capacity)
+/* Questions about the disk also work while it waits for verification. */
+static NTSTATUS ControlDevice(PDEVICE_OBJECT target, ULONG code, PVOID in, ULONG inBytes, PVOID out, ULONG outBytes,
+                              UCHAR flags, PULONG_PTR written)
 {
     KEVENT event;
     IO_STATUS_BLOCK iosb = { 0 };
-    GET_LENGTH_INFORMATION data = { 0 };
     KeInitializeEvent(&event, NotificationEvent, FALSE);
-    PIRP request = IoBuildDeviceIoControlRequest(IOCTL_DISK_GET_LENGTH_INFO, target, NULL, 0,
-        &data, sizeof(data), FALSE, &event, &iosb);
+    PIRP request = IoBuildDeviceIoControlRequest(code, target, in, inBytes, out, outBytes, FALSE, &event, &iosb);
     if (!request) return STATUS_INSUFFICIENT_RESOURCES;
-    IoGetNextIrpStackLocation(request)->Flags |= SL_OVERRIDE_VERIFY_VOLUME;
+    IoGetNextIrpStackLocation(request)->Flags |= flags;
     NTSTATUS status = IoCallDriver(target, request);
     if (status == STATUS_PENDING) {
         KeWaitForSingleObject(&event, Executive, KernelMode, FALSE, NULL);
         status = iosb.Status;
     }
+    if (written) *written = iosb.Information;
+    return status;
+}
+
+static NTSTATUS LengthOfDevice(PDEVICE_OBJECT target, PULONGLONG capacity)
+{
+    GET_LENGTH_INFORMATION data = { 0 };
+    ULONG_PTR written;
+    NTSTATUS status = ControlDevice(target, IOCTL_DISK_GET_LENGTH_INFO, NULL, 0, &data, sizeof(data),
+                                    SL_OVERRIDE_VERIFY_VOLUME, &written);
     if (!NT_SUCCESS(status)) return status;
-    if (iosb.Information < sizeof(data) || data.Length.QuadPart < 2 * F2_BLOCK)
+    if (written < sizeof(data) || data.Length.QuadPart < 2 * F2_BLOCK)
         return STATUS_UNRECOGNIZED_VOLUME;
     *capacity = (ULONGLONG)data.Length.QuadPart;
     return STATUS_SUCCESS;
@@ -195,18 +205,35 @@ NTSTATUS F2FlushDevice(F2_VCB *v)
 
 BOOLEAN F2IsDiskWritable(F2_VCB *v)
 {
-    KEVENT event;
-    IO_STATUS_BLOCK iosb = {0};
-    KeInitializeEvent(&event, NotificationEvent, FALSE);
-    PIRP request = IoBuildDeviceIoControlRequest(IOCTL_DISK_IS_WRITABLE, v->Target, NULL, 0, NULL, 0, FALSE, &event, &iosb);
-    if (!request) return FALSE;
-    IoGetNextIrpStackLocation(request)->Flags |= SL_OVERRIDE_VERIFY_VOLUME;
-    NTSTATUS status = IoCallDriver(v->Target, request);
-    if (status == STATUS_PENDING) {
-        KeWaitForSingleObject(&event, Executive, KernelMode, FALSE, NULL);
-        status = iosb.Status;
-    }
-    return NT_SUCCESS(status);
+    return NT_SUCCESS(ControlDevice(v->Target, IOCTL_DISK_IS_WRITABLE, NULL, 0, NULL, 0,
+                                    SL_OVERRIDE_VERIFY_VOLUME, NULL));
+}
+
+/* Whether the disk wants to know which blocks are free. */
+BOOLEAN F2CanDiscard(F2_VCB *v)
+{
+    STORAGE_PROPERTY_QUERY query = { StorageDeviceTrimProperty, PropertyStandardQuery };
+    DEVICE_TRIM_DESCRIPTOR data = { 0 };
+    ULONG_PTR written;
+    return NT_SUCCESS(ControlDevice(v->Target, IOCTL_STORAGE_QUERY_PROPERTY, &query, sizeof(query), &data, sizeof(data),
+                                    SL_OVERRIDE_VERIFY_VOLUME, &written)) &&
+        written >= RTL_SIZEOF_THROUGH_FIELD(DEVICE_TRIM_DESCRIPTOR, TrimEnabled) && data.TrimEnabled;
+}
+
+/* Never while the disk waits for verification, because it may be another one. */
+NTSTATUS F2DiscardBlocks(F2_VCB *v, F2_DISCARD *request, ULONG count)
+{
+    RtlZeroMemory(&request->Head, sizeof(request->Head));
+    request->Head.Size = sizeof(request->Head);
+    request->Head.Action = DeviceDsmAction_Trim;
+    request->Head.Flags = DEVICE_DSM_FLAG_TRIM_NOT_FS_ALLOCATED;
+    request->Head.DataSetRangesOffset = FIELD_OFFSET(F2_DISCARD, Range);
+    request->Head.DataSetRangesLength = count * sizeof(request->Range[0]);
+    v->GateReads = TRUE;
+    NTSTATUS status = ControlDevice(v->Target, IOCTL_STORAGE_MANAGE_DATA_SET_ATTRIBUTES, request,
+        FIELD_OFFSET(F2_DISCARD, Range) + request->Head.DataSetRangesLength, NULL, 0, 0, NULL);
+    v->GateReads = FALSE;
+    return status;
 }
 
 int F2ReadDevice(F2_VCB *v, uint64_t block, uint32_t count, uint8_t *out)

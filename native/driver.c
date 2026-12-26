@@ -683,7 +683,7 @@ static NTSTATUS FileSystemControl(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCA
         if (v->ActiveOpens != 1 || v->FileObjects != 1 || v->LockOwner)
             return STATUS_ACCESS_DENIED;
         /* The owner may dismount the volume or change it by itself. */
-        if (!NT_SUCCESS(F2Commit(v))) return STATUS_IO_DEVICE_ERROR;
+        if (!NT_SUCCESS(F2CommitLast(v))) return STATUS_IO_DEVICE_ERROR;
         {
             KIRQL saved;
             IoAcquireVpbSpinLock(&saved);
@@ -748,7 +748,7 @@ static NTSTATUS Pnp(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp, PULONG_PTR writt
     if (minor == IRP_MN_QUERY_REMOVE_DEVICE) {
         F2PurgeIdleStreams(v, 0);
         if (v->FileObjects || v->Purging || v->Dismounted || v->Removing) return STATUS_DEVICE_BUSY;
-        if (!NT_SUCCESS(F2Commit(v))) return STATUS_DEVICE_BUSY;
+        if (!NT_SUCCESS(F2CommitLast(v))) return STATUS_DEVICE_BUSY;
         v->Removing = TRUE;
     }
     if (minor == IRP_MN_CANCEL_REMOVE_DEVICE) v->Removing = FALSE;
