@@ -42,6 +42,7 @@ Hard links share a file ID. Use [`fsutil hardlink list`](native/README.md#hard-l
 to see the paths to a file. F2FSwin follows symbolic links within the
 mounted volume. An absolute target such as `/data.bin` starts at the root
 of that volume. Link targets use exact spelling outside `+F` directories.
+On writable volumes, `mklink` creates both kinds of links.
 
 Windows applications can read Linux `user.*` [extended attributes](native/README.md#extended-attributes)
 on files and directories. For example, `user.note` appears as `USER.NOTE`.
