@@ -86,7 +86,9 @@ so you can take the choice back.
 
 Writing is new. **Make a backup before you allow it.** After a power failure,
 or if you unplug the disk without ejecting it, the changes of the last
-seconds are lost. Everyone who uses the PC can change every file on the
+seconds are lost. Programs that change files [through
+memory](../native/README.md#writable-mappings), such as some databases, can
+lose more than that. Everyone who uses the PC can change every file on the
 volume, because Linux permissions do not apply. The driver notes list what
 [does not work yet](../native/README.md#writing).
 
