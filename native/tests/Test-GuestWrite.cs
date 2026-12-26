@@ -25,6 +25,16 @@ public static class Writes {
                                              out uint component, out uint flags, StringBuilder name, int nameSize);
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern bool FlushFileBuffers(SafeFileHandle handle);
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern bool CreateHardLinkW(string name, string file, IntPtr security);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool GetFileInformationByHandle(SafeFileHandle handle, [Out] uint[] information);
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern IntPtr FindFirstFileNameW(string file, uint flags, ref uint size, StringBuilder name);
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern bool FindNextFileNameW(IntPtr find, ref uint size, StringBuilder name);
+    [DllImport("kernel32.dll")]
+    static extern bool FindClose(IntPtr find);
 
     static string step = "";
     static Stopwatch clock = Stopwatch.StartNew();
@@ -61,6 +71,26 @@ public static class Writes {
     }
 
     // Everything below a folder: kind, size, time, hash.
+    static void Link(string file, string name) {
+        if (!CreateHardLinkW(name, file, IntPtr.Zero)) throw new Win32Exception();
+    }
+    static uint Links(string path) {
+        uint[] information = new uint[13];
+        using (FileStream f = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            Is(GetFileInformationByHandle(f.SafeFileHandle, information), "information " + Marshal.GetLastWin32Error());
+        return information[10];
+    }
+    static string[] LinkNames(string path) {
+        List<string> names = new List<string>();
+        StringBuilder name = new StringBuilder(1000);
+        uint size = 1000;
+        IntPtr find = FindFirstFileNameW(path, 0, ref size, name);
+        Is(find != new IntPtr(-1), "first name " + Marshal.GetLastWin32Error());
+        do { names.Add(name.ToString()); size = 1000; } while (FindNextFileNameW(find, ref size, name));
+        Is(Marshal.GetLastWin32Error() == 38, "next name " + Marshal.GetLastWin32Error());
+        FindClose(find);
+        return names.OrderBy(n => n, StringComparer.Ordinal).ToArray();
+    }
     static SortedDictionary<string, string> Tree(string top) {
         SortedDictionary<string, string> result = new SortedDictionary<string, string>(StringComparer.Ordinal);
         foreach (FileSystemInfo item in new DirectoryInfo(top).EnumerateFileSystemInfos("*", SearchOption.AllDirectories)) {
@@ -98,6 +128,7 @@ public static class Writes {
         Folders(t);
         Names(t);
         Deleting(t);
+        Linking(t);
         Status(t);
         Sharing(t);
         Mapping(t);
@@ -243,6 +274,60 @@ public static class Writes {
         Is(Fails(() => Move(b + "\\Two", b + "\\moved", true)) == 5, "file over a folder");
         File.Replace(b + "\\Two", a + "\\.hidden", b + "\\backup");
         Is(File.ReadAllText(a + "\\.hidden") == "1" && File.ReadAllText(b + "\\backup") == ".hidden", "ReplaceFile");
+        Done();
+    }
+
+    // One file with several names.
+    static void Linking(string t) {
+        Begin("hard links");
+        string folder = t + "linked\\", first = folder + "first.bin";
+        Directory.CreateDirectory(folder + "other");
+        byte[] data = Data(8, 300000);
+        File.WriteAllBytes(first, data);
+        List<string> names = new List<string> {first, folder + "second.bin", folder + "other\\third.bin", folder + "\uB137\uC9F8.bin"};
+        for (int i = 1; i < 4; ++i) { Link(first, names[i]); Same(names[i], data); }
+        Is(Links(names[2]) == 4, "links " + Links(names[2]));
+        Func<string[]> paths = () => names.Select(n => n.Substring(2)).OrderBy(n => n, StringComparer.Ordinal).ToArray();
+        Is(LinkNames(names[3]).SequenceEqual(paths()), "names " + string.Join(", ", LinkNames(names[3])));
+        // A change under one name shows under the others, also in open files.
+        using (FileStream reader = new FileStream(names[2], FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1)) {
+            byte[] part = new byte[60000];
+            for (int turn = 0; turn < 5; ++turn) {
+                byte[] change = Data(50 + turn, 5000);
+                using (FileStream f = new FileStream(names[turn % 4], FileMode.Open, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete, 1)) {
+                    f.Position = 100000;
+                    f.Write(change, 0, change.Length);
+                    f.SetLength(data.Length - 10000);
+                }
+                Buffer.BlockCopy(change, 0, data, 100000, change.Length);
+                Array.Resize(ref data, data.Length - 10000);
+                Is(reader.Length == data.Length, "length " + reader.Length);
+                reader.Position = 90000;
+                Is(reader.Read(part, 0, part.Length) == part.Length, "short read");
+                for (int i = 0; i < part.Length; ++i) Is(part[i] == data[90000 + i], "old contents at " + (90000 + i));
+            }
+            // Take away the name that this handle was opened with.
+            Is(Fails(() => Link(first, names[1])) == 183, "a taken name");
+            File.Delete(names[1]);
+            names.RemoveAt(1);
+        }
+        Is(Links(first) == 3 && Fails(() => Link(folder + "other", folder + "x")) == 5, "a folder");
+        Is(Fails(() => Link(folder + "missing", folder + "x")) == 2 && Fails(() => Link(first, folder + "missing\\x")) == 3, "nothing there");
+        Is(Fails(() => Link(first, Path.GetTempPath() + "f2fswin link")) == 17, "another volume");
+        Move(names[1], folder + "moved.bin", false);
+        names[1] = folder + "moved.bin";
+        Is(LinkNames(first).SequenceEqual(paths()), "names after moving");
+        for (int i = 0; i < 200; ++i) { Link(names[2], folder + "many " + i); names.Add(folder + "many " + i); }
+        Is(Links(first) == 203, "many links " + Links(first));
+        while (names.Count > 1) { File.Delete(names[0]); names.RemoveAt(0); }
+        Is(Links(names[0]) == 1, "the last one");
+        Same(names[0], data);
+        Directory.Delete(folder, true);
+        // Some names of one file stay for the comparison after the next mount.
+        File.WriteAllBytes(t + "link a", data);
+        Link(t + "link a", t + "link b");
+        Link(t + "link a", t + "link c");
+        File.Delete(t + "link a");
         Done();
     }
 
@@ -711,7 +796,7 @@ public static class Writes {
         Random r = new Random(42);
         int done = 0, refused = 0;
         for (int i = 0; i < 2500; ++i) {
-            int kind = r.Next(10), a = r.Next(40), b = r.Next(40), size = r.Next(3) == 0 ? r.Next(200000) : r.Next(5000), at = r.Next(90000);
+            int kind = r.Next(11), a = r.Next(40), b = r.Next(40), size = r.Next(3) == 0 ? r.Next(200000) : r.Next(5000), at = r.Next(90000);
             string x = "\\" + (a % 7 == 0 ? "" : "folder " + a % 7 + "\\") + "Item " + a, y = "\\" + (b % 7 == 0 ? "" : "folder " + b % 7 + "\\") + (r.Next(2) == 0 ? "ITEM " : "Item ") + b;
             int[] results = new int[2];
             for (int k = 0; k < 2; ++k) {
@@ -724,6 +809,7 @@ public static class Writes {
                     else if (kind == 6) using (FileStream f = new FileStream(p, FileMode.Open)) { f.Position = at; f.Write(Data(i, 1000), 0, 1000); }
                     else if (kind == 7) using (FileStream f = new FileStream(p, FileMode.Open)) f.SetLength(at);
                     else if (kind == 8) File.Copy(p, q, i % 2 == 0);
+                    else if (kind == 9) Link(p, q);
                     else Directory.Delete(tops[k] + "\\folder " + a % 7, i % 4 == 0);
                 } catch (Exception e) {
                     Win32Exception w = e as Win32Exception;

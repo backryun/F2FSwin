@@ -17,6 +17,7 @@
 #define SEGMENT_SLACK 4u /* Has free blocks between those in use. */
 #define SEGMENT_FIXED 8u /* Holds something that cannot move. */
 #define INODE_PINNED 0x40u
+#define INODE_ADVICE_LOST_PARENT 0x02u /* The name in the inode may not exist. */
 #define INODE_INLINE_DATA 0x02u
 #define INODE_INLINE_NAMES 0x04u
 #define INODE_DATA_EXIST 0x08u
@@ -1457,6 +1458,18 @@ static int check_ancestors(F2_WRITER *w, uint32_t dir, uint32_t moved)
     return F2_BAD;
 }
 
+static uint32_t project_of(const uint8_t *inode)
+{
+    return (inode[3] & INODE_FLAG_EXTRA) && le16(inode + INODE_ADDR_START) >= 8 ? le32(inode + 364) : 0;
+}
+
+/* Some directories only take files of their own project. */
+static int is_foreign(const uint8_t *directory, uint32_t project)
+{
+    return (le32(directory + 80) & INODE_PROJECT) && (directory[3] & INODE_FLAG_EXTRA) &&
+        le32(directory + 364) != project;
+}
+
 static int rename_name(F2_WRITER *w, uint32_t old_parent, const uint8_t *old_text, uint32_t old_length,
                        uint32_t new_parent, const uint8_t *new_text, uint32_t new_length,
                        int replace, const F2_TIME *now)
@@ -1476,13 +1489,12 @@ static int rename_name(F2_WRITER *w, uint32_t old_parent, const uint8_t *old_tex
     if (status == F2_OK) status = look_inode(w, old.ino, &node, &look);
     if (status != F2_OK) return status;
     if ((le32(look + 80) & INODE_FIXED) || (look[2] & INODE_ADVICE_ENCRYPTED)) return F2_UNSUPPORTED;
-    uint32_t project = (look[3] & INODE_FLAG_EXTRA) && le16(look + INODE_ADDR_START) >= 8 ? le32(look + 364) : 0;
+    uint32_t project = project_of(look);
     int moved = node.kind == F2_DIR && old_parent != new_parent;
     if (moved) status = check_ancestors(w, new_parent, old.ino);
     if (status == F2_OK) status = look_directory(w, new_parent, &to, &look);
     if (status != F2_OK) return status;
-    if ((le32(look + 80) & INODE_PROJECT) && (look[3] & INODE_FLAG_EXTRA) && le32(look + 364) != project)
-        return F2_UNSUPPORTED;
+    if (is_foreign(look, project)) return F2_UNSUPPORTED;
     status = set_name(v, &to, new_text, new_length, &name);
     if (status == F2_OK) status = find_name(w, &to, look, &name, 0, &found, &room);
     if (status != F2_OK && status != F2_END) return status;
@@ -1539,6 +1551,42 @@ static int rename_name(F2_WRITER *w, uint32_t old_parent, const uint8_t *old_tex
     seal_inode(v, inode);
     seal_inode(v, source);
     seal_inode(v, dest);
+    return F2_OK;
+}
+
+static int link_name(F2_WRITER *w, uint32_t ino, uint32_t parent, const uint8_t *text, uint32_t length,
+                     const F2_TIME *now)
+{
+    F2_VOLUME *v = w->v;
+    F2_NODE dir = {0}, node = {0};
+    F2_NAME name;
+    F2_SPOT found, room = {0};
+    F2_DIRTY target = {0};
+    const uint8_t *look = NULL;
+    uint8_t *folder = NULL, *inode = NULL;
+    if (v->features & FEATURE_QUOTA) return F2_UNSUPPORTED;
+    int status = look_directory(w, parent, &dir, &look);
+    if (status == F2_OK) status = look_node(w, ino, ino, 0, NODE_PAGE, &target);
+    if (status == F2_OK) status = parse_inode(v, ino, target.block, target.page, 0, &node);
+    if (status != F2_OK) return status;
+    if (node.kind == F2_DIR || !node.links || node.links == UINT32_MAX || (le32(target.page + 80) & INODE_FIXED) ||
+        (target.page[2] & INODE_ADVICE_ENCRYPTED) || is_foreign(look, project_of(target.page))) return F2_UNSUPPORTED;
+    status = set_name(v, &dir, text, length, &name);
+    if (status == F2_OK) status = find_name(w, &dir, look, &name, 0, &found, &room);
+    if (status != F2_END) return status == F2_OK ? F2_EXISTS : status;
+    status = check_name_room(w, 1);
+    if (status == F2_OK) status = change_inode(w, parent, &folder);
+    if (status == F2_OK) status = change_inode(w, ino, &inode);
+    if (status == F2_OK) status = add_name(w, &dir, folder, &name, room, ino, name_type(node.mode));
+    if (status != F2_OK) return status;
+    add_links(inode, 1);
+    /* The parent in the inode may be the wrong one from now on. */
+    inode[2] |= INODE_ADVICE_LOST_PARENT;
+    touch(inode, 1, now);
+    touch(folder, 1, now);
+    touch(folder, 2, now);
+    seal_inode(v, inode);
+    seal_inode(v, folder);
     return F2_OK;
 }
 
@@ -1624,6 +1672,13 @@ int f2_remove(F2_WRITER *w, uint32_t parent, const uint8_t *name, uint32_t lengt
     if (w->failed) return F2_IO;
     w->keep = w->reserved / 2;
     return finish_request(w, unlink_name(w, parent, name, length, now));
+}
+
+int f2_link(F2_WRITER *w, uint32_t ino, uint32_t parent, const uint8_t *name, uint32_t length, const F2_TIME *now)
+{
+    if (w->failed) return F2_IO;
+    w->keep = w->reserved;
+    return finish_request(w, link_name(w, ino, parent, name, length, now));
 }
 
 int f2_rename(F2_WRITER *w, uint32_t old_parent, const uint8_t *old_name, uint32_t old_length,

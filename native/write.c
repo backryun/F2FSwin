@@ -684,43 +684,114 @@ static BOOLEAN IsBelow(PCUNICODE_STRING path, PCUNICODE_STRING top)
         path->Buffer[top->Length / sizeof(WCHAR)] == L'\\';
 }
 
-static NTSTATUS Rename(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp, BOOLEAN flushed)
+typedef struct {
+    UNICODE_STRING Folder, Name;
+    ULONG Parent, Bytes;
+    UCHAR Raw[F2_NAME_MAX]; /* The name in UTF-8. */
+} DESTINATION;
+
+/* A rename and a new link look the same. The I/O manager opened the folder
+ * unless the new name is in the one of the old name. */
+static NTSTATUS GetDestination(const F2_VCB *v, const F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp, DESTINATION *to)
 {
     PFILE_RENAME_INFORMATION info = irp->AssociatedIrp.SystemBuffer;
     PFILE_OBJECT target = sp->Parameters.SetFile.FileObject;
-    F2_FCB *f = c->Fcb;
     ULONG header = FIELD_OFFSET(FILE_RENAME_INFORMATION, FileName);
+    C_ASSERT(FIELD_OFFSET(FILE_RENAME_INFORMATION, FileName) == FIELD_OFFSET(FILE_LINK_INFORMATION, FileName));
     if (sp->Parameters.SetFile.Length < header || info->FileNameLength > sp->Parameters.SetFile.Length - header)
         return STATUS_INFO_LENGTH_MISMATCH;
-    if (f->Gone) return STATUS_FILE_DELETED;
-    if (c->Volume || !c->ParentIno || c->ThroughLink || f->Node.ino == v->Fs.root.ino || f->DeletePending)
-        return STATUS_ACCESS_DENIED;
-
-    /* The I/O manager opened the new folder unless the file stays in its own. */
-    UNICODE_STRING folder = c->Name, name;
-    ULONG parent = c->ParentIno;
     if (target) {
         F2_CCB *there = target->FsContext2;
         if (target->Vpb != v->Vpb || !there || there->Volume || there->ThroughLink || there->Fcb->Node.kind != F2_DIR)
             return STATUS_NOT_SAME_DEVICE;
         if (there->Fcb->DeletePending || there->Fcb->Gone) return STATUS_DELETE_PENDING;
-        folder = there->Name;
-        name = target->FileName;
-        parent = there->Fcb->Node.ino;
+        to->Folder = there->Name;
+        to->Name = target->FileName;
+        to->Parent = there->Fcb->Node.ino;
     } else {
-        folder.Length -= LastPart(&c->Name).Length + sizeof(WCHAR);
-        name.Length = name.MaximumLength = (USHORT)info->FileNameLength;
-        name.Buffer = info->FileName;
+        if (!c->ParentIno || c->ThroughLink) return STATUS_ACCESS_DENIED;
+        to->Folder = c->Name;
+        to->Folder.Length -= LastPart(&c->Name).Length + sizeof(WCHAR);
+        to->Name.Length = to->Name.MaximumLength = (USHORT)info->FileNameLength;
+        to->Name.Buffer = info->FileName;
+        to->Parent = c->ParentIno;
     }
-    if (folder.Length == sizeof(WCHAR)) folder.Length = 0; /* The root is just a slash. */
-    if (!name.Length || name.Length > F2_NAME_MAX * sizeof(WCHAR) || name.Length % sizeof(WCHAR)) return STATUS_OBJECT_NAME_INVALID;
-    for (ULONG i = 0; i < name.Length / sizeof(WCHAR); ++i)
-        if (F2Forbidden(name.Buffer[i])) return STATUS_OBJECT_NAME_INVALID;
-    UCHAR oldRaw[F2_NAME_MAX], newRaw[F2_NAME_MAX];
+    if (to->Folder.Length == sizeof(WCHAR)) to->Folder.Length = 0; /* The root is just a slash. */
+    if (!to->Name.Length || to->Name.Length > F2_NAME_MAX * sizeof(WCHAR) || to->Name.Length % sizeof(WCHAR))
+        return STATUS_OBJECT_NAME_INVALID;
+    for (ULONG i = 0; i < to->Name.Length / sizeof(WCHAR); ++i)
+        if (F2Forbidden(to->Name.Buffer[i])) return STATUS_OBJECT_NAME_INVALID;
+    to->Bytes = F2EncodeName(&to->Name, to->Raw);
+    if (!to->Bytes) return STATUS_OBJECT_NAME_INVALID;
+    return (ULONG)to->Folder.Length + to->Name.Length + sizeof(WCHAR) > F2_PATH_BYTES ?
+        STATUS_NAME_TOO_LONG : STATUS_SUCCESS;
+}
+
+/* The full path, and room for the name as it is stored there. One buffer. */
+static BOOLEAN JoinPath(const DESTINATION *to, PUNICODE_STRING path, PUNICODE_STRING found)
+{
+    ULONG bytes = to->Folder.Length + sizeof(WCHAR) + to->Name.Length, room = F2_NAME_MAX * sizeof(WCHAR);
+    PWCHAR text = ExAllocatePool2(POOL_FLAG_PAGED, room + bytes, F2_TAG);
+    if (!text) return FALSE;
+    found->Buffer = text;
+    found->Length = 0;
+    found->MaximumLength = (USHORT)room;
+    path->Buffer = text + F2_NAME_MAX;
+    path->Length = path->MaximumLength = (USHORT)bytes;
+    RtlCopyMemory(path->Buffer, to->Folder.Buffer, to->Folder.Length);
+    path->Buffer[to->Folder.Length / sizeof(WCHAR)] = L'\\';
+    RtlCopyMemory(path->Buffer + to->Folder.Length / sizeof(WCHAR) + 1, to->Name.Buffer, to->Name.Length);
+    return TRUE;
+}
+
+/* One more name for a file. An existing file is never replaced. */
+static NTSTATUS Link(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp)
+{
+    F2_FCB *f = c->Fcb;
+    DESTINATION to;
+    UNICODE_STRING path, found;
+    F2_NODE there;
+    if (c->Volume || f->DeletePending) return STATUS_ACCESS_DENIED;
+    if (f->Node.kind == F2_DIR) return STATUS_FILE_IS_A_DIRECTORY;
+    NTSTATUS status = GetDestination(v, c, irp, sp, &to);
+    if (!NT_SUCCESS(status)) return status;
+    if (!JoinPath(&to, &path, &found)) return STATUS_INSUFFICIENT_RESOURCES;
+    status = F2Lookup(v, to.Parent, &to.Name, BooleanFlagOn(sp->FileObject->Flags, FO_OPENED_CASE_SENSITIVE),
+                      &there, &found);
+    if (NT_SUCCESS(status)) status = STATUS_OBJECT_NAME_COLLISION;
+    else if (status == STATUS_OBJECT_NAME_NOT_FOUND) status = Begin(v);
+    if (NT_SUCCESS(status)) {
+        F2_TIME now = Now();
+        ULONG tries = 0;
+        int code;
+        do code = f2_link(v->Writer, f->Node.ino, to.Parent, to.Raw, to.Bytes, &now);
+        while (Reclaim(v, code, &tries));
+        status = End(v, code);
+        if (v->Writer) {
+            Refresh(v, f);
+            Refresh(v, F2FindStream(v, to.Parent));
+        }
+        if (NT_SUCCESS(status)) Report(v, &path, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_ACTION_ADDED);
+        status = Finish(v, sp->FileObject, status);
+    }
+    ExFreePoolWithTag(found.Buffer, F2_TAG);
+    return status;
+}
+
+static NTSTATUS Rename(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp, BOOLEAN flushed)
+{
+    PFILE_RENAME_INFORMATION info = irp->AssociatedIrp.SystemBuffer;
+    F2_FCB *f = c->Fcb;
+    DESTINATION to;
+    if (f->Gone) return STATUS_FILE_DELETED;
+    if (c->Volume || !c->ParentIno || c->ThroughLink || f->Node.ino == v->Fs.root.ino || f->DeletePending)
+        return STATUS_ACCESS_DENIED;
+    NTSTATUS status = GetDestination(v, c, irp, sp, &to);
+    if (!NT_SUCCESS(status)) return status;
+    UCHAR oldRaw[F2_NAME_MAX];
     UNICODE_STRING oldName = LastPart(&c->Name);
-    ULONG oldBytes = F2EncodeName(&oldName, oldRaw), newBytes = F2EncodeName(&name, newRaw);
-    if (!oldBytes || !newBytes) return STATUS_OBJECT_NAME_INVALID;
-    if ((ULONG)folder.Length + name.Length + sizeof(WCHAR) > F2_PATH_BYTES) return STATUS_NAME_TOO_LONG;
+    ULONG oldBytes = F2EncodeName(&oldName, oldRaw), parent = to.Parent;
+    if (!oldBytes) return STATUS_OBJECT_NAME_INVALID;
 
     /* Handles know their full path, so a folder with open files stays. */
     for (PLIST_ENTRY link = v->Handles.Flink; f->Node.kind == F2_DIR && link != &v->Handles; link = link->Flink) {
@@ -728,21 +799,12 @@ static NTSTATUS Rename(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp, BO
         if (!other->Cleaned && IsBelow(&other->Name, &c->Name)) return STATUS_ACCESS_DENIED;
     }
     F2_NODE there;
-    UNICODE_STRING found = {0};
+    UNICODE_STRING path, found;
     F2_FCB *replaced = NULL;
     BOOLEAN sensitive = BooleanFlagOn(sp->FileObject->Flags, FO_OPENED_CASE_SENSITIVE);
-    PWCHAR text = ExAllocatePool2(POOL_FLAG_PAGED, folder.Length + name.Length + sizeof(WCHAR) +
-                                  F2_NAME_MAX * sizeof(WCHAR), F2_TAG);
-    if (!text) return STATUS_INSUFFICIENT_RESOURCES;
-    found.Buffer = text;
-    found.MaximumLength = F2_NAME_MAX * sizeof(WCHAR);
-    UNICODE_STRING path = {0, (USHORT)(folder.Length + name.Length + sizeof(WCHAR)), text + F2_NAME_MAX};
-    RtlCopyMemory(path.Buffer, folder.Buffer, folder.Length);
-    path.Buffer[folder.Length / sizeof(WCHAR)] = L'\\';
-    RtlCopyMemory(path.Buffer + folder.Length / sizeof(WCHAR) + 1, name.Buffer, name.Length);
-    path.Length = path.MaximumLength;
+    if (!JoinPath(&to, &path, &found)) return STATUS_INSUFFICIENT_RESOURCES;
 
-    NTSTATUS status = F2Lookup(v, parent, &name, sensitive, &there, &found);
+    status = F2Lookup(v, parent, &to.Name, sensitive, &there, &found);
     BOOLEAN exists = NT_SUCCESS(status) && there.ino != f->Node.ino;
     /* Another name of this file. One of the two has to go. */
     BOOLEAN twin = NT_SUCCESS(status) && !exists &&
@@ -757,19 +819,19 @@ static NTSTATUS Rename(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp, BO
         else if (replaced && !flushed && (replaced->Sections.ImageSectionObject || replaced->Sections.DataSectionObject)) {
             /* A program that has ended may still be in memory. Everything
              * can change meanwhile, so start over. */
-            ExFreePoolWithTag(text, F2_TAG);
+            ExFreePoolWithTag(found.Buffer, F2_TAG);
             status = F2CheckRequest(v, c, irp, sp, F2FlushImage(v, replaced, TRUE));
             return NT_SUCCESS(status) ? Rename(v, c, irp, sp, TRUE) : status;
         }
     }
     if (NT_SUCCESS(status)) status = Begin(v);
     if (!NT_SUCCESS(status)) {
-        ExFreePoolWithTag(text, F2_TAG);
+        ExFreePoolWithTag(found.Buffer, F2_TAG);
         return status;
     }
     F2_TIME now = Now();
     int code = F2_OK;
-    if (exists && !RtlEqualUnicodeString(&found, &name, FALSE)) {
+    if (exists && !RtlEqualUnicodeString(&found, &to.Name, FALSE)) {
         /* The other spelling would stay as a second file. */
         UCHAR raw[F2_NAME_MAX];
         ULONG bytes = F2EncodeName(&found, raw);
@@ -778,7 +840,7 @@ static NTSTATUS Rename(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp, BO
     ULONG tries = 0;
     if (code == F2_OK) do {
         code = twin ? f2_remove(v->Writer, c->ParentIno, oldRaw, oldBytes, &now) :
-            f2_rename(v->Writer, c->ParentIno, oldRaw, oldBytes, parent, newRaw, newBytes, exists, &now);
+            f2_rename(v->Writer, c->ParentIno, oldRaw, oldBytes, parent, to.Raw, to.Bytes, exists, &now);
     } while (Reclaim(v, code, &tries));
     status = End(v, code);
     if (v->Writer) {
@@ -806,7 +868,7 @@ static NTSTATUS Rename(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp, BO
         F2SetName(c, &path, parent);
         status = Finish(v, sp->FileObject, status);
     }
-    ExFreePoolWithTag(text, F2_TAG);
+    ExFreePoolWithTag(found.Buffer, F2_TAG);
     return status;
 }
 
@@ -822,6 +884,8 @@ NTSTATUS F2SetInformation(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp)
         return SetDisposition(v, c, irp, sp);
     case FileRenameInformation:
         return Rename(v, c, irp, sp, FALSE);
+    case FileLinkInformation:
+        return Link(v, c, irp, sp);
     case FileEndOfFileInformation: {
         if (sp->Parameters.SetFile.Length < sizeof(FILE_END_OF_FILE_INFORMATION)) return STATUS_INFO_LENGTH_MISMATCH;
         if (sp->Parameters.SetFile.AdvanceOnly) return STATUS_SUCCESS;

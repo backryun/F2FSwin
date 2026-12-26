@@ -70,6 +70,8 @@ int f2_set_status(F2_WRITER *w, uint32_t ino, const F2_STATUS *status);
  * Create an empty regular file or a directory. */
 int f2_create(F2_WRITER *w, uint32_t parent, const uint8_t *name, uint32_t length,
               const F2_OWNER *owner, const F2_TIME *now, uint32_t *ino);
+/* Give a file or a symbolic link one more name. */
+int f2_link(F2_WRITER *w, uint32_t ino, uint32_t parent, const uint8_t *name, uint32_t length, const F2_TIME *now);
 /* Remove a name. The last one takes the file along, so nobody may have it
  * open. A directory must be empty. */
 int f2_remove(F2_WRITER *w, uint32_t parent, const uint8_t *name, uint32_t length, const F2_TIME *now);

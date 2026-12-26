@@ -79,6 +79,8 @@ def bind_writer(dll):
     names = [c.c_uint32, c.c_char_p, c.c_uint32]
     dll.f2_create.argtypes = [c.c_void_p, *names, c.POINTER(Owner), c.POINTER(Time), c.POINTER(c.c_uint32)]
     dll.f2_create.restype = c.c_int
+    dll.f2_link.argtypes = [c.c_void_p, c.c_uint32, c.c_uint32, c.c_char_p, c.c_uint32, c.POINTER(Time)]
+    dll.f2_link.restype = c.c_int
     dll.f2_remove.argtypes = [c.c_void_p, *names, c.POINTER(Time)]
     dll.f2_remove.restype = c.c_int
     dll.f2_rename.argtypes = [c.c_void_p, *names, *names, c.c_int, c.POINTER(Time)]
@@ -237,6 +239,11 @@ def create(dll, writer, parent, name, mode=0o100644, expected=OK, now=NOW, uid=1
 def remove(dll, writer, parent, name, expected=OK, now=NOW):
     status = dll.f2_remove(writer, parent, name, len(name), c.byref(Time(now, 700)))
     assert status == expected, ("remove", parent, name, status, expected)
+
+
+def link(dll, writer, ino, parent, name, expected=OK, now=NOW):
+    status = dll.f2_link(writer, ino, parent, name, len(name), c.byref(Time(now, 700)))
+    assert status == expected, ("link", ino, parent, name, status, expected)
 
 
 def rename(dll, writer, parent, name, new_parent, new_name, replace=False, expected=OK, now=NOW):
@@ -852,6 +859,17 @@ class Tree(Model):
             return NOT_EMPTY if self.folders[ino] else OK
         return UNSUPPORTED if self.names(ino) == 1 and self.info[ino]["cluster_pages"] else OK
 
+    def link(self, ino, parent, name, now=NOW):
+        """Returns the expected status and changes the tree if it is OK."""
+        if ino in self.folders:
+            return UNSUPPORTED
+        if self.lookup(parent, name) is not None:
+            return EXISTS
+        self.folders[parent][name] = ino
+        self.touch(parent, now)
+        self.touch(ino, now, ("ctime",))
+        return OK
+
     def rename(self, parent, name, new_parent, new_name, replace, now=NOW):
         """Returns the expected status and changes the tree if it is OK."""
         old = self.lookup(parent, name)
@@ -970,6 +988,7 @@ def random_changes(dll, writer, disk, model, rng, count, now):
         if rng.random() < 0.5:
             at = at // size * size
         at = max(0, at + rng.choice((0, 0, -1, 1, -size, size, rng.randrange(-20000, 20000))))
+        at = min(at, largest_size(size) - 40000)
         if rng.random() < 0.3:
             resize(dll, writer, ino, at, now=now)
             model.resize(ino, at, now)
@@ -1024,7 +1043,7 @@ def random_names(dll, writer, model, rng, count, now):
         parent, other = rng.choice(folders), rng.choice(folders)
         known = sorted(model.folders[parent])
         name = rng.choice(known) if known and rng.random() < 0.8 else random_name(rng)
-        action = rng.choice(("create", "create", "folder", "write", "remove", "rename", "rename", "replace"))
+        action = rng.choice(("create", "create", "folder", "write", "remove", "rename", "rename", "replace", "link"))
         if action in ("create", "folder"):
             name = name if rng.random() < 0.1 else random_name(rng)
             mode = rng.choice((0o100644, 0o100755)) if action == "create" else rng.choice((0o40755, 0o42770))
@@ -1059,6 +1078,15 @@ def random_names(dll, writer, model, rng, count, now):
             new_name = rng.choice(there) if there and rng.random() < 0.3 else random_name(rng)
             if rng.random() < 0.1:
                 new_name = name.decode().swapcase().encode()[:255].decode(errors="ignore").encode()
+            if action == "link":
+                ino = model.folders[parent].get(name)
+                if ino is None or model.info[ino]["unsupported"]:
+                    continue
+                result = dll.f2_link(writer, ino, other, new_name, len(new_name), when)
+                status = FULL if result == FULL else model.link(ino, other, new_name, now)
+                assert result == status, ("link", ino, other, new_name, result, status)
+                results[action, status] = results.get((action, status), 0) + 1
+                continue
             replace = action == "replace"
             result = dll.f2_rename(writer, parent, name, len(name), other, new_name, len(new_name), replace, when)
             status = FULL if result == FULL else model.rename(parent, name, other, new_name, replace, now)
@@ -1079,7 +1107,7 @@ def test_names(dll, name):
             model.check(volume)
             commit(dll, disk, writer)
             check_disk(dll, disk, model)
-    expected = {(action, OK) for action in ("create", "folder", "write", "remove", "rename", "replace")}
+    expected = {(action, OK) for action in ("create", "folder", "write", "remove", "rename", "replace", "link")}
     assert results.keys() >= expected, expected - results.keys()
 
 
@@ -1238,11 +1266,15 @@ def test_name_rules(dll, name):
             create(dll, writer, 3, bad, expected=UNSUPPORTED)
             remove(dll, writer, 3, bad, UNSUPPORTED)
             rename(dll, writer, 3, stored, 3, bad, expected=UNSUPPORTED)
+            link(dll, writer, node.ino, 3, bad, UNSUPPORTED)
         for mode in (0o644, 0o120777, 0o020600, 0o010600, 0o140600, 0o060600):  # No type, a link and so on.
             create(dll, writer, 3, b"other", mode, UNSUPPORTED)
         create(dll, writer, node.ino, b"in a file", expected=UNSUPPORTED)
         remove(dll, writer, node.ino, b"in a file", UNSUPPORTED)
         rename(dll, writer, 3, stored, node.ino, b"in a file", expected=UNSUPPORTED)
+        link(dll, writer, node.ino, node.ino, b"in a file", UNSUPPORTED)
+        link(dll, writer, 3, 3, b"the root", UNSUPPORTED)
+        link(dll, writer, node.ino, 3, stored, EXISTS)
         remove(dll, writer, 3, b"missing", END)
         rename(dll, writer, 3, b"missing", 3, b"new", expected=END)
         assert not disk.log
@@ -1301,7 +1333,8 @@ def test_name_rules(dll, name):
             return disk, result
 
     actions = [lambda w, s: create(dll, w, 3, b"new", expected=s), lambda w, s: remove(dll, w, 3, stored, s),
-               lambda w, s: rename(dll, w, 3, stored, 3, b"new", expected=s)]
+               lambda w, s: rename(dll, w, 3, stored, 3, b"new", expected=s),
+               lambda w, s: link(dll, w, node.ino, 3, b"new", s)]
     for action in actions:
         flagged(lambda raw: raw.__setitem__(80, raw[80] | 0x10), action)  # Immutable folder.
         flagged(lambda raw: raw.__setitem__(80, raw[80] | 0x20), action)  # Append only.
@@ -1333,7 +1366,8 @@ def test_name_rules(dll, name):
         with opened(dll, disk.copy()) as volume:
             assert inode_field(disk, volume, ino, 80) == flags
             assert inode_field(disk, volume, ino, 364) == (4321 if mode == 0o40755 else 0)
-    flagged(inherit, actions[2])  # The file has another project than the folder.
+    for action in actions[2:]:
+        flagged(inherit, action)  # The file has another project than the folder.
     # With more buckets on the first level, the names could not stay where they
     # are when they leave the inode.
     for bias in (0, 2):
@@ -1387,6 +1421,42 @@ def test_name_rules(dll, name):
     with writing(dll, disk) as (volume, writer):
         for action in actions:
             action(writer, UNSUPPORTED)
+
+
+def test_links(dll, name):
+    """The contents stay until the last name goes."""
+    disk, data = Disk(load(name), mixed=name.startswith("worn")), random.Random(3).randbytes(50000)
+    with writing(dll, disk) as (volume, writer):
+        model = Tree(volume)
+        before = commit(dll, disk, writer)
+        folder = create(dll, writer, 3, b"with links", 0o40755)
+        model.create(3, b"with links", folder, 0o40755, NOW)
+        ino = create(dll, writer, folder, b"first")
+        model.create(folder, b"first", ino, 0o100644, NOW)
+        write(dll, writer, ino, 0, data)
+        model.write(ino, 0, data)
+        places = [(folder, b"first"), (folder, b"second"), (3, b"third"), (3, "\u00e9 fourth".encode())]
+        for place in places[1:]:
+            assert model.link(ino, *place, NOW + 1) == OK
+            link(dll, writer, ino, *place, now=NOW + 1)
+            link(dll, writer, ino, *place, EXISTS)
+        many = [b"%0200d" % i for i in range(300)]  # The folder needs blocks of its own.
+        for text in many:
+            assert model.link(ino, folder, text, NOW + 1) == OK
+            link(dll, writer, ino, folder, text, now=NOW + 1)
+        commit(dll, disk, writer)
+        check_disk(dll, disk, model)
+        assert volume.inode(ino).links == 304 and inode_field(disk, volume, ino, 0) >> 16 & 2
+        for place in [(folder, text) for text in many] + places:
+            check = place in places
+            remove(dll, writer, *place, now=NOW + 2)
+            model.remove(*place, NOW + 2)
+            if check:
+                commit(dll, disk, writer)
+                check_disk(dll, disk, model)
+        remove(dll, writer, 3, b"with links")
+        after = commit(dll, disk, writer)
+        assert ino not in after.nat and after.valid == before.valid, (after.valid, before.valid)
 
 
 def test_spelling(dll, name):
@@ -2378,6 +2448,7 @@ def test_io_errors(dll, name):
                 lambda: dll.f2_create(writer, 3, b"io folder", 9, owner, when, c.byref(folder)),
                 lambda: dll.f2_rename(writer, parent, stored, len(stored), folder, b"moved", 5, 0, when),
                 lambda: dll.f2_rename(writer, 3, b"io folder", 9, 3, b"new name", 8, 0, when),
+                lambda: dll.f2_link(writer, done, folder, b"second", 6, when),
                 lambda: dll.f2_remove(writer, 3, b"io file", 7, when),
             ]
             requests += [lambda: (status := dll.f2_clean(writer, 50)) != FULL and status or OK]
@@ -2424,6 +2495,8 @@ def main():
          "times and permissions change, and a closed writer leaves nothing"),
         ("test_remove_all", [n for n in CLEAN if n not in SMALL], "every kind of file can go, except compressed ones"),
         ("test_name_rules", [*sizes, *sealed], "new inodes take over the right settings, and the rest is refused"),
+        ("test_links", [*sizes, "links-7.3.8", "casefold-7.3.8", "worn combined-7.3.8"],
+         "a file has several names and goes with the last one"),
         ("test_spelling", ["casefold-7.3.8", "names-7.3.8"], "folders that ignore case keep one name per key"),
         ("test_edges", ["linux-7.3.8", "xattr-7.3.8", "packed-ssa", *sizes],
          "files grow to the largest size and shrink to nothing"),
