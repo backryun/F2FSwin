@@ -12,6 +12,8 @@
 #define SUPER_MAGIC 0xf2f52010u
 #define SUPER_OFFSET 1024u
 #define SUPER_CRC 3068u
+#define SUPER_LABEL 124u
+#define SUPER_LABEL_UNITS 512u
 #define BLOCKS_PER_SEGMENT 512u
 #define CP_CUR_NODE_SEG 36u
 #define CP_CUR_NODE_OFF 68u
@@ -82,6 +84,7 @@
 #define FEATURE_INODE_CRTIME 0x0100u
 #define FEATURE_EXTRA_DEPENDENTS (0x0010u | 0x0020u | 0x0040u | 0x0100u | 0x2000u)
 #define FEATURE_FLEX_XATTR 0x0040u
+#define FEATURE_SUPER_CHECKSUM 0x0800u
 #define FEATURE_CASEFOLD 0x1000u
 #define FEATURE_VERITY 0x0400u
 #define ENCODING_UTF8_12_1 1u
@@ -454,10 +457,34 @@ static int check_super_header(const uint8_t *s)
 {
     if (le32(s) != SUPER_MAGIC)
         return F2_NOT_F2FS;
-    if ((le32(s + 2180) & 0x0800u) != 0 &&
+    if ((le32(s + 2180) & FEATURE_SUPER_CHECKSUM) != 0 &&
         (le32(s + 32) != SUPER_CRC || crc32(SUPER_MAGIC, s, SUPER_CRC) != le32(s + SUPER_CRC)))
         return F2_BAD;
     return F2_OK;
+}
+
+static void parse_label(F2_VOLUME *v, const uint8_t *s)
+{
+    memset(v->label, 0, sizeof(v->label));
+    for (unsigned i = 0; i < sizeof(v->label) / sizeof(v->label[0]); ++i) {
+        uint16_t c = le16(s + SUPER_LABEL + 2 * i);
+        if (c == 0)
+            break;
+        if (c < 32 || (c >= 127 && c < 160))
+            c = (uint16_t)'_';
+        if (c >= 0xd800 && c <= 0xdbff) {
+            uint16_t next = le16(s + SUPER_LABEL + 2 * (i + 1));
+            if (i + 1 < sizeof(v->label) / sizeof(v->label[0]) && next >= 0xdc00 && next <= 0xdfff) {
+                v->label[i++] = c;
+                v->label[i] = next;
+                continue;
+            }
+            c = 0xfffd;
+        } else if (c >= 0xdc00 && c <= 0xdfff) {
+            c = 0xfffd;
+        }
+        v->label[i] = c;
+    }
 }
 
 static int parse_super(F2_VOLUME *v, const uint8_t *s, uint32_t copy_offset)
@@ -537,25 +564,7 @@ static int parse_super(F2_VOLUME *v, const uint8_t *s, uint32_t copy_offset)
     memcpy(v->uuid, s + 108, sizeof(v->uuid));
     v->seed = crc32(UINT32_MAX, v->uuid, sizeof(v->uuid));
     v->serial = crc32(SUPER_MAGIC, v->uuid, sizeof(v->uuid));
-    for (unsigned i = 0; i < sizeof(v->label) / sizeof(v->label[0]); ++i) {
-        uint16_t c = le16(s + 124 + 2 * i);
-        if (c == 0)
-            break;
-        if (c < 32 || (c >= 127 && c < 160))
-            c = (uint16_t)'_';
-        if (c >= 0xd800 && c <= 0xdbff) {
-            uint16_t next = le16(s + 124 + 2 * (i + 1));
-            if (i + 1 < sizeof(v->label) / sizeof(v->label[0]) && next >= 0xdc00 && next <= 0xdfff) {
-                v->label[i++] = c;
-                v->label[i] = next;
-                continue;
-            }
-            c = 0xfffd;
-        } else if (c >= 0xdc00 && c <= 0xdfff) {
-            c = 0xfffd;
-        }
-        v->label[i] = c;
-    }
+    parse_label(v, s);
     return F2_OK;
 }
 

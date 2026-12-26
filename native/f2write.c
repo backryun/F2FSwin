@@ -2146,6 +2146,40 @@ uint32_t f2_take_stale(F2_WRITER *w, uint32_t blocks, uint64_t *first)
     return count;
 }
 
+/* The superblocks are not part of a checkpoint. A mount takes the first
+ * good one, so there always is one that is not being written. */
+static int write_label(F2_WRITER *w, const uint16_t *label, uint32_t length)
+{
+    F2_VOLUME *v = w->v;
+    int written = 0;
+    for (uint32_t i = 2; i--;) {
+        uint8_t *s = w->block + SUPER_OFFSET;
+        int status = read_fs_block(v, i, w->block);
+        if (status != F2_OK) return status;
+        if (check_super_header(s) != F2_OK) continue;
+        for (uint32_t k = 0; k < SUPER_LABEL_UNITS; ++k) put16(s + SUPER_LABEL + 2 * k, k < length ? label[k] : 0);
+        if (v->features & FEATURE_SUPER_CHECKSUM) put32(s + SUPER_CRC, crc32(SUPER_MAGIC, s, SUPER_CRC));
+        status = write_fs_block(w, i, w->block);
+        if (status == F2_OK && w->ops.flush(w->ops.context) != F2_OK) status = F2_IO;
+        if (status != F2_OK) return status;
+        written = 1;
+        parse_label(v, s);
+    }
+    return written ? F2_OK : F2_BAD;
+}
+
+int f2_set_label(F2_WRITER *w, const uint16_t *label, uint32_t length)
+{
+    if (w->failed) return F2_IO;
+    if (length > sizeof(w->v->label) / sizeof(w->v->label[0])) return F2_UNSUPPORTED;
+    for (uint32_t i = 0; i < length; ++i) {
+        uint32_t c = label[i];
+        if (c < 32 || (c >= 127 && c < 160) || (c >= 0xdc00 && c <= 0xdfff)) return F2_UNSUPPORTED;
+        if (c >= 0xd800 && c <= 0xdbff && (++i == length || label[i] < 0xdc00 || label[i] > 0xdfff)) return F2_UNSUPPORTED;
+    }
+    return finish_request(w, write_label(w, label, length));
+}
+
 int f2_is_changed(const F2_WRITER *w, uint32_t ino)
 {
     return ino ? find_dirty(w, ino) != NULL : w->dirty_count != 0;

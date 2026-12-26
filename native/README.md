@@ -321,7 +321,9 @@ last checkpoint and accepts no more changes until the next mount, and
 flushing a file fails.
 
 Programs can also [change files through memory](#writable-mappings), as some
-databases do.
+databases do. Explorer and `label` can rename the volume, with up to 32
+characters. The driver writes the second superblock first and flushes it, so
+one of the two is always complete.
 
 These limits remain:
 
@@ -416,7 +418,8 @@ its size. `f2_create`, `f2_link`, `f2_remove` and `f2_rename` change the names
 of files and directories, and `f2_set_status` changes times and permissions.
 `f2_make_symlink` turns an empty file or directory into a symbolic link.
 `f2_promise` keeps blocks free for files that can no longer be refused any.
-`f2_take_stale` names segments that the disk may discard.
+`f2_take_stale` names segments that the disk may discard, and `f2_set_label`
+renames the volume, which is the only change outside of a checkpoint.
 `f2_commit` makes all changes since the last commit durable at once:
 
 1. Data and names go to free blocks as they arrive. A block that is new

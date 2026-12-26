@@ -920,6 +920,9 @@ static NTSTATUS VolumeRequest(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp,
     case IRP_MJ_WRITE:
         return F2WriteFile(v, c, irp, sp, out->Data, out->Length, written);
     case IRP_MJ_SET_VOLUME_INFORMATION:
+        if (sp->Parameters.SetVolume.FsInformationClass == FileFsLabelInformation)
+            return F2SetLabel(v, sp, irp->AssociatedIrp.SystemBuffer);
+        /* fall through */
     case IRP_MJ_SET_SECURITY:
     case IRP_MJ_SET_EA:
     case IRP_MJ_SET_QUOTA:

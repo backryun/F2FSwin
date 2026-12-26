@@ -82,7 +82,8 @@ nothing changes and the window says so.
 
 F2FSwin remembers the choice by the UUID of the volume, also after a
 restart or on another port. Volumes that are not connected stay in the list,
-so you can take the choice back.
+so you can take the choice back. You can rename a writable volume in
+Explorer like any other drive.
 
 Writing is new. **Make a backup before you allow it.** After a power failure,
 or if you unplug the disk without ejecting it, the changes of the last

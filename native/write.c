@@ -1183,6 +1183,31 @@ static ULONG EncodeTarget(PCWCH text, ULONG units, PUCHAR raw)
     return used > 1 && raw[0] == '/' && raw[1] == '/' ? 0 : used;
 }
 
+/* The name of the volume. It does not wait for a commit. */
+NTSTATUS F2SetLabel(F2_VCB *v, PIO_STACK_LOCATION sp, const FILE_FS_LABEL_INFORMATION *info)
+{
+    ULONG size = sp->Parameters.SetVolume.Length, head = FIELD_OFFSET(FILE_FS_LABEL_INFORMATION, VolumeLabel);
+    if (!v->Writable) return STATUS_MEDIA_WRITE_PROTECTED;
+    if (!info || size < head || info->VolumeLabelLength > size - head ||
+        info->VolumeLabelLength % sizeof(WCHAR)) return STATUS_INVALID_PARAMETER;
+    if (info->VolumeLabelLength > MAXIMUM_VOLUME_LABEL_LENGTH) return STATUS_INVALID_VOLUME_LABEL;
+    NTSTATUS status = Begin(v);
+    if (!NT_SUCCESS(status)) return status;
+    status = End(v, f2_set_label(v->Writer, (const uint16_t *)info->VolumeLabel, info->VolumeLabelLength / sizeof(WCHAR)));
+    if (status == STATUS_NOT_SUPPORTED) return STATUS_INVALID_VOLUME_LABEL;
+    if (NT_SUCCESS(status)) {
+        KIRQL saved;
+        IoAcquireVpbSpinLock(&saved);
+        F2CopyLabel(v, v->Vpb);
+        IoReleaseVpbSpinLock(saved);
+    }
+    return status;
+}
+
+/* Turn a new file or folder into a symbolic link, which is how Windows makes
+ * one. Linux knows no drive letters, so only relative targets work, and those
+ * from the root of the volume. Like all other links, it cannot lead away from
+ * the volume, so this does not need the privilege that NTFS asks for. */
 NTSTATUS F2SetReparse(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp)
 {
     const REPARSE_DATA_BUFFER *data = irp->AssociatedIrp.SystemBuffer;

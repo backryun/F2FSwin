@@ -812,8 +812,6 @@ static NTSTATUS MountVolume(PDRIVER_OBJECT driver, PIO_STACK_LOCATION stack)
     device->AlignmentRequirement = max(device->AlignmentRequirement, target->AlignmentRequirement);
     device->SectorSize = (USHORT)sectors.LogicalBytesPerSector;
     SetFlag(device->Flags, DO_DIRECT_IO);
-    ULONG units = 0;
-    while (units < RTL_NUMBER_OF(v->Fs.label) && v->Fs.label[units]) ++units;
     KIRQL saved;
     IoAcquireVpbSpinLock(&saved);
     if (vpb->RealDevice->Vpb != vpb || FlagOn(vpb->Flags, VPB_MOUNTED | VPB_REMOVE_PENDING)) {
@@ -823,8 +821,7 @@ static NTSTATUS MountVolume(PDRIVER_OBJECT driver, PIO_STACK_LOCATION stack)
     }
     vpb->DeviceObject = device;
     vpb->SerialNumber = v->Fs.serial;
-    vpb->VolumeLabelLength = (USHORT)(units * sizeof(WCHAR));
-    RtlCopyMemory(vpb->VolumeLabel, v->Fs.label, vpb->VolumeLabelLength);
+    F2CopyLabel(v, vpb);
     ++vpb->ReferenceCount; /* private mount reference, released at retirement */
     ClearFlag(vpb->RealDevice->Flags, DO_VERIFY_VOLUME);
     ClearFlag(device->Flags, DO_DEVICE_INITIALIZING);
@@ -838,6 +835,16 @@ static NTSTATUS MountVolume(PDRIVER_OBJECT driver, PIO_STACK_LOCATION stack)
 volatile LONG F2Paused, F2Volumes;
 
 /* Count first. A pause then either stops this mount or sees it. */
+/* With the VPB lock held. */
+VOID F2CopyLabel(const F2_VCB *v, PVPB vpb)
+{
+    ULONG units = 0;
+    C_ASSERT(sizeof(v->Fs.label) == sizeof(vpb->VolumeLabel));
+    while (units < RTL_NUMBER_OF(v->Fs.label) && v->Fs.label[units]) ++units;
+    vpb->VolumeLabelLength = (USHORT)(units * sizeof(WCHAR));
+    RtlCopyMemory(vpb->VolumeLabel, v->Fs.label, vpb->VolumeLabelLength);
+}
+
 NTSTATUS F2Mount(PDRIVER_OBJECT driver, PIO_STACK_LOCATION stack)
 {
     InterlockedIncrement(&F2Volumes);

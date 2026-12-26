@@ -247,6 +247,7 @@ typedef struct {
 } F2_DISCARD;
 BOOLEAN F2CanDiscard(F2_VCB *v);
 NTSTATUS F2DiscardBlocks(F2_VCB *v, F2_DISCARD *request, ULONG count);
+VOID F2CopyLabel(const F2_VCB *v, PVPB vpb);
 VOID F2UpdateBlock(F2_VCB *v, uint64_t block, const uint8_t *data);
 VOID F2DropBlocks(F2_VCB *v);
 /* FALSE leaves the request to the normal read path. Both can release Gate. */
@@ -309,6 +310,7 @@ NTSTATUS F2Overwrite(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp, F2_CCB *c);
 NTSTATUS F2WriteFile(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp, PVOID data, ULONG length,
                      PULONG_PTR written);
 NTSTATUS F2SetInformation(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp);
+NTSTATUS F2SetLabel(F2_VCB *v, PIO_STACK_LOCATION sp, const FILE_FS_LABEL_INFORMATION *info);
 NTSTATUS F2SetReparse(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp);
 VOID F2FinishDelete(F2_VCB *v, F2_CCB *c);
 /* These release Gate. Afterwards, check the request again. */

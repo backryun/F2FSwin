@@ -23,6 +23,8 @@ public static class Writes {
     [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
     static extern bool GetVolumeInformationW(string root, StringBuilder label, int size, out uint serial,
                                              out uint component, out uint flags, StringBuilder name, int nameSize);
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern bool SetVolumeLabelW(string root, string label);
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern bool FlushFileBuffers(SafeFileHandle handle);
     [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
@@ -121,6 +123,30 @@ public static class Writes {
             Is(now.TryGetValue(parts[0], out found), "missing " + parts[0]);
             Is(found == parts[1], parts[0] + ": " + found + " instead of " + parts[1]);
         }
+        string label = File.ReadAllText(work + "\\label.txt");
+        Is(Label(root) == label, "the volume is called " + Label(root) + " instead of " + label);
+        Done();
+    }
+
+    static string Label(string root) {
+        uint serial, component, flags;
+        StringBuilder label = new StringBuilder(64), name = new StringBuilder(64);
+        Is(GetVolumeInformationW(root, label, 64, out serial, out component, out flags, name, 64), "volume information");
+        return label.ToString();
+    }
+
+    static void Labels(string root, string work) {
+        Begin("the name of the volume");
+        string old = Label(root);
+        foreach (string label in new[] { "a", "\uB0B4 \uB514\uC2A4\uD06C 1", new string('x', 32), "\uD83D\uDCBE\uD83D\uDCBE", "" }) {
+            if (!SetVolumeLabelW(root, label)) throw new Win32Exception();
+            Is(Label(root) == label && new DriveInfo(root).VolumeLabel == label, "named " + Label(root) + " instead of " + label);
+        }
+        Is(Fails(() => { if (!SetVolumeLabelW(root, new string('x', 33))) throw new Win32Exception(); }) == 154, "33 characters");
+        Is(Label(root) == "", "a refused name changed something");
+        // Compare finds it after another mount.
+        if (!SetVolumeLabelW(root, "\uC4F0\uAE30 " + old.Length)) throw new Win32Exception();
+        File.WriteAllText(work + "\\label.txt", "\uC4F0\uAE30 " + old.Length);
         Done();
     }
 
@@ -198,6 +224,7 @@ public static class Writes {
         Is(GetVolumeInformationW(root, label, 64, out serial, out component, out flags, name, 64), "volume information");
         Is((flags & 0x80000) == 0, "the volume is read-only");
         string t = root + "test\\";
+        Labels(root, work);
         Sizes(t);
         Ends(t);
         Holes(t);

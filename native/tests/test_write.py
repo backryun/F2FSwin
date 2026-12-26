@@ -121,6 +121,8 @@ def bind_writer(dll):
     dll.f2_clean.restype = c.c_int
     dll.f2_take_stale.argtypes = [c.c_void_p, c.c_uint32, c.POINTER(c.c_uint64)]
     dll.f2_take_stale.restype = c.c_uint32
+    dll.f2_set_label.argtypes = [c.c_void_p, c.c_char_p, c.c_uint32]
+    dll.f2_set_label.restype = c.c_int
     dll.f2_is_worn.argtypes = [c.c_void_p]
     dll.f2_is_worn.restype = c.c_int
     dll.f2_commit.argtypes = [c.c_void_p]
@@ -2171,6 +2173,92 @@ def test_stale(dll, name):
     return kept
 
 
+def test_label(dll, name):
+    """Both superblocks get the new name and stay as they are otherwise. One
+    of them is good at any time."""
+    base = load(name)
+    size = 1 << u32(base, 1040)
+    checked = u32(base, 1024 + 2180) & 0x800
+    before, tests = read_tree(dll, Disk(base)), 0
+
+    def mounted(disk):
+        with opened(dll, disk) as volume:
+            return volume.volume_info()[1]
+
+    def supers(disk):
+        return [disk.bytes_at(at, size) for at in (0, size)]
+
+    def plain(raw):
+        assert not checked or u32(raw, 1024 + 3068) == crc32(raw[1024:1024 + 3068])
+        return raw[:1024 + 124] + raw[1024 + 1148:1024 + 3068] + raw[1024 + 3072:]
+
+    disk = Disk(base)
+    old, original = mounted(disk), supers(disk)
+    with writing(dll, disk) as (volume, writer):
+        def rename_to(raw, expected=OK, units=None):
+            raw = raw.encode("utf-16-le") if type(raw) is str else raw
+            status = dll.f2_set_label(writer, raw, len(raw) // 2 if units is None else units)
+            assert status == expected, (raw, status)
+
+        for bad in ("x" * 33, "a\nb", "a\0b", "del\x7f", b"\0\xd8", b"a\0\0\xdc", b"\0\xd8a\0"):
+            rename_to(bad, UNSUPPORTED)
+        assert not disk.log and mounted(disk) == old, "a refused name changed something"
+        for label in ("backup", "내 디스크 1", "\U0001f4be" * 16, "", "x" * 32, "a"):
+            start = len(disk.log)
+            rename_to(label)
+            assert volume.volume_info()[1] == label
+            epochs, current = disk.log[start:], []
+            assert [epochs.index(None), len(epochs)] == [size // BLOCK_SIZE, 2 * size // BLOCK_SIZE + 2]
+            stored = supers(disk)
+            assert stored[0] == stored[1] or original[0] != original[1]
+            for raw, first in zip(stored, original):
+                assert plain(raw) == plain(first)
+                assert raw[1148:2172].decode("utf-16-le").split("\0", 1)[0] == label
+            assert mounted(disk) == label and read_tree(dll, disk) == before
+            tests += 1
+
+    # A power cut anywhere, also within the sectors of a block.
+    disk = Disk(base)
+    with writing(dll, disk) as (volume, writer):
+        assert dll.f2_set_label(writer, "after".encode("utf-16-le"), 5) == OK
+    done = {}
+    for entry in disk.log:
+        if entry is None:
+            continue
+        block, raw = entry
+        for cut in range(0, BLOCK_SIZE + 1, 512):
+            was = done.get(block, base[block * BLOCK_SIZE:(block + 1) * BLOCK_SIZE])
+            torn = Disk(base, done | {block: raw[:cut] + was[cut:]})
+            label = mounted(torn)
+            assert label in (old, "after") or not checked and set(label) <= set(old + "after"), label
+            assert read_tree(dll, torn) == before
+            tests += 1
+        done[block] = raw
+
+    # A damaged copy is left alone.
+    for bad in (0, 1):
+        data = bytearray(base)
+        data[bad * size + 1024] ^= 1
+        disk = Disk(bytes(data))
+        with writing(dll, disk) as (volume, writer):
+            assert dll.f2_set_label(writer, "one".encode("utf-16-le"), 3) == OK
+        assert mounted(disk) == "one" and disk.bytes_at(bad * size, size) == bytes(data[bad * size:(bad + 1) * size])
+
+    for fail in range(100):
+        disk = Disk(base)
+        with writing(dll, disk) as (volume, writer):
+            disk.fail_after = fail
+            status = dll.f2_set_label(writer, "after".encode("utf-16-le"), 5)
+            assert status in (OK, IO)
+            assert dll.f2_set_label(writer, b"", 0) == status or status == OK
+        disk.fail_after = None
+        assert mounted(disk) in (old, "after") and read_tree(dll, disk) == before
+        if status == OK:
+            break
+    assert 5 < fail < 99, fail
+    return tests
+
+
 def test_cleaning_at_the_limit(dll, name):
     """Without a free segment to spare, only as much moves as has a place."""
     disk, rng, total = Disk(load(name), mixed=True), random.Random(5), 0
@@ -2820,6 +2908,7 @@ def main():
         ("test_tidying", used + sizes, "a quiet volume gets whole free segments, and large files stay in one piece"),
         ("test_stale", ["sector-4096-512", "casefold-7.3.8", "links-7.3.8"],
          "segments that wait to be discarded are neither forgotten nor in use"),
+        ("test_label", [*large, *sizes, "casefold-7.3.8"], "both superblocks take a new name, and one is always good"),
         ("test_cleaning_at_the_limit", used, "cleaning does not take segments from the reserve"),
         ("test_cleaning_without_room", used, "cleaning leaves room for the nodes that move along"),
         ("test_cleaning_when_full", used, "a worn volume takes as much as it promises"),
