@@ -15,11 +15,13 @@
 #define SEGMENT_BUSY 1u /* In use by the last checkpoint or taken since. */
 #define SEGMENT_DIRTY 2u /* The record differs from the SIT block. */
 #define SEGMENT_SLACK 4u /* Has free blocks between those in use. */
+#define SEGMENT_FIXED 8u /* Holds something that cannot move. */
 #define INODE_PINNED 0x40u
 #define INODE_INLINE_DATA 0x02u
 #define INODE_INLINE_NAMES 0x04u
 #define INODE_DATA_EXIST 0x08u
-#define INODE_FIXED (0x10u | 0x20u | 0x80000000u) /* Immutable, append only, device alias. */
+#define INODE_ALIAS 0x80000000u /* The file stands for a whole device. */
+#define INODE_FIXED (0x10u | 0x20u | INODE_ALIAS) /* Immutable, append only. */
 #define INODE_INDEX 0x1000u /* Linux sets it for every directory. */
 #define INODE_PROJECT 0x20000000u /* Project numbers go to all in the directory. */
 #define INODE_DIRECTORY_ONLY (0x10000u | INODE_PROJECT | INODE_CASEFOLD)
@@ -184,7 +186,7 @@ static void find_free_segments(F2_WRITER *w)
     for (uint32_t i = 0; i < main_segments(w->v); ++i) {
         uint32_t blocks = segment_blocks(w, i), left = BLOCKS_PER_SEGMENT - blocks;
         int is_node = le16(segment_record(w, i)) >> SIT_TYPE_SHIFT >= DATA_SUMMARIES;
-        w->state[i] &= SEGMENT_DIRTY;
+        w->state[i] &= SEGMENT_DIRTY | SEGMENT_FIXED;
         if (log_of_segment(w, i)) {
             w->state[i] |= SEGMENT_BUSY;
         } else if (!blocks) {
@@ -205,51 +207,62 @@ static int is_fresh(const F2_WRITER *w, uint32_t address)
     return !msb_bit(old_record(w, segment) + 2, (address - w->v->main_blk) % BLOCKS_PER_SEGMENT);
 }
 
-/* How many free segments the logs need for these blocks. A log may not end
- * on a full segment, because a checkpoint names its next free block. With
- * reuse, a kind of log counts only if it does not fit into the slack. Each
- * log but the last may leave most of one segment there unused. */
-static uint32_t new_segments(const F2_WRITER *w, const uint8_t step[LOGS], int reuse)
+/* The slack that the logs for data or for nodes need for these blocks. A
+ * log may not end on a full segment, because a checkpoint names its next
+ * free block. Each log but the last may leave most of a segment unused. */
+static uint64_t slack_needed(const F2_WRITER *w, const uint16_t step[LOGS], unsigned kind, uint32_t *segments)
 {
-    uint32_t total = 0;
-    for (unsigned kind = 0; kind < 2; ++kind) {
-        uint64_t blocks = 0;
-        uint32_t segments = 0;
-        for (unsigned i = kind * DATA_SUMMARIES; i < (kind ? LOGS : DATA_SUMMARIES); ++i) {
-            uint32_t count = w->pending[i] + step[i];
-            if (count < w->log[i].room) continue;
-            count -= w->log[i].room;
-            blocks += (blocks ? BLOCKS_PER_SEGMENT : 1u) + count;
-            segments += 1 + count / BLOCKS_PER_SEGMENT;
-        }
-        if (!reuse || blocks > w->slack[kind]) total += segments;
+    uint64_t blocks = 0;
+    *segments = 0;
+    for (unsigned i = kind * DATA_SUMMARIES; i < (kind ? LOGS : DATA_SUMMARIES); ++i) {
+        uint32_t count = w->pending[i] + step[i];
+        if (count < w->log[i].room) continue;
+        count -= w->log[i].room;
+        blocks += (blocks ? BLOCKS_PER_SEGMENT : 1u) + count;
+        *segments += 1 + count / BLOCKS_PER_SEGMENT;
     }
+    return blocks;
+}
+
+/* How many free segments the logs need for these blocks. With reuse, a
+ * kind of log counts only if it does not fit into the slack. */
+static uint32_t new_segments(const F2_WRITER *w, const uint16_t step[LOGS], int reuse)
+{
+    uint32_t total = 0, segments;
+    for (unsigned kind = 0; kind < 2; ++kind)
+        if (slack_needed(w, step, kind, &segments) > w->slack[kind] || !reuse) total += segments;
     return total;
 }
 
 /* What one write to a file can change at most: a block of data, the inode
  * and three nodes below it, two of which only point to others. */
-static const uint8_t data_step[LOGS] = { [WARM_DATA] = 1, [WARM_NODE_LOG] = 2, [COLD_NODE_LOG] = 2 };
+static const uint16_t data_step[LOGS] = { [WARM_DATA] = 1, [WARM_NODE_LOG] = 2, [COLD_NODE_LOG] = 2 };
 
-static const uint8_t no_step[LOGS] = {0};
+static const uint16_t no_step[LOGS] = {0};
 
 /* Checked before each step, which then does not run out of segments. The
  * commit needs room for all changed nodes. Linux also expects its reserve
  * to be free, to clean the volume later. */
-static int check_room(const F2_WRITER *w, const uint8_t step[LOGS], uint32_t keep)
+static int check_room(const F2_WRITER *w, const uint16_t step[LOGS], uint32_t keep)
 {
     uint32_t needed = new_segments(w, step, 1);
     return !needed || w->available >= (uint64_t)keep + needed ? F2_OK : F2_FULL;
+}
+
+/* By the place of a node in its file. */
+static int points_to_nodes(const F2_VOLUME *v, uint32_t offset)
+{
+    uint32_t n = POINTERS(v), last = 5 + 2 * n;
+    return offset != XATTR_NODE_OFFSET && (offset == 3 || offset == 4 + n || offset == last ||
+        (offset > last && (offset - last - 1) % (n + 1) == 0));
 }
 
 /* Linux keeps the nodes of directories apart from those of files, and
  * both from the ones that point to other nodes. */
 static uint8_t node_log(const F2_VOLUME *v, const uint8_t *page)
 {
-    uint32_t flags = le32(page + NODE_FOOTER(v) + 8), offset = flags >> 3, n = POINTERS(v);
-    uint32_t last = 5 + 2 * n;
-    if (offset == 3 || offset == 4 + n || offset == last || (offset > last && (offset - last - 1) % (n + 1) == 0))
-        return COLD_NODE_LOG;
+    uint32_t flags = le32(page + NODE_FOOTER(v) + 8);
+    if (points_to_nodes(v, flags >> 3)) return COLD_NODE_LOG;
     return flags & FOOTER_COLD ? WARM_NODE_LOG : HOT_NODE_LOG;
 }
 
@@ -335,7 +348,7 @@ static int next_segment(F2_WRITER *w, unsigned index)
     status = change_record(w, w->cursor, &record);
     if (status != F2_OK) return status;
     --w->available;
-    w->state[w->cursor] |= SEGMENT_BUSY;
+    w->state[w->cursor] = (uint8_t)((w->state[w->cursor] | SEGMENT_BUSY) & ~SEGMENT_FIXED);
     put16(record, index << SIT_TYPE_SHIFT);
     memcpy(record + 2 + SIT_MAP_BYTES, w->pack + CP_ELAPSED, 8);
     log->segment = w->cursor;
@@ -1233,7 +1246,7 @@ static int look_directory(F2_WRITER *w, uint32_t ino, F2_NODE *dir, const uint8_
  * half way. A new name can take a block, nodes and node numbers. */
 static int check_name_room(const F2_WRITER *w, int adds)
 {
-    static const uint8_t step[LOGS] = {
+    static const uint16_t step[LOGS] = {
         [HOT_DATA] = 4, [HOT_NODE_LOG] = 6, [WARM_NODE_LOG] = 2, [COLD_NODE_LOG] = 4
     };
     const F2_VOLUME *v = w->v;
@@ -1623,6 +1636,147 @@ int f2_rename(F2_WRITER *w, uint32_t old_parent, const uint8_t *old_name, uint32
                                          replace, now));
 }
 
+/* Any node by its number alone, as a reverse mapping names it. */
+static int look_any_node(F2_WRITER *w, uint32_t nid, F2_DIRTY *out)
+{
+    const F2_DIRTY *known = find_dirty(w, nid);
+    uint32_t ino, block;
+    uint8_t version;
+    if (known) {
+        *out = *known;
+        return known->page ? F2_OK : F2_BAD;
+    }
+    int status = checkpoint_nat(w->v, nid, &ino, &block, &version);
+    if (status == F2_OK) status = is_main(w->v, block) ? load_page(w->v, block, NODE_PAGE) : F2_BAD;
+    if (status != F2_OK) return status;
+    uint32_t offset = le32(w->v->scratch[NODE_PAGE] + NODE_FOOTER(w->v) + 8) >> 3;
+    return look_node(w, nid, ino, offset, NODE_PAGE, out);
+}
+
+/* Give a block of data another place, with the same contents. F2_BAD means
+ * that it has to stay and that nothing has changed. */
+static int move_data(F2_WRITER *w, unsigned index, uint32_t address, const uint8_t *entry)
+{
+    F2_VOLUME *v = w->v;
+    uint32_t nid = le32(entry), slot = le16(entry + 5), start = 0, limit = 4 * POINTERS(v), moved;
+    uint16_t step[LOGS] = { [HOT_NODE_LOG] = 2, [WARM_NODE_LOG] = 2 };
+    F2_DIRTY node, inode, *changed;
+    int status = look_any_node(w, nid, &node);
+    if (status != F2_OK) return status;
+    uint32_t offset = le32(node.page + NODE_FOOTER(v) + 8) >> 3;
+    if (nid == node.ino) {
+        if (node.page[3] & (INODE_INLINE_DATA | INODE_INLINE_NAMES)) return F2_BAD;
+        start = INODE_ADDR_START + (node.page[3] & INODE_FLAG_EXTRA ? le16(node.page + INODE_ADDR_START) : 0);
+        limit = INODE_NIDS(v);
+    } else if (offset == XATTR_NODE_OFFSET || points_to_nodes(v, offset)) {
+        return F2_BAD;
+    }
+    start += 4 * slot;
+    if (node.version != entry[4] || start > limit - 4 || le32(node.page + start) != address) return F2_BAD;
+    status = look_node(w, node.ino, node.ino, 0, INODE_PAGE, &inode);
+    if (status != F2_OK) return status;
+    if ((inode.page[3] & INODE_PINNED) || (le32(inode.page + 80) & INODE_ALIAS)) return F2_BAD;
+    /* Linux reads through this hint, so it must not name the old place. */
+    uint32_t first = le32(inode.page + INODE_EXTENT + 4), count = le32(inode.page + INODE_EXTENT + 8);
+    int hinted = address >= first && address - first < count;
+
+    step[index] = 1;
+    status = check_room(w, step, w->reserved / 2);
+    if (status == F2_OK) status = read_fs_block(v, address, w->block);
+    if (status != F2_OK) return status;
+    status = change_node(w, nid, node.ino, offset, &changed);
+    if (status != F2_OK) return status == F2_BAD ? F2_IO : status;
+    uint8_t *page = changed->page;
+    status = take_block(w, index, nid, node.version, slot, &moved);
+    if (status == F2_FULL) return status;
+    if (status == F2_OK) status = write_fs_block(w, moved, w->block);
+    if (status == F2_OK) status = drop_block(w, address, 0);
+    if (status == F2_OK) put32(page + start, moved);
+    if (status == F2_OK && hinted) {
+        status = change_node(w, node.ino, node.ino, 0, &changed);
+        if (status == F2_OK) memset(changed->page + INODE_EXTENT, 0, 12);
+        if (status == F2_OK) seal_inode(v, changed->page);
+    }
+    if (status == F2_OK && nid == node.ino) seal_inode(v, page);
+    return status == F2_OK ? F2_OK : F2_IO;
+}
+
+/* The commit writes a changed node to another place anyway. */
+static int move_node(F2_WRITER *w, uint32_t address, uint32_t nid)
+{
+    uint16_t step[LOGS] = {0};
+    F2_DIRTY node, *changed;
+    if (find_dirty(w, nid)) return find_dirty(w, nid)->block == address ? F2_OK : F2_BAD;
+    int status = look_any_node(w, nid, &node);
+    if (status != F2_OK) return status;
+    if (node.block != address) return F2_BAD;
+    step[node_log(w->v, node.page)] = 1;
+    status = check_room(w, step, w->reserved / 2);
+    return status == F2_OK ? add_dirty(w, node, node.page, &changed) : status;
+}
+
+/* The segment with the fewest blocks that the free ones of others can take
+ * in. Without that, cleaning would only move the free space around. */
+static int find_victim(const F2_WRITER *w, uint32_t *segment)
+{
+    uint32_t best = BLOCKS_PER_SEGMENT, segments;
+    for (uint32_t i = 0; i < main_segments(w->v); ++i) {
+        uint32_t blocks = segment_blocks(w, i), index = le16(segment_record(w, i)) >> SIT_TYPE_SHIFT;
+        if ((w->state[i] & (SEGMENT_SLACK | SEGMENT_FIXED)) != SEGMENT_SLACK || !blocks || blocks >= best) continue;
+        uint32_t left = BLOCKS_PER_SEGMENT - (le16(old_record(w, i)) & SIT_COUNT_MASK);
+        unsigned kind = index >= DATA_SUMMARIES;
+        uint16_t step[LOGS] = {0};
+        step[index] = (uint16_t)blocks;
+        if (slack_needed(w, step, kind, &segments) > w->slack[kind] - left) continue;
+        best = blocks;
+        *segment = i;
+    }
+    return best < BLOCKS_PER_SEGMENT;
+}
+
+static int empty_segment(F2_WRITER *w, uint32_t segment, uint8_t *summary, uint32_t *moved)
+{
+    F2_VOLUME *v = w->v;
+    uint32_t per_block = v->block_size / SUMMARY_BYTES(v), index = le16(segment_record(w, segment)) >> SIT_TYPE_SHIFT;
+    unsigned kind = index >= DATA_SUMMARIES;
+    /* Nothing new may come here. */
+    w->state[segment] &= ~SEGMENT_SLACK;
+    w->slack[kind] -= BLOCKS_PER_SEGMENT - (le16(old_record(w, segment)) & SIT_COUNT_MASK);
+    int status = read_fs_block(v, v->ssa + segment / per_block, w->spare);
+    const uint8_t *stored = w->spare + (size_t)(segment % per_block) * SUMMARY_BYTES(v);
+    if (status == F2_OK && stored[SUMMARY_FOOTER(v)] != kind) status = F2_BAD;
+    if (status == F2_OK) memcpy(summary, stored, BLOCKS_PER_SEGMENT * SUMMARY_ENTRY_SIZE);
+    for (uint32_t bit = 0; status == F2_OK && bit < BLOCKS_PER_SEGMENT; ++bit) {
+        const uint8_t *entry = summary + bit * SUMMARY_ENTRY_SIZE;
+        uint32_t address = v->main_blk + segment * BLOCKS_PER_SEGMENT + bit;
+        if (!msb_bit(segment_record(w, segment) + 2, bit)) continue;
+        status = kind ? move_node(w, address, le32(entry)) : move_data(w, index, address, entry);
+        *moved += status == F2_OK;
+    }
+    return status;
+}
+
+int f2_clean(F2_WRITER *w, uint32_t blocks)
+{
+    uint32_t segment, moved = 0, emptied = 0;
+    if (w->failed) return F2_IO;
+    uint8_t *summary = w->ops.allocate(w->ops.context, BLOCKS_PER_SEGMENT * SUMMARY_ENTRY_SIZE);
+    if (!summary) return finish_request(w, F2_NO_MEMORY);
+    int status = F2_OK;
+    while (status == F2_OK && moved < blocks && find_victim(w, &segment)) {
+        status = empty_segment(w, segment, summary, &moved);
+        emptied += status == F2_OK;
+        /* A pinned file, or a damaged reverse mapping. Leave it alone. */
+        if (status == F2_BAD) {
+            w->state[segment] |= SEGMENT_FIXED;
+            status = F2_OK;
+        }
+    }
+    w->ops.release(w->ops.context, summary);
+    if (status == F2_OK || status == F2_FULL) status = emptied ? F2_OK : F2_FULL;
+    return finish_request(w, status);
+}
+
 /* Returns the copy that the new checkpoint selects. */
 static int switch_copy(F2_WRITER *w, uint32_t start, uint32_t bit)
 {
@@ -1704,7 +1858,7 @@ static int write_sit(F2_WRITER *w)
         int changed = 0;
         for (uint32_t i = first; i < first + count; ++i) {
             changed |= w->state[i] & SEGMENT_DIRTY;
-            w->state[i] &= SEGMENT_BUSY;
+            w->state[i] &= SEGMENT_BUSY | SEGMENT_FIXED;
         }
         if (!changed) continue;
         uint32_t index = first / SIT_PER_BLOCK(v);
@@ -1812,14 +1966,18 @@ int f2_is_changed(const F2_WRITER *w, uint32_t ino)
 }
 
 /* What Windows may promise to programs. The logs need some of the space for
- * themselves, so it can end before the user's share of the blocks does. */
+ * themselves, so it can end before the user's share of the blocks does.
+ * Cleaning can turn the rest of the slack into free segments. */
 uint64_t f2_free_blocks(const F2_WRITER *w)
 {
-    uint64_t share = le64(w->pack + 8), room = w->log[WARM_DATA].room, kept = w->reserved + LOGS;
+    uint64_t share = le64(w->pack + 8), room = w->log[WARM_DATA].room, kept = w->reserved + LOGS, slack = 0;
     share = share > w->blocks ? share - w->blocks : 0;
-    if (check_room(w, data_step, w->reserved) != F2_OK) return 0;
+    for (unsigned kind = 0; kind < 2; ++kind)
+        if (w->slack[kind] > DATA_SUMMARIES * BLOCKS_PER_SEGMENT)
+            slack += w->slack[kind] - DATA_SUMMARIES * BLOCKS_PER_SEGMENT;
+    if (slack < BLOCKS_PER_SEGMENT && check_room(w, data_step, w->reserved) != F2_OK) return 0;
     if (w->available > kept) room += (w->available - kept) * BLOCKS_PER_SEGMENT;
-    if (w->slack[0] > DATA_SUMMARIES * BLOCKS_PER_SEGMENT) room += w->slack[0] - DATA_SUMMARIES * BLOCKS_PER_SEGMENT;
+    room += slack;
     return share < room ? share : room;
 }
 

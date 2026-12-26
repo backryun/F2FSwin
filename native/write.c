@@ -6,6 +6,9 @@
  * before anything changes. The engine shows every change at once, but only a
  * checkpoint makes it durable. One is due a few seconds after a change. */
 #define COMMIT_DELAY (-5ll * 10 * 1000 * 1000)
+/* How much one request may move to make room. */
+#define CLEAN_ROUNDS 8u
+#define CLEAN_BYTES (4u * 1024 * 1024)
 #define EPOCH_OFFSET 116444736000000000ll /* 1970 in Windows time. */
 
 static UNICODE_STRING ServiceKey;
@@ -288,12 +291,17 @@ NTSTATUS F2Commit(F2_VCB *v)
 }
 
 /* Blocks that were freed since the last checkpoint come back with the next
- * one. When a request finds the volume full, write it and try once more. */
-static BOOLEAN Reclaim(F2_VCB *v, int code, BOOLEAN *tried)
+ * one. When a request finds the volume full, write it and try again. If that
+ * is not enough, move the blocks of fragmented segments together. */
+static BOOLEAN Reclaim(F2_VCB *v, int code, ULONG *tries)
 {
-    if (code != F2_FULL || *tried || !f2_is_changed(v->Writer, 0)) return FALSE;
-    *tried = TRUE;
-    return NT_SUCCESS(F2Commit(v)) && NT_SUCCESS(Begin(v));
+    if (code != F2_FULL || *tries > CLEAN_ROUNDS) return FALSE;
+    int cleaned = F2_OK;
+    if ((*tries)++ || !f2_is_changed(v->Writer, 0)) {
+        cleaned = f2_clean(v->Writer, CLEAN_BYTES / v->Fs.block_size);
+        (void)End(v, cleaned);
+    }
+    return NT_SUCCESS(F2Commit(v)) && cleaned == F2_OK && NT_SUCCESS(Begin(v));
 }
 
 /* Windows is about to stop. Nothing may stay in memory from here on. */
@@ -446,14 +454,14 @@ NTSTATUS F2WriteFile(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp, PVOI
         if (!NT_SUCCESS(status)) __leave;
         uint64_t before = f->Node.size;
         uint32_t done = 0, part;
-        BOOLEAN tried = FALSE;
+        ULONG tries = 0;
         int code;
         F2_TIME now = Now();
         do {
             code = f2_write(v->Writer, f->Node.ino, (uint64_t)at.QuadPart + done, (PUCHAR)data + done,
                             length - done, &now, &part);
             done += part;
-        } while (Reclaim(v, code, &tried));
+        } while (Reclaim(v, code, &tries));
         status = End(v, code);
         if (v->Writer) Refresh(v, f);
         if (f->Node.size != before) ResizeCache(v, f, file);
@@ -483,10 +491,10 @@ static NTSTATUS Resize(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp, LO
         if (NT_SUCCESS(status)) status = Begin(v);
         if (!NT_SUCCESS(status)) __leave;
         F2_TIME now = Now();
-        BOOLEAN tried = FALSE;
+        ULONG tries = 0;
         int code;
         do code = f2_resize(v->Writer, f->Node.ino, (uint64_t)size, &now);
-        while (Reclaim(v, code, &tried));
+        while (Reclaim(v, code, &tries));
         status = End(v, code);
         if (v->Writer) Refresh(v, f);
         if (f->Node.size != before) ResizeCache(v, f, sp->FileObject);
@@ -532,10 +540,10 @@ static NTSTATUS SetBasic(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp)
     if (!set.accessed && !set.modified && !set.created && !set.permissions && given[2] <= 0) return STATUS_SUCCESS;
     NTSTATUS status = Begin(v);
     if (!NT_SUCCESS(status)) return status;
-    BOOLEAN tried = FALSE;
+    ULONG tries = 0;
     int code;
     do code = f2_set_status(v->Writer, f->Node.ino, &set);
-    while (Reclaim(v, code, &tried));
+    while (Reclaim(v, code, &tries));
     status = End(v, code);
     if (v->Writer) Refresh(v, f);
     if (NT_SUCCESS(status))
@@ -605,10 +613,10 @@ VOID F2FinishDelete(F2_VCB *v, F2_CCB *c)
     if (!NT_SUCCESS(Begin(v))) return;
     F2_TIME now = Now();
     BOOLEAN directory = f->Node.kind == F2_DIR, last = directory || f->Node.links == 1;
-    BOOLEAN tried = FALSE;
+    ULONG tries = 0;
     int code;
     do code = f2_remove(v->Writer, f->DeleteParent, f->DeleteName, f->DeleteBytes, &now);
-    while (Reclaim(v, code, &tried));
+    while (Reclaim(v, code, &tries));
     NTSTATUS status = End(v, code);
     if (!v->Writer) return;
     if (NT_SUCCESS(status) && last) F2ForgetStream(v, f);
@@ -640,9 +648,9 @@ NTSTATUS F2CreateFile(F2_VCB *v, PIO_STACK_LOCATION sp, F2_CCB *c, BOOLEAN direc
     if (!NT_SUCCESS(status)) return status;
     F2_TIME now = Now();
     uint32_t ino;
-    BOOLEAN tried = FALSE;
+    ULONG tries = 0;
     do code = f2_create(v->Writer, c->ParentIno, raw, bytes, &owner, &now, &ino);
-    while (Reclaim(v, code, &tried));
+    while (Reclaim(v, code, &tries));
     status = End(v, code);
     if (!v->Writer) return NT_SUCCESS(status) ? STATUS_IO_DEVICE_ERROR : status;
     Refresh(v, above);
@@ -767,11 +775,11 @@ static NTSTATUS Rename(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp, BO
         ULONG bytes = F2EncodeName(&found, raw);
         code = bytes ? f2_remove(v->Writer, parent, raw, bytes, &now) : F2_UNSUPPORTED;
     }
-    BOOLEAN tried = FALSE;
+    ULONG tries = 0;
     if (code == F2_OK) do {
         code = twin ? f2_remove(v->Writer, c->ParentIno, oldRaw, oldBytes, &now) :
             f2_rename(v->Writer, c->ParentIno, oldRaw, oldBytes, parent, newRaw, newBytes, exists, &now);
-    } while (Reclaim(v, code, &tried));
+    } while (Reclaim(v, code, &tries));
     status = End(v, code);
     if (v->Writer) {
         if (exists && replaced) {

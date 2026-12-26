@@ -108,6 +108,7 @@ public static class Writes {
         Cached(t, "cached reads of a changing file");
         Versions(t);
         Space(root, t);
+        Fragments(root, t);
         Copies(t, work);
         Threads(t, work);
         Random(t, work);
@@ -615,6 +616,36 @@ public static class Writes {
         for (int i = 0; i <= n; ++i) File.Delete(t + "fill" + i);
         using (SafeFileHandle volume = CreateFileW("\\\\.\\" + root.TrimEnd('\\'), 0x40000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero)) FlushFileBuffers(volume);
         Is(drive.AvailableFreeSpace > before / 2, "after deleting " + drive.AvailableFreeSpace + " of " + before);
+        Done();
+    }
+
+    // Free blocks everywhere between those in use, but no free segment. New
+    // files need nodes, which cannot go to segments with data. The driver has
+    // to move blocks together first.
+    static void Fragments(string root, string t) {
+        DriveInfo drive = new DriveInfo(root);
+        if (drive.AvailableFreeSpace > 200 << 20) return; // Takes too long to fill.
+        Begin("a fragmented volume takes new files");
+        string folder = t + "pieces\\";
+        Directory.CreateDirectory(folder);
+        int n = 0;
+        try { for (; n < 5000; ++n) File.WriteAllBytes(folder + n, Data(n, 60000)); }
+        catch (IOException e) { Is((Marshal.GetHRForException(e) & 0xFFFF) == 112, "disk full: " + e.Message); }
+        Is(n > 300 && n < 5000, "files until full: " + n);
+        for (int i = 0; i <= n; ++i) if (i % 3 != 0 || i == n) File.Delete(folder + i);
+        using (SafeFileHandle volume = CreateFileW("\\\\.\\" + root.TrimEnd('\\'), 0x40000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero)) FlushFileBuffers(volume);
+        // Each of these files is one node. Volumes of this size have 4 KiB blocks.
+        long free = drive.AvailableFreeSpace;
+        Is(free > (long)n * 30000, "only " + free + " free after deleting files");
+        int small = (int)(free / 4 / 4096);
+        for (int i = 0; i < small; ++i) File.WriteAllBytes(folder + "small" + i, Data(i, 100));
+        byte[] large = Data(5, (int)(drive.AvailableFreeSpace / 2));
+        File.WriteAllBytes(folder + "large", large);
+        for (int i = 0; i < n; i += 3) Same(folder + i, Data(i, 60000));
+        for (int i = 0; i < small; ++i) Same(folder + "small" + i, Data(i, 100));
+        Same(folder + "large", large);
+        Directory.Delete(folder, true);
+        using (SafeFileHandle volume = CreateFileW("\\\\.\\" + root.TrimEnd('\\'), 0x40000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero)) FlushFileBuffers(volume);
         Done();
     }
 

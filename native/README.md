@@ -328,9 +328,9 @@ These limits remain:
   `ERROR_USER_MAPPED_FILE`.
 * Links, alternate streams and extended attributes cannot be created.
   Compressed, encrypted and fs-verity files cannot be changed.
-* Fragmented volumes are not cleaned, only [filled up](#write-engine), so
-  large files end up in pieces. Linux cleans them in the background while
-  they are mounted there.
+* Fragmented volumes are only [cleaned](#write-engine) when a request does
+  not find room otherwise, so large files can end up in pieces. Linux also
+  cleans in the background.
 * Windows shows less free space than Linux. The driver keeps up to 30 MiB for
   its own logs, or 120 MiB with 16 KiB blocks, and does not count the gaps
   between nodes.
@@ -389,8 +389,19 @@ changed nodes. Several logs can need another segment at once, and each may
 leave most of its last one unused, so this calculation is on the safe side.
 If there is not enough room, the request ends with `F2_FULL`. A commit can
 help then, because it brings back what was freed before. New blocks never
-take the reserve, which Linux needs for cleaning. Replacing, shrinking and
-deleting may use half of it, because all of them give blocks back.
+take the reserve, which cleaning needs. Replacing, shrinking and deleting
+may use half of it, because all of them give blocks back.
+
+Free blocks between others do not help every request. Nodes cannot go to
+segments with data, for example. `f2_clean` therefore moves the blocks of
+the emptiest segments to the free blocks of other segments of that kind.
+Data is copied right away, and nodes move with the next commit. After that
+the old segments are free. The rules above hold here as well, so a power
+cut in between changes nothing. It stops when the free blocks that are left
+would not make up another segment. Pinned files stay where they are, and so
+does a segment whose reverse mapping is wrong. When a request finds the
+volume full, the driver commits first and then cleans up to eight times,
+about 4 MiB each. The free space that Windows shows counts on that.
 
 Contents stay in the inode as long as they fit, like in Linux. After that
 they get a block and never return. A gap in front of new data takes no
@@ -431,7 +442,9 @@ full ones.
 Some tests start with a worn volume, on which thousands of files came and
 went. It has free blocks between used ones everywhere, but no free segment
 above the reserve. The power cuts and I/O errors are repeated on such volumes.
-Others fill a volume to the user's share and then keep changing its files.
+Others fill a volume to the user's share and then keep changing its files,
+or clean it until there is nothing to gain. A worn volume has to take as much
+new data as the engine promises.
 
 ## Read-only images
 

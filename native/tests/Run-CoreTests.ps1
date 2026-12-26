@@ -15,7 +15,7 @@ Invoke-F2KitBuild -VisualStudioPath $VisualStudioPath -Action {
         'bcrypt.lib',
         '/link','/EXPORT:f2_volume_dirty','/EXPORT:f2_lookup_exact','/EXPORT:f2_fold_name','/EXPORT:f2_fold_utf8','/EXPORT:f2_inode','/EXPORT:f2_inode_batch','/EXPORT:f2_xattrs','/EXPORT:f2_read','/EXPORT:f2_read_cancellable','/EXPORT:f2_readlink',
         '/EXPORT:f2_list_inode','/EXPORT:f2_read_listed','/EXPORT:f2_ranges','/EXPORT:f2_extents','/EXPORT:f2_storage_size','/EXPORT:f2_open_verity','/EXPORT:f2_read_verified','/EXPORT:f2_next','/EXPORT:f2_lz4_decode','/EXPORT:f2_lzo_decode','/EXPORT:f2_zstd_workspace_size','/EXPORT:f2_zstd_decode',
-        '/EXPORT:f2_writer_close','/EXPORT:f2_write','/EXPORT:f2_resize','/EXPORT:f2_set_status','/EXPORT:f2_is_changed','/EXPORT:f2_free_blocks','/EXPORT:f2_create','/EXPORT:f2_remove','/EXPORT:f2_rename','/EXPORT:f2_commit'
+        '/EXPORT:f2_writer_close','/EXPORT:f2_write','/EXPORT:f2_resize','/EXPORT:f2_set_status','/EXPORT:f2_is_changed','/EXPORT:f2_free_blocks','/EXPORT:f2_create','/EXPORT:f2_remove','/EXPORT:f2_rename','/EXPORT:f2_commit','/EXPORT:f2_clean'
     )
     Push-Location -LiteralPath $output
     try {

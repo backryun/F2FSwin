@@ -103,6 +103,8 @@ def bind_writer(dll):
     dll.f2_extents.argtypes = [c.c_void_p, c.POINTER(Node), c.POINTER(c.c_uint64), c.c_void_p,
                                c.c_uint32, c.POINTER(c.c_uint32), c.POINTER(c.c_uint8)]
     dll.f2_extents.restype = c.c_int
+    dll.f2_clean.argtypes = [c.c_void_p, c.c_uint32]
+    dll.f2_clean.restype = c.c_int
     dll.f2_commit.argtypes = [c.c_void_p]
     dll.f2_commit.restype = c.c_int
 
@@ -486,6 +488,9 @@ class Usage:
                 self.reserved += 1
                 continue
             assert at in self.unused, ("data block", nid, slot, at)
+            first, start, count = self.hint
+            if at in range(start, start + count) or page + slot in range(first, first + count):
+                assert at - start == page + slot - first, ("largest mapping", ino, page + slot, at, self.hint)
             self.unused.remove(at)
             self.data[ino] += 1
             if not self.cold:
@@ -508,6 +513,7 @@ class Usage:
         raw = self.node(ino, ino, 0)
         place, blocks = Geometry(raw, self.features), 1
         self.data[ino], self.cold = 0, raw[self.size - 16] & 1
+        self.hint = struct.unpack_from("<III", raw, 348)
         assert self.cold == (raw[1] & 0xF0 != 0x40), ("inode in the wrong log", ino)
         self.inodes[ino] = raw
         if not self.cold:
@@ -613,6 +619,21 @@ def commit(dll, disk, writer):
     return Usage(disk)
 
 
+def claim_reserve(disk, change, share=None):
+    """The same volume with another number of reserved segments, and maybe
+    more blocks for the user."""
+    data = bytearray(disk.flat().data)
+    size, (pack, head) = 1 << u32(data, 1040), newest_pack(disk)
+    head, end = bytearray(head), u32(head, 164)
+    struct.pack_into("<I", head, 24, change(u32(head, 32), size))  # From the free ones.
+    if share:
+        struct.pack_into("<Q", head, 8, share)
+    struct.pack_into("<I", head, end, crc32(head[end + 4:], crc32(head[:end])))
+    for at in (pack, pack + u32(head, 136) - 1):
+        data[at * size:(at + 1) * size] = head
+    return bytes(data)
+
+
 def worn(name):
     """An image after a lot of use. There are free blocks between used ones
     everywhere, but no free segments above the reserve. For that, the
@@ -634,14 +655,7 @@ def worn(name):
             while len(names) > 20 * (step + 1):
                 remove(library, writer, folder, names.pop())
             assert library.f2_commit(writer) == OK
-    data = bytearray(disk.flat().data)
-    size, (pack, head) = 1 << u32(data, 1040), newest_pack(disk)
-    head, end = bytearray(head), u32(head, 164)
-    struct.pack_into("<I", head, 24, u32(head, 32) - 2 * (size > BLOCK_SIZE))
-    struct.pack_into("<I", head, end, crc32(head[end + 4:], crc32(head[:end])))
-    for at in (pack, pack + u32(head, 136) - 1):
-        data[at * size:(at + 1) * size] = head
-    return bytes(data)
+    return claim_reserve(disk, lambda free, size: free - 2 * (size > BLOCK_SIZE))
 
 
 def test_empty_commit(dll, name):
@@ -1786,6 +1800,245 @@ def test_slack_for_names(dll, name):
             check_disk(dll, disk, model)
 
 
+def clean_all(dll, disk, writer, blocks=1024):
+    """Returns the last checkpoint and the number of rounds."""
+    usage = commit(dll, disk, writer)
+    reserve = u32(usage.head, 24)
+    for rounds in range(1000):
+        before, status = usage, dll.f2_clean(writer, blocks)
+        assert status in (OK, FULL), status
+        usage = commit(dll, disk, writer)
+        assert len(usage.nat) == len(before.nat) and usage.valid == before.valid
+        assert usage.free >= min(before.free, reserve // 2), (before.free, usage.free)
+        if status == FULL:
+            return usage, rounds
+        # Something is empty now, and the blocks did not just take new segments.
+        old, new = ({(at - u.main) // BLOCKS_PER_SEGMENT for at in u.live} for u in (before, usage))
+        assert old - new and len(new) <= len(old), (len(old), len(old - new), len(new - old))
+    raise AssertionError("cleaning does not end")
+
+
+def make_room(dll, disk, writer, tries):
+    """What the driver does when a request ends with F2_FULL."""
+    if tries and dll.f2_clean(writer, 1024) != OK:
+        return False
+    commit(dll, disk, writer)
+    return True
+
+
+def test_cleaning(dll, name):
+    """The free blocks of a worn volume become whole segments again."""
+    disk, rng, total = Disk(load(name), mixed=True), random.Random(9), 0
+    disk.log = None
+    # Linux leaves the largest mapping in the inode and reads through it.
+    size = 1 << u32(disk.data, 1040)
+    with opened(dll, disk) as volume:
+        for node, _, _ in Model(volume).files.values():
+            first = 0 if node.inline_data or not node.addresses else u32(disk.bytes_at(node.block * size, size), node.data_start)
+            if first and first != RESERVED:
+                rewrite_inode(disk, node, lambda raw: struct.pack_into("<III", raw, 348, 0, first, 1), size)
+    with writing(dll, disk) as (volume, writer):
+        model = Tree(volume)
+        for step in range(6):
+            first = commit(dll, disk, writer)
+            before = tree(volume)
+            usage, rounds = clean_all(dll, disk, writer, (1, 1024, 100000)[step % 3])
+            assert tree(volume) == before == read_tree(dll, disk)[1]
+            check_disk(dll, disk, model)
+            # What is left would not fill a segment, apart from what each log
+            # may leave behind.
+            assert usage.slack(False) <= 3 * BLOCKS_PER_SEGMENT, usage.slack(False)
+            assert usage.slack(True) <= 3 * BLOCKS_PER_SEGMENT, usage.slack(True)
+            holes = (first.slack(False) + first.slack(True)) // BLOCKS_PER_SEGMENT
+            assert usage.free >= first.free + max(0, holes - 6), (step, first.free, usage.free, holes)
+            total += rounds
+            # Most of these are only a node.
+            folder = create(dll, writer, 3, b"nodes %d" % step, 0o40755, now=NOW + step)
+            model.create(3, b"nodes %d" % step, folder, 0o40755, NOW + step)
+            for i in range(1500 if usage.units == 1 else 300):
+                ino = create(dll, writer, folder, b"%d" % i, now=NOW + step)
+                model.create(folder, b"%d" % i, ino, 0o100644, NOW + step)
+            commit(dll, disk, writer)
+            random_names(dll, writer, model, rng, 200, NOW + step)
+            random_changes(dll, writer, disk, model, rng, 60, NOW + step)
+            names = [(folder, text) for folder, all in model.folders.items() for text in all]
+            for folder, text in rng.sample(names, len(names) * 3 // 4):
+                if folder in model.folders and text in model.folders[folder] and \
+                        model.removable(model.folders[folder][text]) == OK:
+                    remove(dll, writer, folder, text, now=NOW + step)
+                    model.remove(folder, text, NOW + step)
+            # Also with changes that have no checkpoint yet.
+            total += step % 2 and dll.f2_clean(writer, 200) == OK
+            model.check(volume)
+    assert total > 2, total
+
+
+def test_cleaning_at_the_limit(dll, name):
+    """Without a free segment to spare, only as much moves as has a place."""
+    disk, rng, total = Disk(load(name), mixed=True), random.Random(5), 0
+    for step in range(4):
+        disk.log = None
+        with writing(dll, disk) as (volume, writer):
+            model = Tree(volume)
+            usage = commit(dll, disk, writer)
+            if step:
+                # Small files, so that a block of data takes a node along.
+                folder = create(dll, writer, 3, b"small %d" % step, 0o40755)
+                model.create(3, b"small %d" % step, folder, 0o40755, NOW)
+                count = min(3000, dll.f2_free_blocks(writer) // 4)
+                for i in range(count):
+                    ino = create(dll, writer, folder, b"%d" % i)
+                    model.create(folder, b"%d" % i, ino, 0o100644, NOW)
+                    data = rng.randbytes(usage.size)
+                    write(dll, writer, ino, 0, data)
+                    model.write(ino, 0, data)
+                commit(dll, disk, writer)
+                for i in rng.sample(range(count), count // 2):
+                    remove(dll, writer, folder, b"%d" % i)
+                    model.remove(folder, b"%d" % i)
+                usage = commit(dll, disk, writer)
+        disk = Disk(claim_reserve(disk, lambda free, size: 2 * free), mixed=True)
+        disk.log = None
+        with writing(dll, disk) as (volume, writer):
+            free = commit(dll, disk, writer).free
+            for _ in range(200):
+                status = dll.f2_clean(writer, 1 << 20)
+                assert status in (OK, FULL), status
+                after = commit(dll, disk, writer)
+                assert after.free >= free, (step, free, after.free)
+                if status == FULL:
+                    break
+                free, total = after.free, total + 1
+            check_disk(dll, disk, model)
+        disk = Disk(claim_reserve(disk, lambda free, size: free // 2), mixed=True)
+    assert total, total
+
+
+def test_cleaning_without_room(dll, name):
+    """Hardly a free segment is left, and each block of data takes a node along
+    when it moves. Cleaning has to stop before the commit runs out of room."""
+    disk, now, done = Disk(load(name), mixed=True), c.byref(Time(NOW, 700)), c.c_uint32()
+    segments, rounds = u32(disk.data, 1024 + 68), 0
+    disk = Disk(claim_reserve(disk, lambda free, size: 2, (segments - 6) * BLOCKS_PER_SEGMENT), mixed=True)
+    disk.log = None
+    with writing(dll, disk) as (volume, writer):
+        model, rng = Tree(volume), random.Random(2)
+        size = commit(dll, disk, writer).size
+        folder, big = create(dll, writer, 3, b"all small", 0o40755), create(dll, writer, 3, b"in between")
+        model.create(3, b"all small", folder, 0o40755, NOW)
+        disk.live = set()
+        for i in range(1 << 20):
+            text, ino = b"%d" % i, c.c_uint32()
+            status = dll.f2_create(writer, folder, text, len(text), c.byref(Owner(0, 0, 0o100644)), now, c.byref(ino))
+            if status != OK:
+                break
+            model.create(folder, text, ino.value, 0o100644, NOW, 0, 0)
+            data = rng.randbytes(size)
+            status = dll.f2_write(writer, ino, 0, data, size, now, c.byref(done))
+            model.write(ino.value, 0, data[:done.value])
+            if status == OK:
+                status = dll.f2_write(writer, big, i * size, data, size, now, c.byref(done))
+            if status != OK:
+                break
+            if i % 500 == 0:
+                assert dll.f2_commit(writer) == OK
+        assert status == FULL, status
+        commit(dll, disk, writer)
+        remove(dll, writer, 3, b"in between")
+        usage = commit(dll, disk, writer)
+        assert usage.free < 8 and usage.slack(False) > 4 * BLOCKS_PER_SEGMENT, (usage.free, usage.slack(False))
+        while (status := dll.f2_clean(writer, 1 << 20)) == OK:
+            rounds += 1
+            usage = commit(dll, disk, writer)
+        assert status == FULL and rounds, (status, rounds)
+        usage = commit(dll, disk, writer)
+        assert usage.slack(False) <= 3 * BLOCKS_PER_SEGMENT, (usage.free, usage.slack(False), usage.slack(True))
+        check_disk(dll, disk, model)
+    return rounds
+
+
+def test_cleaning_when_full(dll, name):
+    """With cleaning, a worn volume takes what it promises."""
+    disk, done, now = Disk(load(name), mixed=True), c.c_uint32(), c.byref(Time(NOW, 700))
+    disk.log = None
+    with writing(dll, disk) as (volume, writer):
+        model = Tree(volume)
+        size, reserve = 1 << u32(disk.data, 1040), u32(commit(dll, disk, writer).head, 24)
+        promised, cleaned, wrote = dll.f2_free_blocks(writer), 0, 0
+        ino = create(dll, writer, 3, b"filler")
+        model.create(3, b"filler", ino, 0o100644, NOW)
+        for i in range(1 << 20):
+            data = struct.pack("<I", i) * (size // 4)
+            for tries in range(20):
+                status = dll.f2_write(writer, ino, i * size, data, size, now, c.byref(done))
+                if status != FULL or not make_room(dll, disk, writer, tries):
+                    break
+                cleaned += tries > 0
+            if status != OK:
+                break
+            model.write(ino, i * size, data, NOW)
+            wrote += 1
+        assert status == FULL and not disk.misplaced, status
+        usage = commit(dll, disk, writer)
+        check_disk(dll, disk, model)
+        assert promised - promised // 100 - 8 <= wrote <= promised + 10 * BLOCKS_PER_SEGMENT, (wrote, promised)
+        assert usage.free >= reserve // 2 and dll.f2_free_blocks(writer) <= BLOCKS_PER_SEGMENT, usage.free
+        # Files can change all the same, and nothing is lost.
+        rng = random.Random(4)
+        for i in range(400):
+            at, data = rng.randrange(wrote) * size, rng.randbytes(size)
+            for tries in range(20):
+                status = dll.f2_write(writer, ino, at, data, size, now, c.byref(done))
+                if status != FULL or not make_room(dll, disk, writer, tries):
+                    break
+            assert status == OK, (i, status)
+            model.write(ino, at, data, NOW)
+        commit(dll, disk, writer)
+        check_disk(dll, disk, model)
+    return wrote
+
+
+def test_not_movable(dll, name):
+    """Pinned files stay where they are, and so do blocks with a wrong owner."""
+    base = Disk(load(name), mixed=True)
+    size = 1 << u32(base.data, 1040)
+    with opened(dll, base) as volume:
+        model, usage = Model(volume), Usage(base)
+    others = {(at - usage.main) // BLOCKS_PER_SEGMENT for at in usage.live} - usage.current.keys()
+    place = lambda node: u32(base.bytes_at(node.block * size, size), node.data_start)
+    files = [n for n, _, _ in model.files.values() if n.size and not n.inline_data and not n.sparse and
+             n.addresses and place(n) and (place(n) - usage.main) // BLOCKS_PER_SEGMENT in others]
+    assert len(files) > 10, len(files)
+    for damage in ("pinned", "version", "kind"):
+        disk, fixed = base.copy(), set()
+        for node in files[::4]:
+            segment, bit = divmod(place(node) - usage.main, BLOCKS_PER_SEGMENT)
+            if damage != "pinned":
+                count = usage.size // usage.summary_size()
+                at = (usage.ssa + segment // count) * size + segment % count * usage.summary_size()
+                at += bit * 7 + 4 if damage == "version" else usage.summary_size() - 5
+                block = bytearray(disk.bytes_at(at // BLOCK_SIZE * BLOCK_SIZE, BLOCK_SIZE))
+                block[at % BLOCK_SIZE] = usage.summary(segment)[bit * 7 + 4] ^ 0x55 if damage == "version" else 1
+                disk.modified[at // BLOCK_SIZE] = bytes(block)
+            else:
+                rewrite_inode(disk, node, lambda raw: raw.__setitem__(3, raw[3] | 0x40), size)
+            fixed.add((node.ino, place(node)))
+        with writing(dll, disk) as (volume, writer):
+            for _ in range(100):
+                status = dll.f2_clean(writer, 1024)
+                assert status in (OK, FULL) and dll.f2_commit(writer) == OK, status
+                if status == FULL:
+                    break
+            # The same segments are not tried again and again.
+            assert status == FULL == dll.f2_clean(writer, 1024) and not dll.f2_is_changed(writer, 0)
+            for ino, at in fixed:
+                node = volume.inode(ino)
+                assert u32(disk.bytes_at(node.block * size, size), node.data_start) == at, ino
+            if damage == "pinned":
+                model.check(volume)
+                Usage(disk)
+
+
 def test_segments(dll, name):
     """Cross segments, fill the volume, keep changing it and take the space back."""
     disk, rng = Disk(load(name), mixed=True), random.Random(1)
@@ -2022,6 +2275,8 @@ def commits(dll, disk, names, steps=3, changes=8):
             if step % 2:
                 resize(dll, writer, ino, 5000, now=NOW + step)
                 model.resize(ino, 5000, NOW + step)
+            if disk.mixed:
+                assert dll.f2_clean(writer, 200) in (OK, FULL)
             model.check(volume)
             commit(dll, disk, writer)
             check_disk(dll, disk, model)
@@ -2125,6 +2380,7 @@ def test_io_errors(dll, name):
                 lambda: dll.f2_rename(writer, 3, b"io folder", 9, 3, b"new name", 8, 0, when),
                 lambda: dll.f2_remove(writer, 3, b"io file", 7, when),
             ]
+            requests += [lambda: (status := dll.f2_clean(writer, 50)) != FULL and status or OK]
             requests += [lambda: dll.f2_commit(writer)]
             status = next((s for s in (request() for request in requests) if s != OK), OK)
             if status == OK:
@@ -2179,6 +2435,12 @@ def main():
         ("test_slack", used, "a volume without free segments takes changes between the blocks in use"),
         ("test_slack_for_names", ["worn linux-7.3.8", "worn sizes-4096-7.4", "worn sizes-16384-7.4"],
          "new names stop before the logs of a commit run out of blocks"),
+        ("test_cleaning", used + ["worn xattr-7.3.8"], "cleaning turns the free blocks between others into free segments"),
+        ("test_cleaning_at_the_limit", used, "cleaning does not take segments from the reserve"),
+        ("test_cleaning_without_room", used, "cleaning leaves room for the nodes that move along"),
+        ("test_cleaning_when_full", used, "a worn volume takes as much as it promises"),
+        ("test_not_movable", [n for n in used if "4096" in n or "linux" in n],
+         "cleaning leaves pinned files and damaged segments alone"),
         ("test_inline_full", ["worn sizes-4096-7.4", "worn combined-7.3.8"],
          "contents stay in the inode if there is no room for a block"),
         ("test_segments", [*large, *sizes], "a volume fills up to the user's share, can still change and empties again"),
