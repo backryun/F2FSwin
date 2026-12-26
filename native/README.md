@@ -326,8 +326,9 @@ These limits remain:
   write to files through memory, such as some databases, do not work.
   Writing to a file that is mapped for reading fails with
   `ERROR_USER_MAPPED_FILE`.
-* Symbolic links, alternate streams and extended attributes cannot be
-  created, and a new hard link never replaces an existing file. Compressed,
+* Alternate streams, extended attributes and junctions cannot be created.
+  [New symbolic links](#hard-links-and-symbolic-links) need a relative
+  target. A new hard link never replaces an existing file. Compressed,
   encrypted and fs-verity files cannot be changed.
 * Fragmented volumes are only [cleaned](#write-engine) when a request does
   not find room otherwise, so large files can end up in pieces. Linux also
@@ -357,6 +358,7 @@ tests use the same code on image files.
 `f2_write` writes to a regular file and lets it grow, and `f2_resize` sets
 its size. `f2_create`, `f2_link`, `f2_remove` and `f2_rename` change the names
 of files and directories, and `f2_set_status` changes times and permissions.
+`f2_make_symlink` turns an empty file or directory into a symbolic link.
 `f2_commit` makes all changes since the last commit durable at once:
 
 1. Data and names go to free blocks as they arrive. A block that is new
@@ -425,8 +427,7 @@ verity, pinned, immutable or append-only files, and does not delete
 compressed ones. On a volume with quota files it only replaces blocks that
 exist, because it does not update the quota. Folders with a default access
 control list take no new files. New files in a compressed folder are not
-compressed. Symbolic links and extended attributes cannot be created or
-changed yet.
+compressed. Extended attributes cannot be created or changed yet.
 
 The [write tests](tests/test_write.py) compare files and names with a
 separate model after each commit. They also follow every address and every
@@ -748,6 +749,16 @@ cyclic links remain visible without a usable destination. If a path
 traversed a directory link and the result would start with `..`, the
 driver declines this query because the two parent paths may differ.
 Opening the target normally still works.
+
+On [writable volumes](#writing), `mklink` and other programs can create
+links. A target such as `..\other\file` is stored with slashes, so Linux
+follows the link as well. A target that starts with a backslash is relative
+to the root of the volume, which Linux only sees the same way when the
+volume is its root directory. Targets with a drive letter or a network path
+fail with `ERROR_NOT_SUPPORTED`. Links cannot lead away from the volume, so
+creating one needs no special rights. Linux does not store whether a link
+is meant for a folder. Without its target, Windows therefore shows it as a
+file, but it can be removed as either.
 
 The [parser tests](tests/test_links.py) and [Windows guest tests](tests/Test-GuestLinks.ps1)
 use the same [Linux 7.3.8 image](../tests/fixtures/links-7.3.8.txt).

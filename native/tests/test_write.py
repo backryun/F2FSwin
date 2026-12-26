@@ -26,6 +26,7 @@ FULL, EXISTS, NOT_EMPTY = 11, 12, 13
 WRITE = c.CFUNCTYPE(c.c_int, c.c_void_p, c.c_uint64, c.c_uint32, c.POINTER(c.c_uint8))
 FLUSH = c.CFUNCTYPE(c.c_int, c.c_void_p)
 NOW = 1_800_000_000
+SYMLINK = 4
 RESERVED, COMPRESSED = 0xFFFFFFFF, 0xFFFFFFFE  # Addresses without a block.
 XATTR_NODE = 0x1FFFFFFF
 ZERO = bytes(BLOCK_SIZE)
@@ -81,6 +82,10 @@ def bind_writer(dll):
     dll.f2_create.restype = c.c_int
     dll.f2_link.argtypes = [c.c_void_p, c.c_uint32, c.c_uint32, c.c_char_p, c.c_uint32, c.POINTER(Time)]
     dll.f2_link.restype = c.c_int
+    dll.f2_make_symlink.argtypes = [c.c_void_p, c.c_uint32, c.c_char_p, c.c_uint32, c.c_char_p, c.c_uint32, c.POINTER(Time)]
+    dll.f2_make_symlink.restype = c.c_int
+    dll.f2_readlink.argtypes = [c.c_void_p, c.POINTER(Node), c.c_void_p, c.c_uint32, c.POINTER(c.c_uint32)]
+    dll.f2_readlink.restype = c.c_int
     dll.f2_remove.argtypes = [c.c_void_p, *names, c.POINTER(Time)]
     dll.f2_remove.restype = c.c_int
     dll.f2_rename.argtypes = [c.c_void_p, *names, *names, c.c_int, c.POINTER(Time)]
@@ -244,6 +249,11 @@ def remove(dll, writer, parent, name, expected=OK, now=NOW):
 def link(dll, writer, ino, parent, name, expected=OK, now=NOW):
     status = dll.f2_link(writer, ino, parent, name, len(name), c.byref(Time(now, 700)))
     assert status == expected, ("link", ino, parent, name, status, expected)
+
+
+def symlink(dll, writer, parent, name, target, expected=OK, now=NOW):
+    status = dll.f2_make_symlink(writer, parent, name, len(name), target, len(target), c.byref(Time(now, 700)))
+    assert status == expected, ("symlink", parent, name, len(target), status, expected)
 
 
 def rename(dll, writer, parent, name, new_parent, new_name, replace=False, expected=OK, now=NOW):
@@ -776,7 +786,7 @@ class Tree(Model):
         super().__init__(volume)
         self.creation_times = bool(volume.volume_info()[0][1] & 0x100)
         self.info, self.loose, self.digests = {}, {}, {}
-        self.folders = {3: {}}
+        self.folders, self.targets = {3: {}}, {}
         paths = {b"": 3}
         for path, (fields, data) in sorted(self.tree.items(), key=lambda item: item[0].count(b"/")):
             info = dict(zip(FIELD_NAMES, fields))
@@ -840,7 +850,7 @@ class Tree(Model):
         if self.names(ino):
             self.touch(ino, now, ("ctime",))
             return
-        for known in (self.info, self.folders, self.files):
+        for known in (self.info, self.folders, self.files, self.targets):
             known.pop(ino, None)
 
     def remove(self, parent, name, now=NOW):
@@ -869,6 +879,17 @@ class Tree(Model):
         self.touch(parent, now)
         self.touch(ino, now, ("ctime",))
         return OK
+
+    def symlink(self, parent, name, target, now=NOW):
+        """An empty file or folder becomes a link."""
+        ino = self.folders[parent][name]
+        self.folders.pop(ino, None)
+        self.files.pop(ino, None)
+        self.info[ino].update(kind=SYMLINK, mode=0o120777, casefold=0)
+        self.targets[ino] = target
+        self.touch(parent, now)
+        self.touch(ino, now)
+        self.loose[ino] |= {"size", "inline_data", "data_start", "addresses"}
 
     def rename(self, parent, name, new_parent, new_name, replace, now=NOW):
         """Returns the expected status and changes the tree if it is OK."""
@@ -922,6 +943,10 @@ class Tree(Model):
                     links = 2 + sum(child in self.folders for child in self.folders[ino].values())
                 assert node.links == links, ("links", ino, node.links, links)
                 skip = self.loose[ino] | {"links", "sparse"}
+                if ino in self.targets:
+                    raw, got = c.create_string_buffer(4096), c.c_uint32()
+                    assert volume.dll.f2_readlink(volume.handle, c.byref(node), raw, 4096, c.byref(got)) == OK
+                    assert raw.raw[:got.value] == self.targets[ino], ("target", ino)
                 if ino in self.files:
                     self.files[ino][1].check(volume, node)
                     skip |= {"size", "inline_data", "data_start", "addresses"}
@@ -1056,7 +1081,14 @@ def random_names(dll, writer, model, rng, count, now):
             if status == OK:
                 assert ino not in model.info
                 model.create(parent, name, ino, mode, now)
-                if action == "create" and rng.random() < 0.5:
+                if rng.random() < 0.2:
+                    target = b"../" * rng.randrange(3) + rng.choice((b"x", b"folder/" * rng.randrange(1, 580) + b"y"))
+                    result = dll.f2_make_symlink(writer, parent, name, len(name), target, len(target), when)
+                    assert result in (OK, FULL), ("symlink", parent, name, result)
+                    if result == OK:
+                        model.symlink(parent, name, target, now)
+                    action, status = "symlink", result
+                elif action == "create" and rng.random() < 0.5:
                     data = rng.randbytes(rng.choice((10, 3000, 9000, 50000)))
                     assert dll.f2_write(writer, ino, 0, data, len(data), when, c.byref(done)) in (OK, FULL)
                     model.write(ino, 0, data[:done.value], now)
@@ -1107,7 +1139,7 @@ def test_names(dll, name):
             model.check(volume)
             commit(dll, disk, writer)
             check_disk(dll, disk, model)
-    expected = {(action, OK) for action in ("create", "folder", "write", "remove", "rename", "replace", "link")}
+    expected = {(action, OK) for action in ("create", "folder", "write", "remove", "rename", "replace", "link", "symlink")}
     assert results.keys() >= expected, expected - results.keys()
 
 
@@ -1457,6 +1489,51 @@ def test_links(dll, name):
         remove(dll, writer, 3, b"with links")
         after = commit(dll, disk, writer)
         assert ino not in after.nat and after.valid == before.valid, (after.valid, before.valid)
+
+
+def test_symlinks(dll, name):
+    """Empty files and folders become links with short and long targets."""
+    disk = Disk(load(name), mixed=name.startswith("worn"))
+    with writing(dll, disk) as (volume, writer):
+        model = Tree(volume)
+        before = commit(dll, disk, writer)
+        top = create(dll, writer, 3, b"with targets", 0o42755)
+        model.create(3, b"with targets", top, 0o42755, NOW)
+        capacity = 4 * volume.inode(create(dll, writer, top, b"probe")).addresses
+        remove(dll, writer, top, b"probe")
+        lengths = [n for n in (1, 2, 200, capacity - 1, capacity, capacity + 1, 4095) if n < 4096]
+        made = []
+        for mode in (0o100644, 0o40755):
+            for length in lengths:
+                text, target = b"%o %d" % (mode, length), (b"../a" * 1024)[:length]
+                ino = create(dll, writer, top, text, mode)
+                model.create(top, text, ino, mode, NOW)
+                if length % 2:  # With and without a checkpoint in between.
+                    commit(dll, disk, writer)
+                for bad in (b"", b"a\0b", b"x" * 4096):
+                    symlink(dll, writer, top, text, bad, UNSUPPORTED)
+                symlink(dll, writer, top, text, target, now=NOW + 1)
+                model.symlink(top, text, target, NOW + 1)
+                symlink(dll, writer, top, text, target, UNSUPPORTED)
+                write(dll, writer, ino, 0, b"x", UNSUPPORTED)
+                resize(dll, writer, ino, 0, UNSUPPORTED)
+                made.append(text)
+            model.check(volume)
+            commit(dll, disk, writer)
+            check_disk(dll, disk, model)
+        # Only what is still empty.
+        full, sub = create(dll, writer, top, b"full"), create(dll, writer, top, b"sub", 0o40755)
+        write(dll, writer, full, 0, b"x")
+        create(dll, writer, sub, b"below")
+        symlink(dll, writer, top, b"full", b"target", NOT_EMPTY)
+        symlink(dll, writer, top, b"sub", b"target", NOT_EMPTY)
+        symlink(dll, writer, top, b"missing", b"target", END)
+        remove(dll, writer, sub, b"below")
+        for text in (b"full", b"sub", *made):
+            remove(dll, writer, top, text)
+        remove(dll, writer, 3, b"with targets")
+        after = commit(dll, disk, writer)
+        assert after.valid == before.valid and len(after.nat) == len(before.nat), (after.valid, before.valid)
 
 
 def test_spelling(dll, name):
@@ -2497,6 +2574,8 @@ def main():
         ("test_name_rules", [*sizes, *sealed], "new inodes take over the right settings, and the rest is refused"),
         ("test_links", [*sizes, "links-7.3.8", "casefold-7.3.8", "worn combined-7.3.8"],
          "a file has several names and goes with the last one"),
+        ("test_symlinks", [*sizes, "links-7.3.8", "casefold-7.3.8", "sector-4096-512", "worn combined-7.3.8"],
+         "empty files and folders become symbolic links"),
         ("test_spelling", ["casefold-7.3.8", "names-7.3.8"], "folders that ignore case keep one name per key"),
         ("test_edges", ["linux-7.3.8", "xattr-7.3.8", "packed-ssa", *sizes],
          "files grow to the largest size and shrink to nothing"),

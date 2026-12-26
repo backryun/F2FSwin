@@ -62,12 +62,12 @@ typedef struct _F2_CCB {
     UCHAR UnusedBatches;
     UCHAR ConsecutiveMatches;
     ULONG OpenId; /* mount-local trace identifier, never a pointer */
-    ULONG ParentIno; /* Final validated directory lookup, zero if unknown. */
+    ULONG ParentIno; /* Final validated directory lookup, zero if unknown or if the name itself was followed. */
     UNICODE_STRING Name; /* owned full path with leading slash; empty for raw volume */
     UNICODE_STRING LinkTarget; /* verified volume path on a no-follow handle */
     NTSTATUS LinkError;
     BOOLEAN LinkDirectory;
-    BOOLEAN ThroughLink;
+    BOOLEAN ThroughLink; /* Name is the real path, not the one that was asked for. */
     UNICODE_STRING Pattern; /* owned, or empty for match-all */
     uint64_t Cursor;
     ULONG EaCursor; /* Number of visible attributes already returned. */
@@ -292,6 +292,7 @@ NTSTATUS F2Overwrite(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp, F2_CCB *c);
 NTSTATUS F2WriteFile(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp, PVOID data, ULONG length,
                      PULONG_PTR written);
 NTSTATUS F2SetInformation(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp);
+NTSTATUS F2SetReparse(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp);
 VOID F2FinishDelete(F2_VCB *v, F2_CCB *c);
 VOID F2DropKeptStreams(F2_VCB *v);
 VOID F2PurgeIdleStreams(F2_VCB *v, ULONG allowedOpens);

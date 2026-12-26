@@ -635,7 +635,9 @@ NTSTATUS F2Resolve(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp, F2_CCB *c, F2_NOD
 
         F2_NODE target = *node;
         UNICODE_STRING resolved = {0};
-        BOOLEAN noFollow = pos == n && FlagOn(sp->Parameters.Create.Options, FILE_OPEN_REPARSE_POINT);
+        /* A rename replaces the link and not what it leads to. */
+        BOOLEAN noFollow = pos == n && (FlagOn(sp->Parameters.Create.Options, FILE_OPEN_REPARSE_POINT) ||
+                                        FlagOn(sp->Flags, SL_OPEN_TARGET_DIRECTORY));
         ULONG next = pos < n ? pos + 1 : n;
         status = Follow(v, &directory, full, start == 1 ? 1 : start - 1, &target, &limit,
                         &resolved, full + next, n - next, &pos);

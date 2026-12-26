@@ -327,7 +327,7 @@ NTSTATUS F2FlushImage(F2_VCB *v, F2_FCB *f, BOOLEAN deleting)
 static NTSTATUS OpenTarget(F2_VCB *v, PFILE_OBJECT file, F2_CCB *c, NTSTATUS status, F2_NODE *node, PULONG_PTR result)
 {
     if (!NT_SUCCESS(status) && (status != STATUS_OBJECT_NAME_NOT_FOUND || !c->ParentIno)) return status;
-    if (!c->ParentIno || c->Volume || c->ThroughLink || !c->Name.Length) return STATUS_OBJECT_NAME_INVALID;
+    if (!c->ParentIno || c->Volume || !c->Name.Length) return STATUS_OBJECT_NAME_INVALID;
     ULONG end = c->Name.Length / sizeof(WCHAR), start = end;
     while (start && c->Name.Buffer[start - 1] != L'\\') --start;
     /* As the caller spelled it. The path may already have the stored name. */
@@ -383,7 +383,10 @@ NTSTATUS F2Open(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp, PULONG_PTR result)
     }
     if (NT_SUCCESS(status) && !target && (node.kind == F2_DIR || c->LinkDirectory) && FlagOn(opt, FILE_NON_DIRECTORY_FILE))
         status = STATUS_FILE_IS_A_DIRECTORY;
-    if (NT_SUCCESS(status) && !target && node.kind != F2_DIR && !c->LinkDirectory && directory)
+    /* Linux does not store whether a link is meant for a directory. Once the
+     * target is gone, the link can be opened and removed as either. */
+    const BOOLEAN broken = node.kind == F2_SYMLINK && !c->LinkTarget.Buffer;
+    if (NT_SUCCESS(status) && !target && node.kind != F2_DIR && !c->LinkDirectory && !broken && directory)
         status = STATUS_NOT_A_DIRECTORY;
     const BOOLEAN change = v->Writable && !c->Volume && !target;
     if (NT_SUCCESS(status) && existed && change) {

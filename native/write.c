@@ -564,7 +564,7 @@ static NTSTATUS IsEmpty(F2_VCB *v, const F2_NODE *node)
 static NTSTATUS MarkDeleted(F2_VCB *v, F2_CCB *c)
 {
     F2_FCB *f = c->Fcb;
-    if (c->Volume || !c->ParentIno || c->ThroughLink || f->Node.ino == v->Fs.root.ino) return STATUS_CANNOT_DELETE;
+    if (c->Volume || !c->ParentIno || f->Node.ino == v->Fs.root.ino) return STATUS_CANNOT_DELETE;
     if (!v->Writer) return STATUS_MEDIA_WRITE_PROTECTED;
     if (f->Node.kind == F2_FILE && !(f->Node.mode & 0222)) return STATUS_CANNOT_DELETE;
     if (f->Node.kind == F2_DIR) {
@@ -630,7 +630,7 @@ VOID F2FinishDelete(F2_VCB *v, F2_CCB *c)
 /* A new file or folder at the end of a path whose other parts exist. */
 NTSTATUS F2CreateFile(F2_VCB *v, PIO_STACK_LOCATION sp, F2_CCB *c, BOOLEAN directory, F2_NODE *node)
 {
-    if (!c->ParentIno || c->ThroughLink || !v->Writable) return STATUS_OBJECT_NAME_NOT_FOUND;
+    if (!c->ParentIno || !v->Writable) return STATUS_OBJECT_NAME_NOT_FOUND;
     F2_FCB *above = F2FindStream(v, c->ParentIno);
     if (above && above->DeletePending) return STATUS_DELETE_PENDING;
     UCHAR raw[F2_NAME_MAX];
@@ -702,14 +702,14 @@ static NTSTATUS GetDestination(const F2_VCB *v, const F2_CCB *c, PIRP irp, PIO_S
         return STATUS_INFO_LENGTH_MISMATCH;
     if (target) {
         F2_CCB *there = target->FsContext2;
-        if (target->Vpb != v->Vpb || !there || there->Volume || there->ThroughLink || there->Fcb->Node.kind != F2_DIR)
+        if (target->Vpb != v->Vpb || !there || there->Volume || there->Fcb->Node.kind != F2_DIR)
             return STATUS_NOT_SAME_DEVICE;
         if (there->Fcb->DeletePending || there->Fcb->Gone) return STATUS_DELETE_PENDING;
         to->Folder = there->Name;
         to->Name = target->FileName;
         to->Parent = there->Fcb->Node.ino;
     } else {
-        if (!c->ParentIno || c->ThroughLink) return STATUS_ACCESS_DENIED;
+        if (!c->ParentIno) return STATUS_ACCESS_DENIED;
         to->Folder = c->Name;
         to->Folder.Length -= LastPart(&c->Name).Length + sizeof(WCHAR);
         to->Name.Length = to->Name.MaximumLength = (USHORT)info->FileNameLength;
@@ -784,7 +784,7 @@ static NTSTATUS Rename(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp, BO
     F2_FCB *f = c->Fcb;
     DESTINATION to;
     if (f->Gone) return STATUS_FILE_DELETED;
-    if (c->Volume || !c->ParentIno || c->ThroughLink || f->Node.ino == v->Fs.root.ino || f->DeletePending)
+    if (c->Volume || !c->ParentIno || f->Node.ino == v->Fs.root.ino || f->DeletePending)
         return STATUS_ACCESS_DENIED;
     NTSTATUS status = GetDestination(v, c, irp, sp, &to);
     if (!NT_SUCCESS(status)) return status;
@@ -869,6 +869,85 @@ static NTSTATUS Rename(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp, BO
         status = Finish(v, sp->FileObject, status);
     }
     ExFreePoolWithTag(found.Buffer, F2_TAG);
+    return status;
+}
+
+/* The text of a link as Linux writes it, or zero if there is no such text. */
+static ULONG EncodeTarget(PCWCH text, ULONG units, PUCHAR raw)
+{
+    ULONG used = 0;
+    for (ULONG i = 0; i < units;) {
+        UCHAR part[F2_NAME_MAX];
+        ULONG start = i, bytes = 1;
+        part[0] = '/';
+        while (i < units && text[i] != L'\\' && text[i] != L'/')
+            if (F2Forbidden(text[i++])) return 0;
+        if (i == start) {
+            ++i;
+        } else {
+            if (i - start > F2_NAME_MAX) return 0;
+            UNICODE_STRING name = {(USHORT)((i - start) * sizeof(WCHAR)), 0, (PWCH)text + start};
+            name.MaximumLength = name.Length;
+            bytes = F2EncodeName(&name, part);
+        }
+        if (!bytes || used + bytes > F2_SYMLINK_MAX) return 0;
+        RtlCopyMemory(raw + used, part, bytes);
+        used += bytes;
+    }
+    return used > 1 && raw[0] == '/' && raw[1] == '/' ? 0 : used;
+}
+
+/* Turn a new file or folder into a symbolic link, which is how Windows makes
+ * one. Linux knows no drive letters, so only relative targets work, and those
+ * from the root of the volume. Like all other links, it cannot lead away from
+ * the volume, so this does not need the privilege that NTFS asks for. */
+NTSTATUS F2SetReparse(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp)
+{
+    const REPARSE_DATA_BUFFER *data = irp->AssociatedIrp.SystemBuffer;
+    ULONG size = sp->Parameters.FileSystemControl.InputBufferLength;
+    const ULONG header = FIELD_OFFSET(REPARSE_DATA_BUFFER, SymbolicLinkReparseBuffer.PathBuffer);
+    if (!v->Writable) return STATUS_MEDIA_WRITE_PROTECTED;
+    if (!c || c->Volume) return STATUS_INVALID_PARAMETER;
+    F2_FCB *f = c->Fcb;
+    if (!FlagOn(c->Access, FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES)) return STATUS_ACCESS_DENIED;
+    if (!data || size < REPARSE_DATA_BUFFER_HEADER_SIZE ||
+        size != REPARSE_DATA_BUFFER_HEADER_SIZE + (ULONG)data->ReparseDataLength) return STATUS_IO_REPARSE_DATA_INVALID;
+    if (data->ReparseTag != IO_REPARSE_TAG_SYMLINK) return STATUS_NOT_SUPPORTED;
+    if (size < header) return STATUS_IO_REPARSE_DATA_INVALID;
+    ULONG start = data->SymbolicLinkReparseBuffer.SubstituteNameOffset;
+    ULONG bytes = data->SymbolicLinkReparseBuffer.SubstituteNameLength;
+    if (start > size - header || bytes > size - header - start || !bytes || (start | bytes) % sizeof(WCHAR))
+        return STATUS_IO_REPARSE_DATA_INVALID;
+    if (!FlagOn(data->SymbolicLinkReparseBuffer.Flags, SYMLINK_FLAG_RELATIVE)) return STATUS_NOT_SUPPORTED;
+    if (f->Gone) return STATUS_FILE_DELETED;
+    if (f->DeletePending) return STATUS_DELETE_PENDING;
+    if (!c->ParentIno || f->Node.ino == v->Fs.root.ino) return STATUS_ACCESS_DENIED;
+    if (f->ActiveOpens > 1) return STATUS_SHARING_VIOLATION; /* It becomes something else for all of them. */
+
+    UCHAR raw[F2_NAME_MAX];
+    UNICODE_STRING name = LastPart(&c->Name);
+    ULONG length = F2EncodeName(&name, raw);
+    if (!length) return STATUS_OBJECT_NAME_INVALID;
+    PUCHAR target = ExAllocatePool2(POOL_FLAG_PAGED, F2_SYMLINK_MAX, F2_TAG);
+    if (!target) return STATUS_INSUFFICIENT_RESOURCES;
+    ULONG used = EncodeTarget(data->SymbolicLinkReparseBuffer.PathBuffer + start / sizeof(WCHAR),
+                              bytes / sizeof(WCHAR), target);
+    NTSTATUS status = used ? Begin(v) : STATUS_OBJECT_NAME_INVALID;
+    if (NT_SUCCESS(status)) {
+        F2_TIME now = Now();
+        ULONG tries = 0;
+        int code;
+        do code = f2_make_symlink(v->Writer, c->ParentIno, raw, length, target, used, &now);
+        while (Reclaim(v, code, &tries));
+        status = End(v, code);
+        if (v->Writer) {
+            Refresh(v, f);
+            Refresh(v, F2FindStream(v, c->ParentIno));
+        }
+        if (NT_SUCCESS(status)) Report(v, &c->Name, FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_ACTION_MODIFIED);
+        status = Finish(v, sp->FileObject, status);
+    }
+    ExFreePoolWithTag(target, F2_TAG);
     return status;
 }
 

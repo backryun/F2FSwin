@@ -26,7 +26,12 @@ public static class Writes {
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern bool FlushFileBuffers(SafeFileHandle handle);
     [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern bool GetDiskFreeSpaceW(string root, out uint sectors, out uint bytes, out uint free, out uint total);
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
     static extern bool CreateHardLinkW(string name, string file, IntPtr security);
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    [return: MarshalAs(UnmanagedType.I1)]
+    static extern bool CreateSymbolicLinkW(string name, string target, uint flags);
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern bool GetFileInformationByHandle(SafeFileHandle handle, [Out] uint[] information);
     [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
@@ -73,6 +78,9 @@ public static class Writes {
     // Everything below a folder: kind, size, time, hash.
     static void Link(string file, string name) {
         if (!CreateHardLinkW(name, file, IntPtr.Zero)) throw new Win32Exception();
+    }
+    static void Point(string name, string target, bool folder) {
+        if (!CreateSymbolicLinkW(name, target, folder ? 1u : 0u)) throw new Win32Exception();
     }
     static uint Links(string path) {
         uint[] information = new uint[13];
@@ -129,6 +137,7 @@ public static class Writes {
         Names(t);
         Deleting(t);
         Linking(t);
+        Pointing(t);
         Status(t);
         Sharing(t);
         Mapping(t);
@@ -328,6 +337,85 @@ public static class Writes {
         Link(t + "link a", t + "link b");
         Link(t + "link a", t + "link c");
         File.Delete(t + "link a");
+        Done();
+    }
+
+    static void Pointing(string t) {
+        Begin("symbolic links");
+        string top = t + "pointing\\";
+        Directory.CreateDirectory(top + "sub\\deep");
+        byte[] data = Data(9, 200000), small = Data(10, 77);
+        File.WriteAllBytes(top + "file", data);
+        File.WriteAllBytes(top + "sub\\small", small);
+        Point(top + "same folder", "file", false);
+        Point(top + "sub\\deep\\up", "..\\..\\file", false);
+        Point(top + "down", "sub/small", false);
+        Point(top + "from the root", top.Substring(2) + "file", false);
+        Point(top + "again", "same folder", false);
+        Point(top + "folder", "sub", true);
+        Point(top + "sub\\back", "..", true);
+        string longest = string.Join("\\", Enumerable.Repeat(".", 1900).ToArray()) + "\\file";
+        Point(top + "long", longest, false);
+        Same(top + "same folder", data);
+        Same(top + "sub\\deep\\up", data);
+        Same(top + "down", small);
+        Same(top + "from the root", data);
+        Same(top + "again", data);
+        Same(top + "folder\\small", small);
+        Same(top + "folder\\back\\folder\\deep\\up", data);
+        Same(top + "long", data);
+        FileAttributes both = FileAttributes.ReparsePoint | FileAttributes.Directory;
+        Is((File.GetAttributes(top + "again") & both) == FileAttributes.ReparsePoint && (File.GetAttributes(top + "folder") & both) == both, "attributes");
+        // A change through a link reaches the file, and the link stays one.
+        File.WriteAllBytes(top + "same folder", small);
+        Same(top + "file", small);
+        Is((File.GetAttributes(top + "same folder") & both) == FileAttributes.ReparsePoint, "still a link");
+        File.WriteAllText(top + "folder\\new", "text");
+        Is(File.ReadAllText(top + "sub\\new") == "text", "a new file through a link");
+        Move(top + "folder\\new", top + "folder\\deep\\newer", false);
+        Link(top + "folder\\deep\\newer", top + "folder\\twin");
+        Is(File.ReadAllText(top + "sub\\deep\\newer") == "text" && File.ReadAllText(top + "sub\\twin") == "text", "moved and linked through a link");
+        File.Delete(top + "folder\\deep\\newer");
+        Directory.CreateDirectory(top + "folder\\made");
+        Directory.Delete(top + "sub\\made");
+        Is(!File.Exists(top + "sub\\deep\\newer"), "deleted through a link");
+        // Moving a file over a link replaces the link.
+        Point(top + "sub\\old", "small", false);
+        Move(top + "sub\\twin", top + "sub\\old", true);
+        Is(File.ReadAllText(top + "sub\\old") == "text" && (File.GetAttributes(top + "sub\\old") & both) == 0, "a replaced link");
+        Same(top + "sub\\small", small);
+        // Linux has no drives, and a link does not replace anything.
+        Is(Fails(() => Point(top + "drive", top + "file", false)) == 50 && !File.Exists(top + "drive"), "a target with a drive");
+        Is(Fails(() => Point(top + "file", "sub", false)) == 183, "a taken name");
+        Is(Fails(() => Point(top + "bad", "a|b", false)) == 123, "a bad target");
+        Is(Directory.GetFileSystemEntries(top).Length == 8, "left over: " + string.Join(", ", Directory.GetFileSystemEntries(top)));
+        // Without a target, or in a circle.
+        Point(top + "later", "not yet", false);
+        Is(!File.Exists(top + "later") || Fails(() => File.ReadAllBytes(top + "later")) != 0, "no target");
+        File.WriteAllBytes(top + "not yet", small);
+        Same(top + "later", small);
+        Point(top + "nowhere", "missing folder", true);
+        Directory.Delete(top + "nowhere");
+        Point(top + "round", "circle", false);
+        Point(top + "circle", "round", false);
+        Is(Fails(() => File.ReadAllBytes(top + "circle")) != 0, "a circle");
+        // Moving and deleting a link leaves the target alone.
+        Move(top + "again", top + "sub\\moved", false);
+        Is(Fails(() => File.ReadAllBytes(top + "sub\\moved")) == 2, "a moved link looks somewhere else");
+        File.Delete(top + "sub\\moved");
+        Directory.Delete(top + "folder");
+        Directory.Delete(top + "sub\\back");
+        File.Delete(top + "same folder");
+        File.Delete(top + "circle");
+        Same(top + "file", small);
+        Same(top + "sub\\small", small);
+        Is(Process.Start(new ProcessStartInfo("cmd.exe", "/c mklink \"" + top + "cmd\" file >nul && mklink /d \"" + top + "cmd folder\" sub >nul") { UseShellExecute = false }).WaitForExit(10000), "mklink");
+        Same(top + "cmd", small);
+        Same(top + "cmd folder\\small", small);
+        // The target of the folder link goes first.
+        Point(top + "z folder", "sub", true);
+        Is(Process.Start(new ProcessStartInfo("cmd.exe", "/c rd /s /q \"" + top.TrimEnd('\\') + "\"") { UseShellExecute = false }).WaitForExit(10000), "rd");
+        Is(!Directory.Exists(top), "everything gone");
         Done();
     }
 
@@ -719,10 +807,12 @@ public static class Writes {
         Is(n > 300 && n < 5000, "files until full: " + n);
         for (int i = 0; i <= n; ++i) if (i % 3 != 0 || i == n) File.Delete(folder + i);
         using (SafeFileHandle volume = CreateFileW("\\\\.\\" + root.TrimEnd('\\'), 0x40000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero)) FlushFileBuffers(volume);
-        // Each of these files is one node. Volumes of this size have 4 KiB blocks.
+        // Each of these files is one node.
+        uint sectors, bytes, unused, total;
+        Is(GetDiskFreeSpaceW(root, out sectors, out bytes, out unused, out total), "block size");
         long free = drive.AvailableFreeSpace;
         Is(free > (long)n * 30000, "only " + free + " free after deleting files");
-        int small = (int)(free / 4 / 4096);
+        int small = (int)(free / 4 / (sectors * bytes));
         for (int i = 0; i < small; ++i) File.WriteAllBytes(folder + "small" + i, Data(i, 100));
         byte[] large = Data(5, (int)(drive.AvailableFreeSpace / 2));
         File.WriteAllBytes(folder + "large", large);

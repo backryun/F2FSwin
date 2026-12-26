@@ -72,6 +72,10 @@ int f2_create(F2_WRITER *w, uint32_t parent, const uint8_t *name, uint32_t lengt
               const F2_OWNER *owner, const F2_TIME *now, uint32_t *ino);
 /* Give a file or a symbolic link one more name. */
 int f2_link(F2_WRITER *w, uint32_t ino, uint32_t parent, const uint8_t *name, uint32_t length, const F2_TIME *now);
+/* Turn an empty file or directory, as f2_create makes it, into a symbolic
+ * link. The target is UTF-8 text with slashes, up to F2_SYMLINK_MAX bytes. */
+int f2_make_symlink(F2_WRITER *w, uint32_t parent, const uint8_t *name, uint32_t length,
+                    const uint8_t *target, uint32_t bytes, const F2_TIME *now);
 /* Remove a name. The last one takes the file along, so nobody may have it
  * open. A directory must be empty. */
 int f2_remove(F2_WRITER *w, uint32_t parent, const uint8_t *name, uint32_t length, const F2_TIME *now);

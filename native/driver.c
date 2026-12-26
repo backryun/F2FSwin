@@ -628,6 +628,7 @@ static NTSTATUS FileSystemControl(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCA
     }
     if (code == FSCTL_GET_REPARSE_POINT)
         return F2GetReparse(c, irp->AssociatedIrp.SystemBuffer, size, written);
+    if (code == FSCTL_SET_REPARSE_POINT) return F2SetReparse(v, c, irp, sp);
     if (code == FSCTL_SET_SPARSE && c && !c->Volume && c->Fcb->Node.kind == F2_FILE)
         return v->Writable ? STATUS_SUCCESS : STATUS_MEDIA_WRITE_PROTECTED; /* Every file can have holes. */
     if (code == FSCTL_GET_COMPRESSION) {

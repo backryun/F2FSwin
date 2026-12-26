@@ -1590,6 +1590,84 @@ static int link_name(F2_WRITER *w, uint32_t ino, uint32_t parent, const uint8_t 
     return F2_OK;
 }
 
+/* What an empty directory leaves behind looks like a new file afterwards. */
+static void clear_directory(F2_WRITER *w, const F2_NODE *node, uint8_t *p)
+{
+    F2_VOLUME *v = w->v;
+    F2_DIRTY *known = find_dirty(w, node->ino);
+    uint32_t start = INODE_ADDR_START + (p[3] & INODE_FLAG_EXTRA ? le16(p + INODE_ADDR_START) : 0);
+    uint8_t *footer = p + NODE_FOOTER(v);
+    memset(p + start, 0, INODE_NIDS(v) - 4 * node->xattr_words - start);
+    memset(p + 392, 0, 4); /* How files in it would have been compressed. */
+    p[3] = (uint8_t)((p[3] & ~INODE_INLINE_NAMES) | INODE_INLINE_DATA);
+    put32(p + 12, 1);
+    put64(p + 16, 0);
+    put32(p + 72, 0);
+    put32(p + 80, le32(p + 80) & ~(INODE_INDEX | INODE_DIRECTORY_ONLY | INODE_COMPRESS));
+    put32(footer + 8, le32(footer + 8) | FOOTER_COLD);
+    --w->pending[known->log];
+    known->log = node_log(v, p);
+    ++w->pending[known->log];
+}
+
+/* Windows first makes an empty file or directory and then says what it is. */
+static int turn_into_link(F2_WRITER *w, uint32_t parent, const uint8_t *text, uint32_t length,
+                          const uint8_t *target, uint32_t bytes, const F2_TIME *now)
+{
+    static const uint16_t step[LOGS] = {
+        [HOT_DATA] = 4, [WARM_DATA] = 1, [HOT_NODE_LOG] = 6, [WARM_NODE_LOG] = 4, [COLD_NODE_LOG] = 4
+    };
+    F2_VOLUME *v = w->v;
+    F2_NODE dir = {0}, node = {0};
+    F2_NAME name;
+    F2_SPOT found = {0}, room;
+    const uint8_t *look = NULL;
+    uint8_t *folder = NULL, *inode = NULL;
+    if ((v->features & FEATURE_QUOTA) || !bytes || bytes > F2_SYMLINK_MAX) return F2_UNSUPPORTED;
+    for (uint32_t i = 0; i < bytes; ++i)
+        if (!target[i]) return F2_UNSUPPORTED;
+    int status = look_directory(w, parent, &dir, &look);
+    if (status == F2_OK) status = set_name(v, &dir, text, length, &name);
+    if (status == F2_OK) status = find_name(w, &dir, look, &name, 0, &found, &room);
+    if (status == F2_OK) status = look_inode(w, found.ino, &node, &look);
+    if (status != F2_OK) return status;
+    int directory = node.kind == F2_DIR;
+    if ((node.kind != F2_FILE && !directory) || node.unsupported || (le32(look + 80) & INODE_FIXED))
+        return F2_UNSUPPORTED;
+    if (directory) status = find_any_name(w, &node, look);
+    if (status != (directory ? F2_END : F2_OK)) return status == F2_OK ? F2_NOT_EMPTY : status;
+    if (!node.inline_data || node.xattr_nid || (!directory && node.size) || node.links != (directory ? 2u : 1u))
+        return F2_NOT_EMPTY;
+    if (w->blocks + 8 > le64(w->pack + 8)) return F2_FULL;
+    status = check_room(w, step, w->keep);
+    if (status == F2_OK) status = change_inode(w, parent, &folder);
+    if (status == F2_OK) status = change_inode(w, found.ino, &inode);
+    if (status != F2_OK) return status;
+
+    if (directory) {
+        clear_directory(w, &node, inode);
+        add_links(folder, UINT32_MAX);
+    }
+    put16(inode, 0x81ffu); /* Contents go to files only. */
+    seal_inode(v, inode);
+    status = parse_inode(v, node.ino, node.block, inode, 0, &node);
+    if (status == F2_OK && bytes <= inline_capacity(&node)) {
+        memcpy(inode + node.data_start, target, bytes);
+        inode[3] |= INODE_DATA_EXIST;
+    } else if (status == F2_OK) {
+        status = leave_inode(w, &node, inode);
+        if (status == F2_OK) status = replace_page(w, &node, 0, 0, target, bytes);
+    }
+    if (status == F2_OK) status = redirect_name(w, &dir, folder, &found, node.ino, F2_DENTRY_SYMLINK, NULL);
+    if (status != F2_OK) return status == F2_FULL ? F2_BAD : status;
+    put16(inode, 0xa1ffu);
+    finish_inode(v, inode, bytes, now);
+    touch(folder, 1, now);
+    touch(folder, 2, now);
+    seal_inode(v, folder);
+    return F2_OK;
+}
+
 /* The parser starts every path at its copy of the root directory. */
 static int refresh_root(F2_WRITER *w)
 {
@@ -1679,6 +1757,14 @@ int f2_link(F2_WRITER *w, uint32_t ino, uint32_t parent, const uint8_t *name, ui
     if (w->failed) return F2_IO;
     w->keep = w->reserved;
     return finish_request(w, link_name(w, ino, parent, name, length, now));
+}
+
+int f2_make_symlink(F2_WRITER *w, uint32_t parent, const uint8_t *name, uint32_t length,
+                    const uint8_t *target, uint32_t bytes, const F2_TIME *now)
+{
+    if (w->failed) return F2_IO;
+    w->keep = w->reserved;
+    return finish_request(w, turn_into_link(w, parent, name, length, target, bytes, now));
 }
 
 int f2_rename(F2_WRITER *w, uint32_t old_parent, const uint8_t *old_name, uint32_t old_length,
