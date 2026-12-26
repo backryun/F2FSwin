@@ -359,9 +359,12 @@ static BOOLEAN TryCachedRead(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION 
             if (ReadBooleanAcquire(&f->CacheDisabled)) __leave;
             if (initialize) {
                 CcInitializeCacheMap(file, &sizes, FALSE, &CacheCallbacks, f);
-                /* Cc detects sequential reads itself and skips read-ahead
-                 * on opens for random access. Nothing is ever written. */
-                CcSetAdditionalCacheAttributes(file, FALSE, TRUE);
+                /* Cc detects sequential reads itself and skips read-ahead on
+                 * opens for random access. There is never anything to write,
+                 * but do not turn that off with CcSetAdditionalCacheAttributes.
+                 * Cc would treat the cache map as one that was created that
+                 * way, and Windows crashes when a file of more than 2 MiB
+                 * grows. */
                 CcSetReadAheadGranularity(file, F2_READ_AHEAD);
             }
             copied = CcCopyRead(file, &at, length, TRUE, out->Data, &result);

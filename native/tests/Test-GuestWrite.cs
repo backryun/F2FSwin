@@ -144,6 +144,7 @@ public static class Writes {
         Program(t);
         Watching(t);
         Waiting(t);
+        Growing(t);
         Cached(work + "\\", "cached reads of a changing file, on NTFS");
         Cached(t, "cached reads of a changing file");
         Versions(t);
@@ -625,6 +626,29 @@ public static class Writes {
         if (error != null) throw error;
         for (int k = 0; k < 2; ++k) Same(paths[k], data[k]);
         foreach (string path in Directory.GetFiles(top, "new *")) File.Delete(path);
+        Done();
+    }
+
+    // Windows keeps its own tables for each cached file and extends them when
+    // the file grows. What they look like depends on the size at the start.
+    static void Growing(string t) {
+        Begin("growing files that are in the cache");
+        foreach (int start in new[] {200000, 1500000, 2200000, 9000000}) {
+            string path = t + "grow" + start;
+            byte[] data = Data(start, start + 4000000), back = new byte[4096];
+            using (FileStream f = new FileStream(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.ReadWrite, 1)) f.Write(data, 0, start);
+            using (FileStream f = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite, 1)) {
+                Is(f.Read(back, 0, 4096) == 4096, "first read");
+                for (int size = start; size < data.Length; size += 500000) {
+                    f.Position = size;
+                    f.Write(data, size, 500000);
+                    f.Position = size - 2000;
+                    Is(f.Read(back, 0, 4096) == 4096 && back.SequenceEqual(data.Skip(size - 2000).Take(4096)), "after growing from " + size);
+                }
+            }
+            Same(path, data);
+            File.Delete(path);
+        }
         Done();
     }
 

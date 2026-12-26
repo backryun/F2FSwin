@@ -995,7 +995,7 @@ that fails on a compressed or fs-verity file, the driver repeats only the
 request itself without the cache. Damage elsewhere does not fail a read.
 
 Unbuffered I/O, larger requests and mounts with replay or orphan records
-bypass the cache. Write-behind is disabled. Small uncached requests,
+bypass the cache. Small uncached requests,
 inline data and all decoding and verification still use the locked
 parser. It also handles requests when all private readers are busy or
 unavailable.
