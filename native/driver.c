@@ -256,6 +256,18 @@ static BOOLEAN CanReadFast(const volatile F2_VCB *v, const volatile F2_CCB *c)
     return !f->CacheDisabled && !f->CacheStarting && CanRead(v, c);
 }
 
+/* A failed write first disables the cache and then puts back the old sizes,
+ * without the lock of the stream. Read them before looking at CacheDisabled,
+ * so that nobody copies past the end of the cache map. */
+static CC_FILE_SIZES CacheSizes(const F2_FCB *f)
+{
+    CC_FILE_SIZES sizes;
+    sizes.AllocationSize.QuadPart = ReadAcquire64(&f->Header.AllocationSize.QuadPart);
+    sizes.FileSize.QuadPart = ReadAcquire64(&f->Header.FileSize.QuadPart);
+    sizes.ValidDataLength = sizes.FileSize;
+    return sizes;
+}
+
 /* Copy data that is already resident. Everything else takes the IRP path,
  * which can be cancelled while it waits and reports errors and end of file.
  * CLEANUP waits for CachedReads before it releases the cache map. */
@@ -269,14 +281,20 @@ static BOOLEAN FastRead(PFILE_OBJECT file, PLARGE_INTEGER offset, ULONG length, 
     F2_CCB *c = file->FsContext2;
     if (device == Control || !c || !file->PrivateCacheMap || !FlagOn(file->Flags, FO_CACHE_SUPPORTED) ||
         KeGetCurrentIrql() != PASSIVE_LEVEL || IoGetTopLevelIrp() ||
-        !length || length > F2_CACHE_READ_LIMIT ||
-        offset->QuadPart < 0 || (ULONGLONG)offset->QuadPart >= c->Fcb->Node.size) return FALSE;
+        !length || length > F2_CACHE_READ_LIMIT || offset->QuadPart < 0) return FALSE;
     const F2_VCB *v = device->DeviceExtension;
-    ULONG bytes = (ULONG)min(length, c->Fcb->Node.size - (uint64_t)offset->QuadPart);
+    F2_FCB *f = c->Fcb;
+    ULONG bytes = 0;
     BOOLEAN copied = FALSE;
     FsRtlEnterFileSystem();
+    if (v->Writable && !ExAcquireResourceSharedLite(&f->Resource, FALSE)) {
+        FsRtlExitFileSystem();
+        return FALSE;
+    }
     if (ExAcquireRundownProtection(&c->CachedReads)) {
-        if (CanReadFast(v, c)) {
+        LONGLONG size = CacheSizes(f).FileSize.QuadPart;
+        if (offset->QuadPart < size) bytes = (ULONG)min(length, size - offset->QuadPart);
+        if (bytes && CanReadFast(v, c)) {
             IoSetTopLevelIrp((PIRP)FSRTL_FAST_IO_TOP_LEVEL_IRP);
             __try {
                 copied = CcCopyRead(file, offset, bytes, FALSE, buffer, iosb);
@@ -289,6 +307,7 @@ static BOOLEAN FastRead(PFILE_OBJECT file, PLARGE_INTEGER offset, ULONG length, 
         }
         ExReleaseRundownProtection(&c->CachedReads);
     }
+    if (v->Writable) ExReleaseResourceLite(&f->Resource);
     FsRtlExitFileSystem();
     if (copied && FlagOn(file->Flags, FO_SYNCHRONOUS_IO))
         file->CurrentByteOffset.QuadPart = offset->QuadPart + bytes;
@@ -306,7 +325,10 @@ static CACHE_MANAGER_CALLBACKS CacheCallbacks = {
 
 /* Cc can issue a paging IRP on this very stream. Never enter it with
  * Gate held or use the lower-read pin, which verification drains under
- * Gate. CLEANUP waits for the handle pin only after dropping Gate. */
+ * Gate. CLEANUP waits for the handle pin only after dropping Gate. The
+ * cache never holds anything that the disk still has to get. A write drops
+ * the pages that it changes, and the lock of the stream keeps others from
+ * reading them in again before it is done. */
 static BOOLEAN TryCachedRead(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp,
                              LONGLONG offset, OUTPUT *out, uint32_t *done, NTSTATUS *status)
 {
@@ -323,14 +345,19 @@ static BOOLEAN TryCachedRead(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION 
     if (initialize) f->CacheStarting = TRUE;
     LARGE_INTEGER at;
     at.QuadPart = offset;
-    ULONG length = (ULONG)min(out->Length, f->Node.size - (uint64_t)offset);
+    ULONG length = 0;
     IO_STATUS_BLOCK result = {0};
     BOOLEAN copied = FALSE;
     ExReleaseResourceLite(&v->Gate);
+    if (v->Writable) ExAcquireResourceSharedLite(&f->Resource, TRUE);
     __try {
         __try {
+            /* The size may have changed since Gate was released. */
+            CC_FILE_SIZES sizes = CacheSizes(f);
+            if (offset >= sizes.FileSize.QuadPart) ExRaiseStatus(STATUS_END_OF_FILE);
+            length = (ULONG)min(out->Length, sizes.FileSize.QuadPart - offset);
+            if (ReadBooleanAcquire(&f->CacheDisabled)) __leave;
             if (initialize) {
-                CC_FILE_SIZES sizes = {f->Header.AllocationSize, f->Header.FileSize, f->Header.ValidDataLength};
                 CcInitializeCacheMap(file, &sizes, FALSE, &CacheCallbacks, f);
                 /* Cc detects sequential reads itself and skips read-ahead
                  * on opens for random access. Nothing is ever written. */
@@ -343,6 +370,7 @@ static BOOLEAN TryCachedRead(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION 
             result.Status = GetExceptionCode();
         }
     } __finally {
+        if (v->Writable) ExReleaseResourceLite(&f->Resource);
         F2AcquireGate(v);
         if (initialize) f->CacheStarting = FALSE;
         ExReleaseRundownProtection(&c->CachedReads);
@@ -912,13 +940,15 @@ static NTSTATUS DispatchVolume(PDEVICE_OBJECT device, PIRP irp, PIO_STACK_LOCATI
         }
         /* A paging request may already hold a stream that this would lock. */
         if (sp->MajorFunction != IRP_MJ_CLEANUP && sp->MajorFunction != IRP_MJ_CLOSE &&
-            KeGetCurrentIrql() == PASSIVE_LEVEL && IoGetTopLevelIrp() == irp) F2PurgeDetached(v);
+            KeGetCurrentIrql() == PASSIVE_LEVEL && IoGetTopLevelIrp() == irp) F2PurgeLate(v);
         if (v->Dismounted && !v->Retiring && !v->FileObjects) F2ScheduleRetirement(v);
         ExReleaseResourceLite(&v->Gate);
         F2FreeClosed(&closed);
         if (cleanup) {
             ExWaitForRundownProtectionRelease(&cleanup->CachedReads);
+            if (v->Writable) ExAcquireResourceExclusiveLite(&cleanup->Fcb->Resource, TRUE);
             (void)CcUninitializeCacheMap(sp->FileObject, NULL, NULL);
+            if (v->Writable) ExReleaseResourceLite(&cleanup->Fcb->Resource);
         }
         /* Ask MM to discard sections that nobody needs again, or mark them
          * for deletion after the final mapping goes away. An in-use view stays

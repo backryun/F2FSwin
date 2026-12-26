@@ -120,12 +120,13 @@ VOID F2DropKeptStreams(F2_VCB *v)
 /* The pages of a closed file stay in memory, and with them its file object.
  * Gate protects the list and pins. Calling Cc or MM can synchronously
  * reenter CLOSE, so retain only this stream and resume at its live link. */
-static VOID PurgeStreams(F2_VCB *v, BOOLEAN detached)
+static VOID PurgeStreams(F2_VCB *v, BOOLEAN late)
 {
     PLIST_ENTRY link = v->Files.Flink;
-    while (link != &v->Files && (detached || (!v->Dismounted && !v->Removing))) {
+    while (link != &v->Files && (late || (!v->Dismounted && !v->Removing))) {
         F2_FCB *f = CONTAINING_RECORD(link, F2_FCB, Link);
-        if (!f->References || f->ActiveOpens || f->Node.kind != F2_FILE) {
+        BOOLEAN open = f->ActiveOpens != 0;
+        if (!f->References || (open && (!late || v->Dismounted)) || f->Node.kind != F2_FILE) {
             link = link->Flink;
             continue;
         }
@@ -137,7 +138,7 @@ static VOID PurgeStreams(F2_VCB *v, BOOLEAN detached)
                 /* Query only. A live user mapping prevents the purge. */
                 if (MmCanFileBeTruncated(&f->Sections, NULL)) {
                     (void)CcPurgeCacheSection(&f->Sections, NULL, 0, FALSE);
-                    (void)MmForceSectionClosed(&f->Sections, TRUE);
+                    if (!open) (void)MmForceSectionClosed(&f->Sections, TRUE);
                 }
             } __finally {
                 ExReleaseResourceLite(&f->Resource);
@@ -174,12 +175,13 @@ VOID F2PurgeIdleStreams(F2_VCB *v, ULONG allowedOpens)
     v->Purging = FALSE;
 }
 
-/* The disk is gone or belongs to somebody else now. Without this, closed
- * files would keep the old volume alive until Windows needs their memory. */
-VOID F2PurgeDetached(F2_VCB *v)
+/* The disk is gone or belongs to somebody else now, and closed files would
+ * keep the old volume alive until Windows needs their memory. Or a write
+ * failed, and the pages show changes that no longer exist. */
+VOID F2PurgeLate(F2_VCB *v)
 {
-    if (!v->PurgeDetached || v->Purging || v->CacheCleanups) return;
-    v->PurgeDetached = FALSE;
+    if (!v->PurgeLate || v->Purging || v->CacheCleanups) return;
+    v->PurgeLate = FALSE;
     v->Purging = TRUE;
     PurgeStreams(v, TRUE);
     v->Purging = FALSE;
@@ -263,11 +265,13 @@ PSECTION_OBJECT_POINTERS F2ReleaseFile(F2_VCB *v, PFILE_OBJECT file, PEPROCESS p
         --f->ActiveOpens;
         F2Trace(v, L"cleanup", c, 0);
         SetFlag(file->Flags, FO_CLEANUP_COMPLETE);
-        /* The next open on a read-only volume finds the pages in memory. If
-         * there cannot be one, the caller lets go of them. Only the pending
-         * CLEANUP can keep this open alive for an out-of-gate MM call. Never
-         * pass a pointer out on final CLOSE. */
-        BOOLEAN keep = !v->Writable && !f->CacheDisabled && !v->Dismounted && !v->DismountPending && !v->Removing;
+        /* The next open finds the pages in memory. If there cannot be one,
+         * the caller lets go of them. On a writable volume, a program must
+         * not keep its file busy after it ended. Only the pending CLEANUP
+         * can keep this open alive for an out-of-gate MM call. Never pass a
+         * pointer out on final CLOSE. */
+        BOOLEAN keep = !f->CacheDisabled && !v->Dismounted && !v->DismountPending && !v->Removing &&
+            (!v->Writable || (!f->Sections.ImageSectionObject && !f->DeletePending && !c->DeleteOnClose && !f->Gone));
         if (!closed && !keep && !c->Volume && f->Node.kind == F2_FILE && !f->ActiveOpens &&
             (f->Sections.DataSectionObject || f->Sections.ImageSectionObject))
             return &f->Sections;
@@ -300,14 +304,17 @@ NTSTATUS F2FlushImage(F2_VCB *v, F2_FCB *f, BOOLEAN deleting)
     if (!f->Sections.ImageSectionObject && !(deleting && f->Sections.DataSectionObject)) return STATUS_SUCCESS;
     if (!IsListEmpty(&f->Kept)) TakeKept(v, f);
     ++f->References;
+    BOOLEAN closed = deleting && !f->ActiveOpens && !f->CacheDisabled;
     ExReleaseResourceLite(&v->Gate);
     BOOLEAN unused = MmFlushImageSection(&f->Sections, deleting ? MmFlushForDelete : MmFlushForWrite);
+    /* Nobody needs the pages of this file again. */
+    if (unused && closed) (void)MmForceSectionClosed(&f->Sections, TRUE);
     F2AcquireGate(v);
     F2_FCB *rest = ReleaseStream(v, f);
     if (rest) {
         BOOLEAN same = rest == f;
         DestroyFcb(rest);
-        if (same) return STATUS_VOLUME_DISMOUNTED;
+        if (same) return v->Purging ? STATUS_ACCESS_DENIED : STATUS_VOLUME_DISMOUNTED;
     }
     if (v->Dismounted || v->DismountPending || v->Removing) return STATUS_VOLUME_DISMOUNTED;
     if (v->LockOwner || v->Purging) return STATUS_ACCESS_DENIED;
@@ -428,7 +435,7 @@ NTSTATUS F2Open(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp, PULONG_PTR result)
      * Verification makes direct reads more expensive. */
     uint64_t smallest = node.verity ? 64u * 1024u : 128u * 1024u;
     if (node.kind == F2_FILE && !node.inline_data && !node.unsupported && node.size >= smallest &&
-        !v->Fs.recovery.count && !v->Fs.recovery.orphan_count && !v->Writable &&
+        !v->Fs.recovery.count && !v->Fs.recovery.orphan_count &&
         !FlagOn(opt, FILE_NO_INTERMEDIATE_BUFFERING))
         SetFlag(file->Flags, FO_CACHE_SUPPORTED);
     if (c->Volume) SetFlag(file->Flags, FO_VOLUME_OPEN);

@@ -23,7 +23,7 @@ typedef struct _F2_FCB {
     FSRTL_ADVANCED_FCB_HEADER Header;
     FAST_MUTEX Mutex;
     SECTION_OBJECT_POINTERS Sections;
-    ERESOURCE Resource;
+    ERESOURCE Resource; /* On a writable volume, contents and size only change while it is held exclusively. */
     ERESOURCE Paging;
     LIST_ENTRY Link;
     LIST_ENTRY Kept; /* Empty while a file object uses the stream. */
@@ -32,7 +32,7 @@ typedef struct _F2_FCB {
     PFILE_LOCK Locks; /* Allocated on the first byte-range lock, shared by inode. */
     ULONG References;
     ULONG ActiveOpens;
-    BOOLEAN CacheDisabled; /* Do not reuse cached bytes across media verification. */
+    BOOLEAN CacheDisabled; /* Do not reuse cached bytes across media verification or a failed write. */
     BOOLEAN CacheStarting;
     BOOLEAN RangeLocked; /* A byte-range lock may be held. Changes under Gate. */
     BOOLEAN DeletePending; /* The name below goes with the last handle. */
@@ -111,7 +111,7 @@ typedef struct _F2_VCB {
     ULONG NextOpenId;
     BOOLEAN DismountPending; /* logical dismount while the owner still holds VPB_LOCKED */
     BOOLEAN Purging;
-    BOOLEAN PurgeDetached; /* Closed files were left at the detach. */
+    BOOLEAN PurgeLate; /* Pages in memory belong to a disk or to changes that are gone. */
     volatile LONG CacheCleanups; /* Can drop to zero without Gate. */
     BOOLEAN Dismounted;
     BOOLEAN Removing;
@@ -295,7 +295,7 @@ NTSTATUS F2SetInformation(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp)
 VOID F2FinishDelete(F2_VCB *v, F2_CCB *c);
 VOID F2DropKeptStreams(F2_VCB *v);
 VOID F2PurgeIdleStreams(F2_VCB *v, ULONG allowedOpens);
-VOID F2PurgeDetached(F2_VCB *v); /* At PASSIVE_LEVEL, in a request that Windows did not start inside another. */
+VOID F2PurgeLate(F2_VCB *v); /* At PASSIVE_LEVEL, in a request that Windows did not start inside another. */
 VOID F2Unlock(F2_VCB *v);
 /* The caller supplies room for F2_NAME_MAX characters. Names that Windows
  * cannot use contain substitutes, which F2EncodeName turns back into the

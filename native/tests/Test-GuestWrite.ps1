@@ -71,5 +71,53 @@ $root = Get-Root $part[0]
 Add-Type -Path "$PSScriptRoot\Test-GuestWrite.cs" -ReferencedAssemblies System.Core
 $work = Join-Path $env:ProgramFiles "F2FSwinLab\write-$Number"
 $null = New-Item -ItemType Directory -Force -Path $work
-if ($Phase -eq 'Change') { [F2FSwinTests.Writes]::Change($root, $work) }
+
+# A closed file stays in memory, and a later change of it only costs the pages
+# that it touched.
+function Test-ClosedFile {
+    $disk = [string]$part[0].DiskNumber
+    $requests = {
+        $row = @(Get-CimInstance Win32_PerfRawData_PerfDisk_PhysicalDisk | Where-Object { ($_.Name -split ' ')[0] -eq $disk })
+        if ($row.Count -ne 1) { throw "No counters for disk $disk." }
+        [uint64]$row[0].DiskReadsPersec
+    }
+    $path = $root + 'closed.bin'
+    $data = New-Object byte[] 3000000
+    (New-Object Random 31).NextBytes($data)
+    [IO.File]::WriteAllBytes($path, $data)
+    foreach ($round in 0..3) {
+        if ($round -eq 2) {
+            $file = [IO.File]::Open($path, 'Open', 'ReadWrite', 'Read')
+            try {
+                $file.Position = 1000000
+                $file.Write($data, 0, 10000)
+                [Array]::Copy($data, 0, $data, 1000000, 10000)
+                $file.SetLength(2900000)
+                [Array]::Resize([ref]$data, 2900000)
+            } finally { $file.Dispose() }
+        }
+        Start-Sleep -Seconds 4
+        $before = & $requests
+        # Requests of more than 128 KiB go around the cache.
+        $now = New-Object byte[] $data.Length
+        $file = New-Object IO.FileStream $path, 'Open', 'Read', 'Read', 1
+        try {
+            for ($at = 0; $at -lt $now.Length; $at += $read) {
+                $read = $file.Read($now, $at, [Math]::Min(65536, $now.Length - $at))
+                if (!$read) { throw "Round $round ends at $at." }
+            }
+            if ($file.ReadByte() -ne -1) { throw "Round $round has a wrong size." }
+        } finally { $file.Dispose() }
+        $count = (& $requests) - $before
+        if (![Linq.Enumerable]::SequenceEqual([byte[]]$now, [byte[]]$data)) { throw "Wrong contents in round $round." }
+        # The first round fills the memory. The change leaves a few pages to read.
+        if ($round -and $count -gt 8) { throw "Round $round read the closed file from the disk again, $count requests." }
+    }
+    Remove-Item -LiteralPath $path
+    'PASS a closed file is read from memory, and a change of it is seen'
+}
+if ($Phase -eq 'Change') {
+    Test-ClosedFile
+    [F2FSwinTests.Writes]::Change($root, $work)
+}
 [F2FSwinTests.Writes]::Compare($root, $work)

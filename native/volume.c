@@ -946,7 +946,7 @@ VOID F2Detach(F2_VCB *v)
     if (v->Dismounted) return;
     v->DismountPending = FALSE;
     v->Dismounted = TRUE;
-    v->PurgeDetached = v->FileObjects != v->ActiveOpens;
+    v->PurgeLate = v->FileObjects != v->ActiveOpens;
     F2DrainReads(v);
     F2DetachWriter(v);
     F2DropKeptStreams(v);

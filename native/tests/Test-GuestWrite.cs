@@ -104,6 +104,9 @@ public static class Writes {
         Program(t);
         Watching(t);
         Waiting(t);
+        Cached(work + "\\", "cached reads of a changing file, on NTFS");
+        Cached(t, "cached reads of a changing file");
+        Versions(t);
         Space(root, t);
         Copies(t, work);
         Threads(t, work);
@@ -448,6 +451,131 @@ public static class Writes {
         if (error != null) throw error;
         for (int k = 0; k < 2; ++k) Same(paths[k], data[k]);
         foreach (string path in Directory.GetFiles(top, "new *")) File.Delete(path);
+        Done();
+    }
+
+    // Several handles read a file through the Windows cache, directly and
+    // mapped, while it changes in every way. A copy in memory says what is right.
+    static void Cached(string t, string name) {
+        Begin(name);
+        string path = t + "cached.bin";
+        Random r = new Random(11);
+        List<byte> model = new List<byte>(Data(21, 1500000));
+        File.WriteAllBytes(path, model.ToArray());
+        Func<FileStream> open = () => new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete, 1);
+        FileStream[] files = {open(), open(), open()};
+        try {
+            for (int i = 0; i < 5000; ++i) {
+                FileStream f = files[r.Next(3)];
+                int kind = r.Next(20);
+                if (kind < 7) {
+                    int length = r.Next(4) == 0 ? 1 + r.Next(9000) : r.Next(12) == 0 ? 1 + r.Next(300000) : 4096;
+                    int at = r.Next(5) == 0 ? model.Count + r.Next(3) * r.Next(9000) : r.Next(model.Count + 1);
+                    if (length == 4096 && r.Next(4) != 0) at &= ~4095;
+                    if (at + length > 2600000) continue;
+                    byte[] part = Data(i, length);
+                    f.Position = at;
+                    f.Write(part, 0, length);
+                    if (at > model.Count) model.AddRange(new byte[at - model.Count]);
+                    int over = Math.Min(length, model.Count - at);
+                    for (int j = 0; j < over; ++j) model[at + j] = part[j];
+                    model.AddRange(part.Skip(over));
+                } else if (kind == 7) {
+                    int size = r.Next(3) == 0 ? 200000 + r.Next(2300000) : Math.Max(200000, model.Count - r.Next(9000));
+                    f.SetLength(size);
+                    if (size < model.Count) model.RemoveRange(size, model.Count - size);
+                    else model.AddRange(new byte[size - model.Count]);
+                } else if (kind == 8 && r.Next(4) == 0) {
+                    int k = r.Next(3);
+                    files[k].Dispose();
+                    files[k] = open();
+                } else if (kind == 9 && r.Next(6) == 0) {
+                    f.Flush(true);
+                } else if (kind == 10 && r.Next(3) == 0) {
+                    using (MemoryMappedFile map = MemoryMappedFile.CreateFromFile(f, null, 0, MemoryMappedFileAccess.Read, HandleInheritability.None, true))
+                    using (MemoryMappedViewAccessor view = map.CreateViewAccessor(0, model.Count, MemoryMappedFileAccess.Read)) {
+                        int length = 1 + r.Next(100000), at = r.Next(model.Count - length);
+                        byte[] part = new byte[length];
+                        view.ReadArray(at, part, 0, length);
+                        for (int j = 0; j < length; ++j) Is(part[j] == model[at + j], "the view differs at " + (at + j) + " in step " + i);
+                    }
+                } else {
+                    int length = kind < 16 ? 4096 : kind < 18 ? 1 + r.Next(131072) : 1 + r.Next(700000);
+                    int at = r.Next(6) == 0 ? Math.Max(0, model.Count - r.Next(9000)) : r.Next(model.Count);
+                    byte[] part = new byte[length];
+                    f.Position = at;
+                    int count = f.Read(part, 0, length);
+                    Is(count == Math.Min(length, model.Count - at), "read " + count + " bytes at " + at + " of " + model.Count + " in step " + i);
+                    for (int j = 0; j < count; ++j) Is(part[j] == model[at + j], "differs at " + (at + j) + " in step " + i);
+                }
+            }
+        } finally { foreach (FileStream f in files) f.Dispose(); }
+        Same(path, model.ToArray());
+        File.Delete(path);
+        Done();
+    }
+
+    // Each page repeats one number, which grows with every write. A read that
+    // starts after a write has finished must not see an older number.
+    static void Versions(string t) {
+        Begin("no reader sees an older version");
+        const int Pages = 512, Page = 4096;
+        string path = t + "versions.bin";
+        File.WriteAllBytes(path, new byte[Pages * Page]);
+        int[] started = new int[Pages], finished = new int[Pages];
+        List<Exception> errors = new List<Exception>();
+        int writing = 2;
+        long reads = 0;
+        Func<FileAccess, FileStream> open = access => new FileStream(path, FileMode.Open, access, FileShare.ReadWrite, 1);
+        List<Thread> threads = new List<Thread>();
+        for (int n = 0; n < 6; ++n) {
+            int id = n;
+            threads.Add(new Thread(() => {
+                try {
+                    Random r = new Random(100 + id);
+                    byte[] buffer = new byte[100 * Page];
+                    if (id < 2) {
+                        using (FileStream f = open(FileAccess.ReadWrite))
+                        for (int i = 0; i < 4000; ++i) {
+                            int count = r.Next(8) == 0 ? 1 + r.Next(40) : 1, first = id * Pages / 2 + r.Next(r.Next(2) == 0 ? 8 : Pages / 2 - count);
+                            for (int p = 0; p < count; ++p) {
+                                int value = ++started[first + p];
+                                for (int j = 0; j < Page; j += 4) Buffer.BlockCopy(BitConverter.GetBytes(value), 0, buffer, p * Page + j, 4);
+                            }
+                            f.Position = (long)first * Page;
+                            f.Write(buffer, 0, count * Page);
+                            for (int p = 0; p < count; ++p) Volatile.Write(ref finished[first + p], started[first + p]);
+                        }
+                    } else {
+                        int[] least = new int[100];
+                        FileStream f = open(FileAccess.Read);
+                        try {
+                            for (int i = 0; Volatile.Read(ref writing) != 0; ++i) {
+                                int count = r.Next(10) == 0 ? 1 + r.Next(100) : r.Next(4) == 0 ? 16 : 1;
+                                int first = r.Next(2) * Pages / 2 + r.Next(r.Next(2) == 0 ? 8 : Pages / 2 - count);
+                                for (int p = 0; p < count; ++p) least[p] = Volatile.Read(ref finished[first + p]);
+                                f.Position = (long)first * Page;
+                                Is(f.Read(buffer, 0, count * Page) == count * Page, "short read");
+                                for (int p = 0; p < count; ++p) {
+                                    int value = BitConverter.ToInt32(buffer, p * Page);
+                                    if (value < least[p]) throw new Exception("page " + (first + p) + " shows version " + value + " after " + least[p]);
+                                    if (value > Volatile.Read(ref started[first + p])) throw new Exception("page " + (first + p) + " shows a wrong version " + value);
+                                    for (int j = 4; j < Page; j += 4) if (BitConverter.ToInt32(buffer, p * Page + j) != value) throw new Exception("page " + (first + p) + " is torn");
+                                }
+                                Interlocked.Increment(ref reads);
+                                if (i % 500 == 499) { f.Dispose(); f = open(FileAccess.Read); }
+                            }
+                        } finally { f.Dispose(); }
+                    }
+                } catch (Exception e) { lock (errors) errors.Add(e); }
+                finally { if (id < 2) Interlocked.Decrement(ref writing); }
+            }));
+        }
+        foreach (Thread thread in threads) thread.Start();
+        foreach (Thread thread in threads) thread.Join();
+        if (errors.Count != 0) throw new Exception(step + ": " + errors[0]);
+        Is(reads > 1000, "only " + reads + " reads");
+        File.Delete(path);
         Done();
     }
 

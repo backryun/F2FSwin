@@ -334,8 +334,6 @@ These limits remain:
 * Windows shows less free space than Linux. The driver keeps up to 30 MiB for
   its own logs, or 120 MiB with 16 KiB blocks, and does not count the gaps
   between nodes.
-* The [Windows file cache](#windows-file-cache) is off, so larger files are
-  read from the disk each time.
 
 All changes happen under the volume lock. The driver first waits for the
 [private readers](#parallel-reads), which work without that lock, and they
@@ -922,10 +920,10 @@ The file object stays referenced by the section until final close.
 
 ### Windows file cache
 
-On read-only volumes, buffered reads of up to 128 KiB at `PASSIVE_LEVEL` can
-use the Windows Cache Manager if the file is at least 128 KiB long, or 64 KiB
-with fs-verity. The cache then holds decompressed and verified data. For
-[smaller files](#small-files), setting it up takes longer than it saves.
+Buffered reads of up to 128 KiB at `PASSIVE_LEVEL` can use the Windows Cache
+Manager if the file is at least 128 KiB long, or 64 KiB with fs-verity. The
+cache then holds decompressed and verified data. For [smaller files](#small-files),
+setting it up takes longer than it saves.
 The driver checks byte-range locks before each read, including hits. It
 initializes the cache on demand and calls [CcCopyRead](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-cccopyread)
 without holding the volume lock. A cache miss can issue a paging read
@@ -944,8 +942,19 @@ Each of these files keeps about 2 KiB of nonpaged pool. The driver drops
 them when a program [locks the volume](#cancellation-and-dismount) and before
 the disk is removed, or right after that if it disappeared. The
 [idle test](tests/Test-GuestIdle.ps1) counts the disk requests of a file that
-was closed seconds before. On writable volumes, a program or mapped file
-leaves memory with its last handle.
+was closed seconds before. On writable volumes, a program leaves memory with
+its last handle, so that it can be replaced right after it ended.
+
+Writes do not go through this cache, and it never holds anything that the
+disk still has to get. A write takes the lock of the file, drops the pages
+that it changes and only then changes the file. Cached reads share that
+lock, so nobody can bring the old contents back in between. After a failed
+write the volume is back at its last checkpoint. The driver then drops all
+pages, and files that were in use before are read without the cache.
+
+When a file shrinks, Windows clears the rest of its last page and writes the
+page back. The driver accepts that request without doing anything, because
+the volume already has the same contents.
 
 The driver's `FastIoRead` routine copies data that is already resident.
 It needs neither an IRP nor the volume lock, so threads reading cached

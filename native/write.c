@@ -143,6 +143,7 @@ static VOID CommitWorker(PDEVICE_OBJECT device, PVOID context)
     F2AcquireGate(v);
     InterlockedExchange(&v->CommitQueued, 0);
     if (!v->Dismounted && !v->Removing) (void)F2Commit(v);
+    F2PurgeLate(v);
     ExReleaseResourceLite(&v->Gate);
     FsRtlExitFileSystem();
     ExReleaseRundownProtection(&v->Lifetime);
@@ -208,8 +209,14 @@ static VOID StopWriting(F2_VCB *v)
     F2DropBlocks(v); /* May hold blocks that never reached the disk. */
     (void)f2_writer_close(writer);
     DropViews(v);
-    for (PLIST_ENTRY link = v->Files.Flink; link != &v->Files; link = link->Flink)
-        Refresh(v, CONTAINING_RECORD(link, F2_FCB, Link));
+    /* The caller may have locked a stream, so the pages go later. Nobody
+     * reads them from here on. */
+    for (PLIST_ENTRY link = v->Files.Flink; link != &v->Files; link = link->Flink) {
+        F2_FCB *f = CONTAINING_RECORD(link, F2_FCB, Link);
+        WriteBooleanRelease(&f->CacheDisabled, TRUE);
+        Refresh(v, f);
+    }
+    v->PurgeLate = TRUE;
 }
 
 VOID F2DetachWriter(F2_VCB *v)
@@ -354,27 +361,52 @@ static NTSTATUS LockStream(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp
     return status;
 }
 
-/* No mapping can change a file here. One that only reads would still show
- * the old contents, so a mapped file keeps them. */
-static NTSTATUS DropMappedPages(F2_FCB *f)
+/* Drop the pages from the first changed byte on, or all after it without a
+ * length. No mapping can change a file here. One that only reads would
+ * still show the old contents, so a mapped file keeps them. */
+static NTSTATUS DropPages(F2_FCB *f, uint64_t offset, ULONG length)
 {
     if (f->Sections.ImageSectionObject && !MmFlushImageSection(&f->Sections, MmFlushForWrite))
         return STATUS_USER_MAPPED_FILE;
     if (!f->Sections.DataSectionObject) return STATUS_SUCCESS;
-    return MmCanFileBeTruncated(&f->Sections, NULL) && CcPurgeCacheSection(&f->Sections, NULL, 0, FALSE) ?
-        STATUS_SUCCESS : STATUS_USER_MAPPED_FILE;
+    LARGE_INTEGER start;
+    start.QuadPart = (LONGLONG)(offset & ~(uint64_t)(PAGE_SIZE - 1));
+    uint64_t bytes = length ? ROUND_TO_PAGES(offset - (uint64_t)start.QuadPart + length) : 0;
+    if (bytes > MAXULONG - PAGE_SIZE) bytes = 0;
+    /* Both also fail for a moment while Windows takes down a section that
+     * was closed. */
+    for (ULONG i = 0; i < 20; ++i) {
+        if (MmCanFileBeTruncated(&f->Sections, NULL) &&
+            CcPurgeCacheSection(&f->Sections, &start, (ULONG)bytes, FALSE)) return STATUS_SUCCESS;
+        LARGE_INTEGER delay;
+        delay.QuadPart = -50000; /* 5 ms */
+        KeDelayExecutionThread(KernelMode, FALSE, &delay);
+    }
+    return STATUS_USER_MAPPED_FILE;
 }
 
-/* Called with the stream locked. Mm can close another file object of this
- * driver, which needs Gate. The locked stream stays as it is meanwhile. */
-static NTSTATUS PrepareStream(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp)
+/* Called with the stream locked, before the change. Mm can close another
+ * file object of this driver, which needs Gate. The locked stream stays as
+ * it is meanwhile, and nobody can read the pages in again. */
+static NTSTATUS PrepareStream(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp, uint64_t offset, ULONG length)
 {
     F2_FCB *f = c->Fcb;
     if (!f->Sections.ImageSectionObject && !f->Sections.DataSectionObject) return STATUS_SUCCESS;
     ExReleaseResourceLite(&v->Gate);
-    NTSTATUS status = DropMappedPages(f);
+    NTSTATUS status = DropPages(f, offset, length);
     F2AcquireGate(v);
     return F2CheckRequest(v, c, irp, sp, status);
+}
+
+/* Called with the stream locked, after its size changed. */
+static VOID ResizeCache(F2_VCB *v, F2_FCB *f, PFILE_OBJECT file)
+{
+    if (!f->Sections.SharedCacheMap && !f->Sections.DataSectionObject) return;
+    CC_FILE_SIZES sizes = {f->Header.AllocationSize, f->Header.FileSize, f->Header.ValidDataLength};
+    ExReleaseResourceLite(&v->Gate);
+    NTSTATUS status = CcSetFileSizesEx(file, &sizes);
+    F2AcquireGate(v);
+    if (!NT_SUCCESS(status)) f->CacheDisabled = TRUE;
 }
 
 NTSTATUS F2WriteFile(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp, PVOID data, ULONG length,
@@ -382,7 +414,14 @@ NTSTATUS F2WriteFile(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp, PVOI
 {
     PFILE_OBJECT file = sp->FileObject;
     F2_FCB *f = c->Fcb;
-    if (!v->Writable || FlagOn(irp->Flags, IRP_PAGING_IO)) return STATUS_MEDIA_WRITE_PROTECTED;
+    if (!v->Writable) return STATUS_MEDIA_WRITE_PROTECTED;
+    if (FlagOn(irp->Flags, IRP_PAGING_IO)) {
+        /* When a file shrinks, Cc clears the rest of its last page and wants
+         * to write it. No program can change a page, see AcquireSection, so
+         * it holds nothing that the volume does not know. */
+        *written = length;
+        return STATUS_SUCCESS;
+    }
     if (c->Volume || f->Node.kind != F2_FILE) return STATUS_INVALID_DEVICE_REQUEST;
     if (!length) return STATUS_SUCCESS;
     NTSTATUS status = LockStream(v, c, irp, sp);
@@ -402,7 +441,7 @@ NTSTATUS F2WriteFile(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp, PVOI
             status = STATUS_FILE_LOCK_CONFLICT;
             __leave;
         }
-        status = PrepareStream(v, c, irp, sp);
+        status = PrepareStream(v, c, irp, sp, (uint64_t)at.QuadPart, length);
         if (NT_SUCCESS(status)) status = Begin(v);
         if (!NT_SUCCESS(status)) __leave;
         uint64_t before = f->Node.size;
@@ -417,6 +456,7 @@ NTSTATUS F2WriteFile(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp, PVOI
         } while (Reclaim(v, code, &tried));
         status = End(v, code);
         if (v->Writer) Refresh(v, f);
+        if (f->Node.size != before) ResizeCache(v, f, file);
         if (done) Report(v, &c->Name, FILE_NOTIFY_CHANGE_LAST_WRITE |
                          (f->Node.size != before ? FILE_NOTIFY_CHANGE_SIZE : 0), FILE_ACTION_MODIFIED);
         status = Finish(v, file, status);
@@ -438,7 +478,8 @@ static NTSTATUS Resize(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp, LO
     if (!NT_SUCCESS(status)) return status;
     __try {
         if ((uint64_t)size == f->Node.size || (shrinkOnly && (uint64_t)size > f->Node.size)) __leave;
-        status = PrepareStream(v, c, irp, sp);
+        uint64_t before = f->Node.size;
+        status = PrepareStream(v, c, irp, sp, min((uint64_t)size, before), 0);
         if (NT_SUCCESS(status)) status = Begin(v);
         if (!NT_SUCCESS(status)) __leave;
         F2_TIME now = Now();
@@ -448,6 +489,7 @@ static NTSTATUS Resize(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp, LO
         while (Reclaim(v, code, &tried));
         status = End(v, code);
         if (v->Writer) Refresh(v, f);
+        if (f->Node.size != before) ResizeCache(v, f, sp->FileObject);
         if (NT_SUCCESS(status))
             Report(v, &c->Name, FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_ACTION_MODIFIED);
         status = Finish(v, sp->FileObject, status);
