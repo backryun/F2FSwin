@@ -45,7 +45,8 @@ of that volume. Link targets use exact spelling outside `+F` directories.
 On writable volumes, `mklink` creates both kinds of links.
 
 Windows applications can read Linux `user.*` [extended attributes](native/README.md#extended-attributes)
-on files and directories. For example, `user.note` appears as `USER.NOTE`.
+on files and directories, and change them on writable volumes. For example,
+`user.note` appears as `USER.NOTE`.
 
 To inspect an inode, run [Get-F2FSwinStat.ps1](native/Get-F2FSwinStat.ps1)
 with [F2FSwinDrive.cs](native/F2FSwinDrive.cs) in the same folder.
