@@ -713,8 +713,9 @@ public static class Writes {
         Done();
     }
 
-    // Each page repeats one number, which grows with every write. A read that
-    // starts after a write has finished must not see an older number.
+    // Each page repeats one number, which grows with every write, and has its
+    // own number in front. A read that starts after a write has finished must
+    // not see an older number.
     static void Versions(string t) {
         Begin("no reader sees an older version");
         const int Pages = 512, Page = 4096;
@@ -738,7 +739,8 @@ public static class Writes {
                             int count = r.Next(8) == 0 ? 1 + r.Next(40) : 1, first = id * Pages / 2 + r.Next(r.Next(2) == 0 ? 8 : Pages / 2 - count);
                             for (int p = 0; p < count; ++p) {
                                 int value = ++started[first + p];
-                                for (int j = 0; j < Page; j += 4) Buffer.BlockCopy(BitConverter.GetBytes(value), 0, buffer, p * Page + j, 4);
+                                for (int j = 4; j < Page; j += 4) Buffer.BlockCopy(BitConverter.GetBytes(value), 0, buffer, p * Page + j, 4);
+                                Buffer.BlockCopy(BitConverter.GetBytes(first + p), 0, buffer, p * Page, 4);
                             }
                             f.Position = (long)first * Page;
                             f.Write(buffer, 0, count * Page);
@@ -755,10 +757,11 @@ public static class Writes {
                                 f.Position = (long)first * Page;
                                 Is(f.Read(buffer, 0, count * Page) == count * Page, "short read");
                                 for (int p = 0; p < count; ++p) {
-                                    int value = BitConverter.ToInt32(buffer, p * Page);
-                                    if (value < least[p]) throw new Exception("page " + (first + p) + " shows version " + value + " after " + least[p]);
+                                    int value = BitConverter.ToInt32(buffer, p * Page + 4), page = BitConverter.ToInt32(buffer, p * Page);
+                                    if (value != 0 && page != first + p) throw new Exception("page " + (first + p) + " shows page " + page + " in a read of " + count + " from " + first);
+                                    if (value < least[p]) throw new Exception("page " + (first + p) + " shows version " + value + " after " + least[p] + " in a read of " + count + " from " + first);
                                     if (value > Volatile.Read(ref started[first + p])) throw new Exception("page " + (first + p) + " shows a wrong version " + value);
-                                    for (int j = 4; j < Page; j += 4) if (BitConverter.ToInt32(buffer, p * Page + j) != value) throw new Exception("page " + (first + p) + " is torn");
+                                    for (int j = 8; j < Page; j += 4) if (BitConverter.ToInt32(buffer, p * Page + j) != value) throw new Exception("page " + (first + p) + " is torn");
                                 }
                                 Interlocked.Increment(ref reads);
                                 if (i % 500 == 499) { f.Dispose(); f = open(FileAccess.Read); }

@@ -38,6 +38,7 @@ typedef struct _F2_FCB {
     BOOLEAN DeletePending; /* The name below goes with the last handle. */
     BOOLEAN Gone; /* The inode does not exist any more. */
     BOOLEAN Changed; /* Used by F2Commit. */
+    ULONG PageReads; /* Requests that filled pages, counted under Gate. */
     UCHAR DeleteName[F2_NAME_MAX];
     ULONG DeleteBytes, DeleteParent;
     F2_NODE Node; /* Changes under Gate, and only on a writable volume. */

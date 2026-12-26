@@ -417,6 +417,17 @@ static VOID ResizeCache(F2_VCB *v, F2_FCB *f, PFILE_OBJECT file)
     if (!NT_SUCCESS(status)) f->CacheDisabled = TRUE;
 }
 
+/* Buffered readers hold the lock of the stream. Windows and virus scanners do
+ * not when they read pages in through a section of their own, so old contents
+ * may have come back after PrepareStream. In that case drop them once more,
+ * now that the file has changed. */
+static VOID DropOldPages(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp, ULONG reads, uint64_t offset, ULONG length)
+{
+    if (c->Fcb->PageReads == reads || PrepareStream(v, c, irp, sp, offset, length) != STATUS_USER_MAPPED_FILE) return;
+    c->Fcb->CacheDisabled = TRUE; /* Somebody uses them. Read the disk instead. */
+    v->PurgeLate = TRUE;
+}
+
 NTSTATUS F2WriteFile(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp, PVOID data, ULONG length,
                      PULONG_PTR written)
 {
@@ -449,6 +460,7 @@ NTSTATUS F2WriteFile(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp, PVOI
             status = STATUS_FILE_LOCK_CONFLICT;
             __leave;
         }
+        ULONG reads = f->PageReads;
         status = PrepareStream(v, c, irp, sp, (uint64_t)at.QuadPart, length);
         if (NT_SUCCESS(status)) status = Begin(v);
         if (!NT_SUCCESS(status)) __leave;
@@ -465,6 +477,7 @@ NTSTATUS F2WriteFile(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp, PVOI
         status = End(v, code);
         if (v->Writer) Refresh(v, f);
         if (f->Node.size != before) ResizeCache(v, f, file);
+        if (done) DropOldPages(v, c, irp, sp, reads, (uint64_t)at.QuadPart, done);
         if (done) Report(v, &c->Name, FILE_NOTIFY_CHANGE_LAST_WRITE |
                          (f->Node.size != before ? FILE_NOTIFY_CHANGE_SIZE : 0), FILE_ACTION_MODIFIED);
         status = Finish(v, file, status);
@@ -487,6 +500,7 @@ static NTSTATUS Resize(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp, LO
     __try {
         if ((uint64_t)size == f->Node.size || (shrinkOnly && (uint64_t)size > f->Node.size)) __leave;
         uint64_t before = f->Node.size;
+        ULONG reads = f->PageReads;
         status = PrepareStream(v, c, irp, sp, min((uint64_t)size, before), 0);
         if (NT_SUCCESS(status)) status = Begin(v);
         if (!NT_SUCCESS(status)) __leave;
@@ -498,6 +512,7 @@ static NTSTATUS Resize(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp, LO
         status = End(v, code);
         if (v->Writer) Refresh(v, f);
         if (f->Node.size != before) ResizeCache(v, f, sp->FileObject);
+        if (f->Node.size < before) DropOldPages(v, c, irp, sp, reads, (uint64_t)size, 0);
         if (NT_SUCCESS(status))
             Report(v, &c->Name, FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_ACTION_MODIFIED);
         status = Finish(v, sp->FileObject, status);

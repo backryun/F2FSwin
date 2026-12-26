@@ -974,9 +974,11 @@ its last handle, so that it can be replaced right after it ended.
 Writes do not go through this cache, and it never holds anything that the
 disk still has to get. A write takes the lock of the file, drops the pages
 that it changes and only then changes the file. Cached reads share that
-lock, so nobody can bring the old contents back in between. After a failed
-write the volume is back at its last checkpoint. The driver then drops all
-pages, and files that were in use before are read without the cache.
+lock, so they cannot bring the old contents back in between. Virus scanners
+can, because they read through mappings of their own. If a page was read in
+that moment, the driver drops the changed pages again after the write. After a
+failed write the volume is back at its last checkpoint. The driver then drops
+all pages, and files that were in use before are read without the cache.
 
 When a file shrinks, Windows clears the rest of its last page and writes the
 page back. The driver accepts that request without doing anything, because

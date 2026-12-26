@@ -475,6 +475,7 @@ static NTSTATUS ReadFileData(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION 
     if (out->Length == 0) return STATUS_SUCCESS;
     LONGLONG offset = ReadOffset(sp);
     if (offset < 0) return STATUS_INVALID_PARAMETER;
+    if (paging) ++c->Fcb->PageReads;
     if (c->Fcb->Gone) return STATUS_FILE_DELETED;
     if ((ULONGLONG)offset >= c->Fcb->Node.size) return STATUS_END_OF_FILE;
     if (!paging && c->Fcb->Locks) {
