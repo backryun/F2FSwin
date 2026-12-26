@@ -123,6 +123,10 @@ def bind_writer(dll):
     dll.f2_take_stale.restype = c.c_uint32
     dll.f2_set_label.argtypes = [c.c_void_p, c.c_char_p, c.c_uint32]
     dll.f2_set_label.restype = c.c_int
+    dll.f2_xattrs.argtypes = [c.c_void_p, c.POINTER(Node), c.c_void_p, c.c_uint32, c.POINTER(c.c_uint32)]
+    dll.f2_xattrs.restype = c.c_int
+    dll.f2_set_xattrs.argtypes = [c.c_void_p, c.c_uint32, c.c_char_p, c.c_uint32, c.POINTER(Time)]
+    dll.f2_set_xattrs.restype = c.c_int
     dll.f2_is_worn.argtypes = [c.c_void_p]
     dll.f2_is_worn.restype = c.c_int
     dll.f2_commit.argtypes = [c.c_void_p]
@@ -2420,6 +2424,89 @@ def test_compressed(dll, name):
     return opened_clusters
 
 
+def attributes(volume, ino, expected=OK):
+    raw, used, node = (c.c_uint8 * 32768)(), c.c_uint32(), volume.inode(ino)
+    status = volume.dll.f2_xattrs(volume.handle, c.byref(node), raw, len(raw), c.byref(used))
+    assert status == expected, ("attributes", ino, status)
+    return bytes(raw[:used.value])
+
+
+def pack_attributes(entries):
+    raw = b""
+    for (space, name), value in entries.items():
+        entry = struct.pack("<BBH", space, len(name), len(value)) + name + value
+        raw += entry + bytes(-len(entry) % 4)
+    return raw
+
+
+def test_attributes(dll, name):
+    """Attributes move between the inode and a node of their own. All others
+    of the file, also those that Windows does not see, stay as they are."""
+    disk, rng, moves = Disk(load(name), mixed=True), random.Random(name), 0
+    size = 1 << u32(disk.data, 1040)
+    with writing(dll, disk) as (volume, writer):
+        model = Tree(volume)
+        usage = commit(dll, disk, writer)
+        inos = [ino for ino, info in model.info.items() if info["kind"] in (DIR, FILE) and not info["unsupported"]]
+        first = {ino: attributes(volume, ino) for ino in inos}
+        chosen = [ino for ino in inos if first[ino]][:6] + rng.sample(inos, min(6, len(inos)))
+        expected, own = dict(first), {ino: {} for ino in chosen}
+
+        def put(ino, now, status=OK):
+            raw = first[ino] + pack_attributes(own[ino])
+            code = dll.f2_set_xattrs(writer, ino, raw, len(raw), c.byref(Time(now, 700)))
+            assert code == status, ("set attributes", ino, len(raw), code)
+            if status == OK:
+                expected[ino] = raw
+                model.touch(ino, now, ("ctime",))
+                model.info[ino]["xattr_nid"] = volume.inode(ino).xattr_nid  # Checked below.
+
+        for step in range(12):
+            now = NOW + step
+            for ino in chosen:
+                node = volume.inode(ino)
+                room = 4 * node.xattr_words + size - 24 - 24 - 4
+                key = 1, b"key %d" % rng.randrange(9)
+                own[ino].pop(key, None)
+                left = room - len(first[ino]) - len(pack_attributes(own[ino])) - 4 - len(key[1]) - 3
+                if rng.random() < 0.7 and left > 0:
+                    own[ino][key] = rng.randbytes(rng.choice((0, 1, 40, 200, left, rng.randrange(left + 1))) % (left + 1))
+                put(ino, now)
+                # Exactly full is fine, one word more is not.
+                if step == 6:
+                    saved, own[ino] = own[ino], {}
+                    rest = room - len(first[ino]) - 4 - 1
+                    own[ino][1, b"x"] = bytes([7]) * (rest - (rest + 1) % 4 + 4)
+                    put(ino, now, UNSUPPORTED)
+                    own[ino] = saved
+            assert {ino: attributes(volume, ino) for ino in inos} == expected
+            before, usage = usage, commit(dll, disk, writer)
+            check_disk(dll, disk, model)
+            with opened(dll, disk.copy()) as again:
+                assert {ino: attributes(again, ino) for ino in inos} == expected
+                for ino in chosen:
+                    node = again.inode(ino)
+                    needed = 24 + len(expected[ino]) + 4 if expected[ino] else 0
+                    assert bool(node.xattr_nid) == (needed > 4 * node.xattr_words) or not own[ino] and step == 0
+                    moves += bool(u32(before.inodes[ino], 76)) != bool(node.xattr_nid)
+        # Names go twice, entries without a space, and lengths past the end.
+        for bad in (pack_attributes({(1, b"a"): b"1"}) * 2, b"\0\1\0\0abcd", b"\1\1\xff\0a", b"\1\2\0\0a\0\0\0",
+                    pack_attributes({(1, b"a"): b"1"}) + bytes(4)):
+            assert dll.f2_set_xattrs(writer, chosen[0], bad, len(bad), c.byref(Time(NOW, 0))) == UNSUPPORTED
+        links = [ino for ino, info in model.info.items() if info["kind"] == SYMLINK]
+        for ino in links[:1]:
+            assert dll.f2_set_xattrs(writer, ino, b"", 0, c.byref(Time(NOW, 0))) == UNSUPPORTED
+        for ino in chosen:
+            first[ino], own[ino] = b"", {}
+            put(ino, NOW + 20)
+        assert not any(attributes(volume, ino) for ino in chosen)
+        usage = commit(dll, disk, writer)
+        check_disk(dll, disk, model)
+        assert not any(u32(usage.inodes[ino], 76) for ino in chosen)
+    assert moves > 1, moves
+    return moves
+
+
 def test_cleaning_at_the_limit(dll, name):
     """Without a free segment to spare, only as much moves as has a place."""
     disk, rng, total = Disk(load(name), mixed=True), random.Random(5), 0
@@ -3070,6 +3157,8 @@ def main():
         ("test_tidying", used + sizes, "a quiet volume gets whole free segments, and large files stay in one piece"),
         ("test_compressed", ["lz4-7.3.8", "lzo-7.3.8", "wide-7.3.8", "wide-7.4"],
          "a change of a compressed file stores its cluster as plain pages"),
+        ("test_attributes", ["xattr-7.3.8", *sizes, "links-7.3.8", "casefold-7.3.8", "sector-4096-512", "worn xattr-7.3.8"],
+         "extended attributes fill the inode and one more node"),
         ("test_stale", ["sector-4096-512", "casefold-7.3.8", "links-7.3.8"],
          "segments that wait to be discarded are neither forgotten nor in use"),
         ("test_label", [*large, *sizes, "casefold-7.3.8"], "both superblocks take a new name, and one is always good"),

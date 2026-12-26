@@ -338,6 +338,9 @@ ULONG F2EncodeName(PCUNICODE_STRING name, PUCHAR raw);
 NTSTATUS F2EaSize(F2_VCB *v, const F2_NODE *node, PULONG size);
 NTSTATUS F2QueryEa(F2_VCB *v, F2_CCB *ccb, UCHAR flags, ULONG index,
                    PFILE_GET_EA_INFORMATION list, ULONG listSize, PVOID buffer, ULONG size, PULONG_PTR written);
+/* Takes a copy of the request, which it changes. *written is the place of an error. */
+NTSTATUS F2SetEa(F2_VCB *v, F2_CCB *ccb, PIO_STACK_LOCATION sp, PVOID list, PULONG_PTR written);
+NTSTATUS F2StoreEa(F2_VCB *v, F2_CCB *c, const FILE_OBJECT *file, const UCHAR *entries, ULONG bytes);
 NTSTATUS F2QueryFile(F2_VCB *v, PIRP irp, F2_CCB *ccb, PFILE_OBJECT file, FILE_INFORMATION_CLASS type,
                      PVOID buffer, ULONG size, PULONG_PTR written);
 NTSTATUS F2QueryVolume(F2_VCB *v, FS_INFORMATION_CLASS type, PVOID buffer, ULONG size,

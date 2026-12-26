@@ -120,6 +120,22 @@ static PFILE_GET_EA_INFORMATION NextRequest(PFILE_GET_EA_INFORMATION entry)
         (PFILE_GET_EA_INFORMATION)((PUCHAR)entry + entry->NextEntryOffset) : NULL;
 }
 
+/* Windows sends some names in the spelling of the program. */
+static BOOLEAN CleanName(PUCHAR name, ULONG count)
+{
+    for (ULONG i = 0; i < count; ++i) {
+        UCHAR c = name[i];
+        if (c < 32) return FALSE;
+        switch (c) {
+        case '\\': case '/': case ':': case '*': case '?': case '"': case '<': case '>':
+        case '|': case ',': case '+': case '=': case '[': case ']': case ';':
+            return FALSE;
+        }
+        if (c >= 'a' && c <= 'z') name[i] = c - 'a' + 'A';
+    }
+    return count && count <= EA_NAME_LIMIT;
+}
+
 /* The dispatch path has made a private, aligned copy. Validate the entire
  * request before looking up any names or writing to the caller. */
 static NTSTATUS CheckList(PFILE_GET_EA_INFORMATION list, ULONG size)
@@ -128,17 +144,7 @@ static NTSTATUS CheckList(PFILE_GET_EA_INFORMATION list, ULONG size)
         if (size < GET_HEADER + 1u) return STATUS_EA_LIST_INCONSISTENT;
         ULONG n = p->EaNameLength, bytes = GET_HEADER + n + 1u;
         if (bytes > size || p->EaName[n] != 0) return STATUS_EA_LIST_INCONSISTENT;
-        if (!n || n > EA_NAME_LIMIT) return STATUS_INVALID_EA_NAME;
-        for (ULONG i = 0; i < n; ++i) {
-            UCHAR c = (UCHAR)p->EaName[i];
-            if (c < 32) return STATUS_INVALID_EA_NAME;
-            switch (c) {
-            case '\\': case '/': case ':': case '*': case '?': case '"': case '<': case '>':
-            case '|': case ',': case '+': case '=': case '[': case ']': case ';':
-                return STATUS_INVALID_EA_NAME;
-            }
-            if (c >= 'a' && c <= 'z') p->EaName[i] = (CHAR)(c - 'a' + 'A');
-        }
+        if (!CleanName((PUCHAR)p->EaName, n)) return STATUS_INVALID_EA_NAME;
         ULONG step = p->NextEntryOffset;
         if (step && (step < bytes || step >= size || (step & 3))) return STATUS_EA_LIST_INCONSISTENT;
         size -= step;
@@ -275,4 +281,104 @@ NTSTATUS F2QueryEa(F2_VCB *v, F2_CCB *ccb, UCHAR flags, ULONG index,
     if (out.Used) return STATUS_SUCCESS;
     if (indexed && (!visible || skip > visible)) return STATUS_NONEXISTENT_EA_ENTRY;
     return visible ? STATUS_NO_MORE_EAS : STATUS_NO_EAS_ON_FILE;
+}
+
+static int HexDigit(UCHAR c)
+{
+    return c >= '0' && c <= '9' ? c - '0' : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+}
+
+/* The way back from EncodeName. Only the spelling that a query returns is
+ * valid, or a program would not find its own attribute again. */
+static UCHAR DecodeName(const UCHAR *name, ULONG count, UCHAR *out)
+{
+    UCHAR again[EA_NAME_LIMIT];
+    ULONG n = 0;
+    if (count <= 5 || !RtlEqualMemory(name, "USER.", 5)) return 0;
+    for (ULONG i = 5; i < count; ++i) {
+        UCHAR c = name[i];
+        if (c == '~') {
+            int high = count - i > 2 ? HexDigit(name[i + 1]) : -1, low = high < 0 ? -1 : HexDigit(name[i + 2]);
+            if (low < 0) return 0;
+            c = (UCHAR)(high << 4 | low);
+            i += 2;
+        } else if (c >= 'A' && c <= 'Z') {
+            c = c - 'A' + 'a';
+        }
+        if (!c) return 0;
+        out[n++] = c;
+    }
+    return EncodeName(out, n, again) == count && RtlEqualMemory(again, name, count) ? (UCHAR)n : 0;
+}
+
+/* Take an attribute out of the entries, and add it at the end if it has a
+ * value. Linux can have empty ones, but Windows means that it should go. */
+static BOOLEAN ReplaceEa(PUCHAR raw, PULONG used, const UCHAR *name, UCHAR length, const UCHAR *value, USHORT bytes)
+{
+    for (ULONG at = 0, size; at < *used; at += size) {
+        size = Aligned(4u + raw[at + 1] + (raw[at + 2] | raw[at + 3] << 8));
+        if (raw[at] != USER_INDEX || raw[at + 1] != length || !RtlEqualMemory(raw + at + 4, name, length)) continue;
+        RtlMoveMemory(raw + at, raw + at + size, *used - at - size);
+        *used -= size;
+        break;
+    }
+    if (!bytes) return TRUE;
+    ULONG size = Aligned(4u + length + bytes);
+    if (size > F2_XATTR_MAX - *used) return FALSE;
+    PUCHAR p = raw + *used;
+    RtlZeroMemory(p + size - 4, 4); /* The end is not always used. */
+    p[0] = USER_INDEX;
+    p[1] = length;
+    p[2] = (UCHAR)bytes;
+    p[3] = (UCHAR)(bytes >> 8);
+    RtlCopyMemory(p + 4, name, length);
+    RtlCopyMemory(p + 4 + length, value, bytes);
+    *used += size;
+    return TRUE;
+}
+
+/* Either all changes of a request happen or none. */
+NTSTATUS F2SetEa(F2_VCB *v, F2_CCB *ccb, PIO_STACK_LOCATION sp, PVOID list, PULONG_PTR written)
+{
+    ULONG left = sp->Parameters.SetEa.Length, used;
+    if (!v->Writable) return STATUS_MEDIA_WRITE_PROTECTED;
+    if (ccb->Volume || !ccb->Fcb) return STATUS_INVALID_PARAMETER;
+    if (!FlagOn(ccb->Access, FILE_WRITE_EA)) return STATUS_ACCESS_DENIED;
+    if (ccb->Fcb->Gone) return STATUS_FILE_DELETED;
+    const F2_NODE *node = &ccb->Fcb->Node;
+    if (!list) return STATUS_EA_LIST_INCONSISTENT;
+    NTSTATUS status = LoadEa(v, node, &used);
+    if (!NT_SUCCESS(status)) return status;
+    PUCHAR raw = ExAllocatePool2(POOL_FLAG_PAGED, F2_XATTR_MAX, F2_TAG);
+    if (!raw) return STATUS_INSUFFICIENT_RESOURCES;
+    RtlCopyMemory(raw, v->Scratch->xattrs, used);
+    for (PUCHAR entry = list;;) {
+        PFILE_FULL_EA_INFORMATION p = (PFILE_FULL_EA_INFORMATION)entry;
+        UCHAR name[EA_NAME_LIMIT];
+        status = STATUS_EA_LIST_INCONSISTENT;
+        if (left < EA_HEADER + 1u) break;
+        ULONG n = p->EaNameLength, bytes = EA_HEADER + n + 1u + p->EaValueLength, step = p->NextEntryOffset;
+        if (bytes > left || p->EaName[n] || (step && (step < bytes || step >= left || (step & 3)))) break;
+        status = STATUS_INVALID_EA_NAME;
+        UCHAR length = CleanName((PUCHAR)p->EaName, n) ? DecodeName((PUCHAR)p->EaName, n, name) : 0;
+        if (!length) break;
+        status = STATUS_INVALID_PARAMETER;
+        if (p->Flags) break; /* There is no place for them. */
+        status = STATUS_EA_TOO_LARGE;
+        if (!ReplaceEa(raw, &used, name, length, (PUCHAR)p->EaName + n + 1, p->EaValueLength)) break;
+        status = STATUS_SUCCESS;
+        if (!step) break;
+        entry += step;
+        left -= step;
+        *written += step;
+    }
+    /* See f2_set_xattrs. */
+    if (NT_SUCCESS(status) && used + 28u > node->xattr_words * 4u + v->Fs.block_size - 24u) status = STATUS_EA_TOO_LARGE;
+    if (NT_SUCCESS(status)) {
+        *written = 0;
+        status = F2StoreEa(v, ccb, sp->FileObject, raw, used);
+        ccb->EaCursor = 0;
+    }
+    ExFreePoolWithTag(raw, F2_TAG);
+    return status;
 }

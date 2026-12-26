@@ -327,7 +327,8 @@ one of the two is always complete.
 
 These limits remain:
 
-* Alternate streams, extended attributes and junctions cannot be created.
+* Alternate streams and junctions cannot be created, and a new file cannot
+  get [extended attributes](#extended-attributes) in the same request.
   [New symbolic links](#hard-links-and-symbolic-links) need a relative
   target. A new hard link never replaces an existing file. Encrypted and
   fs-verity files cannot be changed.
@@ -491,8 +492,8 @@ more than one segment. It does not write to encrypted, verity, pinned,
 immutable or append-only files. On a volume with quota files it only replaces
 blocks that exist, because it does not update the quota. Folders with a
 default access control list take no new files. New files in a compressed
-folder are not compressed. Extended attributes cannot be created or changed
-yet.
+folder are not compressed. `f2_set_xattrs` replaces all attributes of a file at
+once. They start in the inode, and a node of their own takes what does not fit.
 
 The [write tests](tests/test_write.py) compare files and names with a
 separate model after each commit. They also follow every address and every
@@ -856,7 +857,14 @@ attributes. [ea.c](ea.c) handles named lookups and enumeration through
 Each handle has an independent cursor. A short enumeration returns only
 whole entries. Named requests preserve input order and return a zero-length
 value for a missing name. Enumerate to distinguish an empty value from
-a missing attribute. Writes are denied.
+a missing attribute.
+
+On writable volumes, a handle with `FILE_WRITE_EA` can also change them. As on
+NTFS, a request without a value deletes the attribute, and either all changes
+of a request happen or none. A new name has to be spelled like in a query.
+Names without `USER.` get `STATUS_INVALID_EA_NAME`. All attributes of a file
+together have up to about 4 KiB, or 16 KiB with 16 KiB blocks. Attributes in
+other namespaces stay as they are.
 
 Windows EA names are case-insensitive. F2FSwin starts each name with
 `USER.`, converts lowercase ASCII letters to uppercase and keeps digits,

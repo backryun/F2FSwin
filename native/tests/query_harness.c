@@ -1031,7 +1031,8 @@ static void WritableVolume(void)
     fcb = saved;
     Check(F2QueryVolume(&volume, FileFsAttributeInformation, output, sizeof(output), &written) == STATUS_SUCCESS);
     ULONG flags = ((PFILE_FS_ATTRIBUTE_INFORMATION)output)->FileSystemAttributes;
-    Check(!FlagOn(flags, FILE_READ_ONLY_VOLUME | FILE_SUPPORTS_EXTENDED_ATTRIBUTES) && FlagOn(flags, FILE_SUPPORTS_SPARSE_FILES));
+    Check(!FlagOn(flags, FILE_READ_ONLY_VOLUME) && FlagOn(flags, FILE_SUPPORTS_EXTENDED_ATTRIBUTES) &&
+          FlagOn(flags, FILE_SUPPORTS_SPARSE_FILES));
     Check(F2QueryVolume(&volume, FileFsDeviceInformation, output, sizeof(output), &written) == STATUS_SUCCESS);
     Check(!FlagOn(((PFILE_FS_DEVICE_INFORMATION)output)->Characteristics, FILE_READ_ONLY_DEVICE));
     PFILE_FS_SIZE_INFORMATION size = (PFILE_FS_SIZE_INFORMATION)output;
@@ -2271,6 +2272,117 @@ static void EaRow(ULONG offset, ULONG delta, const char *name, const char *value
     } else Check(offset + size == written);
 }
 
+static UCHAR storedEa[F2_XATTR_MAX];
+static ULONG storedBytes, stores;
+
+NTSTATUS F2StoreEa(F2_VCB *v, F2_CCB *c, const FILE_OBJECT *owner, const UCHAR *entries, ULONG bytes)
+{
+    Check(v == &volume && c == &ccb && owner == &file && bytes <= sizeof(storedEa) && bytes % 4 == 0);
+    memcpy(storedEa, entries, storedBytes = bytes);
+    ++stores;
+    return STATUS_SUCCESS;
+}
+
+static ULONG ChangeEa(PUCHAR p, const char *name, const void *value, USHORT bytes, BOOLEAN more)
+{
+    PFILE_FULL_EA_INFORMATION row = (PFILE_FULL_EA_INFORMATION)p;
+    ULONG len = (ULONG)strlen(name), size = FIELD_OFFSET(FILE_FULL_EA_INFORMATION, EaName) + len + 1 + bytes;
+    row->NextEntryOffset = more ? (size + 3) & ~3u : 0;
+    row->Flags = 0;
+    row->EaNameLength = (UCHAR)len;
+    row->EaValueLength = bytes;
+    memcpy(row->EaName, name, len + 1);
+    if (bytes) memcpy(row->EaName + len + 1, value, bytes);
+    return more ? row->NextEntryOffset : size;
+}
+
+static NTSTATUS SetEa(PVOID list, ULONG size)
+{
+    IO_STACK_LOCATION stack = {0};
+    stack.FileObject = &file;
+    stack.Parameters.SetEa.Length = size;
+    written = 0;
+    storedBytes = MAXULONG;
+    return F2SetEa(&volume, &ccb, &stack, list, &written);
+}
+
+/* The entries from the disk that a change must keep, and what it adds. */
+static void StoredEa(ULONG kept, const char *raw, ULONG bytes)
+{
+    uint32_t used;
+    static UCHAR before[F2_XATTR_MAX];
+    Check(f2_xattrs(&volume.Fs, &fcb.Node, before, sizeof(before), &used) == F2_OK && kept <= used);
+    Check(storedBytes == kept + bytes && !memcmp(storedEa, before, kept) && !memcmp(storedEa + kept, raw, bytes));
+}
+
+static void ChangedAttributes(void)
+{
+    DECLSPEC_ALIGN(4) static UCHAR list[F2_XATTR_MAX + 512];
+    static UCHAR value[F2_XATTR_MAX];
+    ULONG n, all;
+    uint32_t words = fcb.Node.xattr_words, size = volume.Fs.block_size, used;
+    Check(f2_xattrs(&volume.Fs, &fcb.Node, list, sizeof(list), &used) == F2_OK);
+    all = used;
+    volume.Writable = TRUE;
+    n = ChangeEa(list, "USER.NEW", "ab", 2, FALSE);
+    Check(SetEa(list, n) == STATUS_ACCESS_DENIED && !stores);
+    ccb.Access |= FILE_WRITE_EA;
+    volume.Writable = FALSE;
+    Check(SetEa(list, n) == STATUS_MEDIA_WRITE_PROTECTED && !stores);
+    volume.Writable = TRUE;
+    fcb.Gone = TRUE;
+    Check(SetEa(list, n) == STATUS_FILE_DELETED && !stores);
+    fcb.Gone = FALSE;
+    Check(SetEa(list, n) == STATUS_SUCCESS && stores == 1 && !written);
+    StoredEa(all, "\1\3\2\0newab\0\0\0", 12);
+    /* Every spelling that a query returns finds its attribute again. */
+    n = ChangeEa(list, "user.new~41~7e", "", 1, FALSE);
+    Check(SetEa(list, n) == STATUS_SUCCESS);
+    StoredEa(all, "\1\5\1\0newA~\0\0\0", 12);
+    /* Several at once: replace one, remove others, and add one twice. */
+    n = ChangeEa(list, "USER.A1", "other", 5, TRUE);
+    n += ChangeEa(list + n, "USER.ABSENT", NULL, 0, TRUE);
+    n += ChangeEa(list + n, "USER.B", "1", 1, TRUE);
+    n += ChangeEa(list + n, "USER.B", "2", 1, FALSE);
+    stores = 0;
+    Check(SetEa(list, n) == STATUS_SUCCESS && stores == 1);
+    Check(storedBytes == all - 12 + 12 + 8 && !memcmp(storedEa + storedBytes - 20, "\1\2\5\0a1other\0\1\1\1\0b2\0\0", 20));
+    n = ChangeEa(list, "USER.~7E~2F~C3~A9._-0", NULL, 0, FALSE);
+    Check(SetEa(list, n) == STATUS_SUCCESS && storedBytes < all);
+
+    /* Nothing happens if one entry is wrong, and *written names it. */
+    static const char *bad[] = {"USER.", "USERS.X", "SYSTEM.X", "USER.A:B", "USER.~6", "USER.~61", "USER.~4", "USER.~00", "USER.A B", "USER.~2G"};
+    stores = 0;
+    for (ULONG i = 0; i < RTL_NUMBER_OF(bad); ++i) {
+        ULONG first = ChangeEa(list, "USER.FINE", "x", 1, TRUE);
+        n = first + ChangeEa(list + first, bad[i], "x", 1, FALSE);
+        Check(SetEa(list, n) == STATUS_INVALID_EA_NAME && written == first && !stores);
+    }
+    n = ChangeEa(list, "USER.X", "x", 1, FALSE);
+    Check(SetEa(list, n - 1) == STATUS_EA_LIST_INCONSISTENT && SetEa(list, 8) == STATUS_EA_LIST_INCONSISTENT);
+    Check(SetEa(NULL, 0) == STATUS_EA_LIST_INCONSISTENT);
+    ((PFILE_FULL_EA_INFORMATION)list)->Flags = FILE_NEED_EA;
+    Check(SetEa(list, n) == STATUS_INVALID_PARAMETER);
+    ((PFILE_FULL_EA_INFORMATION)list)->Flags = 0;
+    ((PFILE_FULL_EA_INFORMATION)list)->NextEntryOffset = 4;
+    Check(SetEa(list, n) == STATUS_EA_LIST_INCONSISTENT && !stores);
+
+    /* All words of the inode and one block, without the header, the footer
+     * and the zeros at the end. */
+    volume.Fs.block_size = F2_BLOCK;
+    ULONG room = words * 4 + F2_BLOCK - 24 - 24 - 4 - all;
+    n = ChangeEa(list, "USER.FULL", value, (USHORT)(room - 8), FALSE);
+    Check(SetEa(list, n) == STATUS_SUCCESS && storedBytes == all + room);
+    n = ChangeEa(list, "USER.FULL", value, (USHORT)(room - 7), FALSE);
+    stores = 0;
+    Check(SetEa(list, n) == STATUS_EA_TOO_LARGE && !stores);
+    n = ChangeEa(list, "USER.FULL", value, F2_XATTR_MAX - 1, FALSE);
+    Check(SetEa(list, n) == STATUS_EA_TOO_LARGE && !stores);
+    volume.Fs.block_size = size;
+    volume.Writable = FALSE;
+    ccb.Access &= ~FILE_WRITE_EA;
+}
+
 static void ExtendedAttributes(void)
 {
     DECLSPEC_ALIGN(4) UCHAR list[512] = {0};
@@ -2337,6 +2449,7 @@ static void ExtendedAttributes(void)
     Check(EaQuery(0, 0, large, sizeof(large) + 1, 100) == STATUS_EA_LIST_INCONSISTENT);
     Check(EaQuery(0, 0, NULL, 0, 100) == STATUS_SUCCESS);
     EaRow(0, 0, "USER.~7E~2F~C3~A9._-0", "last", 4);
+    ChangedAttributes();
     fcb.Node.xattr_words = 0;
     Check(EaQuery(SL_RESTART_SCAN, 0, NULL, 0, 100) == STATUS_NO_EAS_ON_FILE);
     fcb.Node.xattr_words = 1;
@@ -2385,7 +2498,7 @@ static void ExtendedAttributes(void)
     EaMode = FALSE;
     Handle();
     Check(allocations == 0);
-    puts("PASS WDK EA visibility, escaping, list validation, aligned sizes, continuation, indexing and errors.");
+    puts("PASS WDK EA visibility, escaping, list validation, aligned sizes, continuation, indexing, changes and errors.");
 }
 
 static uint64_t deviceFault;

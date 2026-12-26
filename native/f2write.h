@@ -72,6 +72,11 @@ typedef struct {
     const uint32_t *permissions;
 } F2_STATUS;
 int f2_set_status(F2_WRITER *w, uint32_t ino, const F2_STATUS *status);
+/* Replace all extended attributes of a file or a directory. The entries have
+ * the format that f2_xattrs returns. F2_UNSUPPORTED if they are too long: the
+ * inode has room for xattr_words, and one more block takes the rest. Eight of
+ * these words are not for entries. */
+int f2_set_xattrs(F2_WRITER *w, uint32_t ino, const uint8_t *entries, uint32_t bytes, const F2_TIME *now);
 /* Names are UTF-8 without a terminator, and parents are the inode numbers
  * of directories. When one of these functions does not return F2_OK, no
  * name has changed. F2_END means that there is no such name. After F2_FULL,

@@ -107,10 +107,8 @@ static NTSTATUS CaptureRange(PIRP irp, PIO_STACK_LOCATION sp, OUTPUT *out)
 
 /* Snapshot the optional list before taking Gate. The I/O manager normally
  * supplies a captured buffer. A neither-I/O caller can also pass user memory. */
-static NTSTATUS CaptureEaList(PIRP irp, PIO_STACK_LOCATION sp, OUTPUT *out)
+static NTSTATUS CaptureEaList(PIRP irp, PVOID source, ULONG length, OUTPUT *out)
 {
-    ULONG length = sp->Parameters.QueryEa.EaListLength;
-    PVOID source = sp->Parameters.QueryEa.EaList;
     if (!length) return STATUS_SUCCESS;
     if (!source || length > 65536) return STATUS_EA_LIST_INCONSISTENT;
     out->EaList = ExAllocatePool2(POOL_FLAG_NON_PAGED, length, F2_TAG);
@@ -152,11 +150,17 @@ static NTSTATUS MapOutput(PIRP irp, PIO_STACK_LOCATION sp, OUTPUT *out)
         out->Length = sp->Parameters.QueryDirectory.Length;
         break;
     case IRP_MJ_QUERY_EA: {
-        NTSTATUS status = CaptureEaList(irp, sp, out);
+        NTSTATUS status = CaptureEaList(irp, sp->Parameters.QueryEa.EaList, sp->Parameters.QueryEa.EaListLength, out);
         if (!NT_SUCCESS(status)) return status;
         out->Length = sp->Parameters.QueryEa.Length;
         if (!out->Length) return STATUS_BUFFER_TOO_SMALL;
         break;
+    }
+    case IRP_MJ_SET_EA: {
+        PVOID source = irp->AssociatedIrp.SystemBuffer;
+        if (!source) source = irp->MdlAddress ?
+            MmGetSystemAddressForMdlSafe(irp->MdlAddress, NormalPagePriority | MdlMappingNoExecute) : irp->UserBuffer;
+        return CaptureEaList(irp, source, sp->Parameters.SetEa.Length, out);
     }
     case IRP_MJ_QUERY_INFORMATION:
         out->Length = sp->Parameters.QueryFile.Length;
@@ -924,9 +928,10 @@ static NTSTATUS VolumeRequest(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp,
             return F2SetLabel(v, sp, irp->AssociatedIrp.SystemBuffer);
         /* fall through */
     case IRP_MJ_SET_SECURITY:
-    case IRP_MJ_SET_EA:
     case IRP_MJ_SET_QUOTA:
         return v->Writable ? STATUS_INVALID_DEVICE_REQUEST : STATUS_MEDIA_WRITE_PROTECTED;
+    case IRP_MJ_SET_EA:
+        return F2SetEa(v, c, sp, out->EaList, written);
     case IRP_MJ_QUERY_EA: {
         NTSTATUS status = F2QueryEa(v, c, sp->Flags, sp->Parameters.QueryEa.EaIndex, out->EaList,
                                     sp->Parameters.QueryEa.EaListLength, out->Data, out->Length, written);

@@ -1522,6 +1522,34 @@ static uint32_t xattr_entry_size(const uint8_t *entry)
     return (XATTR_ENTRY_HEADER_SIZE + payload + 3u) & ~3u;
 }
 
+/* When the last record exactly fills the region the implied terminator
+ * follows the last on-disk byte. All other positions are 4-byte aligned. */
+static int check_xattrs(const uint8_t *entries, uint32_t size, uint32_t *used)
+{
+    uint32_t pos = 0;
+    while (pos < size) {
+        const uint8_t *entry = entries + pos;
+        if (le32(entry) == 0)
+            break;
+        uint32_t length = xattr_entry_size(entry);
+        if (entry[0] == 0 || length > size - pos)
+            return F2_BAD;
+        for (uint32_t i = 0; i < entry[1]; ++i)
+            if (!entry[XATTR_ENTRY_HEADER_SIZE + i])
+                return F2_BAD;
+        for (uint32_t prior = 0; prior < pos;) {
+            const uint8_t *other = entries + prior;
+            if (other[0] == entry[0] && other[1] == entry[1] &&
+                memcmp(other + XATTR_ENTRY_HEADER_SIZE, entry + XATTR_ENTRY_HEADER_SIZE, entry[1]) == 0)
+                return F2_BAD;
+            prior += xattr_entry_size(other);
+        }
+        pos += length;
+    }
+    *used = pos;
+    return F2_OK;
+}
+
 int f2_xattrs(F2_VOLUME *v, const F2_NODE *node, uint8_t *storage, uint32_t capacity, uint32_t *used)
 {
     *used = 0;
@@ -1566,32 +1594,9 @@ int f2_xattrs(F2_VOLUME *v, const F2_NODE *node, uint8_t *storage, uint32_t capa
     if (!refs || refs > XATTR_MAX_REFS)
         return F2_BAD;
 
-    uint32_t pos = XATTR_HEADER_SIZE;
-    /* When the last record exactly fills the region the implied terminator
-     * follows the last on-disk byte. All other positions are 4-byte aligned. */
-    while (pos < size) {
-        const uint8_t *entry = storage + pos;
-        if (le32(entry) == 0)
-            break;
-        uint32_t length = xattr_entry_size(entry);
-        if (entry[0] == 0 || length > size - pos)
-            return F2_BAD;
-        for (uint32_t i = 0; i < entry[1]; ++i)
-            if (!entry[XATTR_ENTRY_HEADER_SIZE + i])
-                return F2_BAD;
-        for (uint32_t prior = XATTR_HEADER_SIZE; prior < pos;) {
-            const uint8_t *other = storage + prior;
-            if (other[0] == entry[0] && other[1] == entry[1] &&
-                memcmp(other + XATTR_ENTRY_HEADER_SIZE, entry + XATTR_ENTRY_HEADER_SIZE, entry[1]) == 0)
-                return F2_BAD;
-            prior += xattr_entry_size(other);
-        }
-        pos += length;
-    }
-
-    *used = pos - XATTR_HEADER_SIZE;
-    memmove(storage, storage + XATTR_HEADER_SIZE, *used);
-    return F2_OK;
+    status = check_xattrs(storage + XATTR_HEADER_SIZE, size - XATTR_HEADER_SIZE, used);
+    if (status == F2_OK) memmove(storage, storage + XATTR_HEADER_SIZE, *used);
+    return status;
 }
 
 /* One traversal belongs to one inode and one serialized read or directory

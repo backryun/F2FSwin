@@ -531,7 +531,7 @@ F2QueryVolume(F2_VCB *v, FS_INFORMATION_CLASS type, PVOID buffer, ULONG size, PU
         out->FileSystemAttributes = FILE_CASE_SENSITIVE_SEARCH | FILE_CASE_PRESERVED_NAMES |
                                     FILE_UNICODE_ON_DISK | (v->Writable ? 0 : FILE_READ_ONLY_VOLUME) |
                                     FILE_SUPPORTS_HARD_LINKS | FILE_SUPPORTS_REPARSE_POINTS |
-                                    (v->Writable ? 0 : FILE_SUPPORTS_EXTENDED_ATTRIBUTES) |
+                                    FILE_SUPPORTS_EXTENDED_ATTRIBUTES |
                                     FILE_SUPPORTS_OPEN_BY_FILE_ID | FILE_SUPPORTS_SPARSE_FILES;
         out->MaximumComponentNameLength = F2_NAME_MAX;
         out->FileSystemNameLength = fileSystemName.Length;

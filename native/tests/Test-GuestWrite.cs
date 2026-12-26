@@ -43,6 +43,12 @@ public static class Writes {
     [DllImport("kernel32.dll")]
     static extern bool FindClose(IntPtr find);
 
+    [DllImport("ntdll.dll")]
+    static extern int NtSetEaFile(SafeFileHandle file, long[] status, byte[] data, int size);
+    [DllImport("ntdll.dll")]
+    static extern int NtQueryEaFile(SafeFileHandle file, long[] status, [Out] byte[] data, int size, bool single,
+                                    byte[] list, int listSize, IntPtr index, bool restart);
+
     static string step = "";
     static Stopwatch clock = Stopwatch.StartNew();
     static void Begin(string name) { step = name; }
@@ -107,6 +113,7 @@ public static class Writes {
             FileInfo file = item as FileInfo;
             string text = file == null ? "folder" : file.Length + " " + file.LastWriteTimeUtc.Ticks + " " +
                 (item.Attributes & FileAttributes.ReadOnly) + " " + Hash(file.FullName);
+            if (item.Name.StartsWith("ea")) text += " " + Attributes(item.FullName);
             result.Add(item.FullName.Substring(top.Length).TrimStart('\\'), text);
         }
         return result;
@@ -133,6 +140,83 @@ public static class Writes {
         StringBuilder label = new StringBuilder(64), name = new StringBuilder(64);
         Is(GetVolumeInformationW(root, label, 64, out serial, out component, out flags, name, 64), "volume information");
         return label.ToString();
+    }
+
+    // Names and values one after the other. An empty value deletes.
+    static int SetEa(string path, params object[] all) {
+        MemoryStream s = new MemoryStream();
+        for (int i = 0; i < all.Length; i += 2) {
+            byte[] name = Encoding.ASCII.GetBytes((string)all[i]), value = (byte[])all[i + 1];
+            int bytes = 9 + name.Length + value.Length, step = (bytes + 3) & ~3;
+            bool more = i + 2 < all.Length;
+            s.Write(BitConverter.GetBytes(more ? step : 0), 0, 4);
+            s.WriteByte(0);
+            s.WriteByte((byte)name.Length);
+            s.Write(BitConverter.GetBytes((ushort)value.Length), 0, 2);
+            s.Write(name, 0, name.Length);
+            s.WriteByte(0);
+            s.Write(value, 0, value.Length);
+            s.Write(new byte[4], 0, more ? step - bytes : 0);
+        }
+        using (SafeFileHandle h = CreateFileW(path, 0x10, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero)) {
+            if (h.IsInvalid) throw new Win32Exception();
+            return NtSetEaFile(h, new long[2], s.ToArray(), (int)s.Length);
+        }
+    }
+    static string Short(string name, byte[] data, int start, int count) {
+        using (SHA256 sha = SHA256.Create())
+            return name.ToUpperInvariant() + "=" + count + ":" + BitConverter.ToString(sha.ComputeHash(data, start, count), 0, 4) + ";";
+    }
+    static string Attributes(string path) {
+        byte[] data = new byte[65536];
+        using (SafeFileHandle h = CreateFileW(path, 8, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero)) {
+            if (h.IsInvalid) throw new Win32Exception();
+            int status = NtQueryEaFile(h, new long[2], data, data.Length, false, null, 0, IntPtr.Zero, true);
+            if (status == unchecked((int)0xC0000052)) return ""; // None.
+            Is(status == 0, "attributes of " + path + ": " + status.ToString("X"));
+        }
+        string text = "";
+        for (int at = 0, next = 1; next != 0; at += next) {
+            int name = data[at + 5];
+            next = BitConverter.ToInt32(data, at);
+            text += Short(Encoding.ASCII.GetString(data, at + 8, name), data, at + 9 + name, BitConverter.ToUInt16(data, at + 6));
+        }
+        return text;
+    }
+
+    static void ExtendedAttributes(string t) {
+        Begin("extended attributes");
+        string file = t + "ea.txt", folder = t + "ea folder";
+        File.WriteAllText(file, "contents");
+        Directory.CreateDirectory(folder);
+        Func<object[], string> text = all => {
+            string result = "";
+            for (int i = 0; i < all.Length; i += 2) result += Short((string)all[i], (byte[])all[i + 1], 0, ((byte[])all[i + 1]).Length);
+            return result;
+        };
+        foreach (string path in new[] { file, folder }) {
+            DateTime time = File.GetLastWriteTimeUtc(path);
+            Is(Attributes(path) == "", "a new one has attributes");
+            object[] two = { "user.one", Data(1, 5), "USER.TWO", Data(2, 300) };
+            Is(SetEa(path, two) == 0 && Attributes(path) == text(two), "two: " + Attributes(path));
+            // One is too large for the inode. A name with a capital letter.
+            Is(SetEa(path, "USER.ONE", Data(3, 3000), "USER.~41", Data(4, 1)) == 0, "set again");
+            string before = text(new object[] { "USER.TWO", Data(2, 300), "USER.ONE", Data(3, 3000), "USER.~41", Data(4, 1) });
+            Is(Attributes(path) == before, "three: " + Attributes(path));
+            Is(SetEa(path, "USER.THREE", Data(1, 1), "OTHER", Data(1, 1)) == unchecked((int)0x80000013), "a name without USER.");
+            Is(SetEa(path, "USER.THREE", Data(1, 1), "USER.BIG", new byte[40000]) == unchecked((int)0xC0000050), "a value that is too large");
+            Is(Attributes(path) == before, "a refused request changed something");
+            Is(SetEa(path, "USER.TWO", new byte[0], "USER.ONE", new byte[0], "USER.NONE", new byte[0]) == 0, "delete");
+            Is(Attributes(path) == text(new object[] { "USER.~41", Data(4, 1) }), "one: " + Attributes(path));
+            for (int i = 0; i < 40; ++i) Is(SetEa(path, "USER.N" + i % 7, Data(i, 10 * i)) == 0, "change " + i);
+            Is(File.GetLastWriteTimeUtc(path) == time, "the time of the contents changed");
+        }
+        Same(file, Encoding.UTF8.GetBytes("contents"));
+        // They go with the file, and Compare looks at the others again.
+        File.WriteAllText(t + "ea gone", "x");
+        Is(SetEa(t + "ea gone", "USER.A", Data(1, 3500)) == 0, "one more");
+        File.Delete(t + "ea gone");
+        Done();
     }
 
     static void Labels(string root, string work) {
@@ -281,6 +365,7 @@ public static class Writes {
         Labels(root, work);
         Sizes(t);
         Ends(t);
+        ExtendedAttributes(t);
         Holes(t);
         Folders(t);
         Names(t);

@@ -1183,6 +1183,22 @@ static ULONG EncodeTarget(PCWCH text, ULONG units, PUCHAR raw)
     return used > 1 && raw[0] == '/' && raw[1] == '/' ? 0 : used;
 }
 
+/* All attributes of the file at once, as the parser returns them. */
+NTSTATUS F2StoreEa(F2_VCB *v, F2_CCB *c, const FILE_OBJECT *file, const UCHAR *entries, ULONG bytes)
+{
+    NTSTATUS status = Begin(v);
+    if (!NT_SUCCESS(status)) return status;
+    F2_TIME now = Now();
+    ULONG tries = 0;
+    int code;
+    do code = f2_set_xattrs(v->Writer, c->Fcb->Node.ino, entries, bytes, &now);
+    while (Reclaim(v, code, &tries));
+    status = End(v, code);
+    if (v->Writer) Refresh(v, c->Fcb);
+    if (NT_SUCCESS(status)) Report(v, &c->Name, FILE_NOTIFY_CHANGE_EA, FILE_ACTION_MODIFIED);
+    return Finish(v, file, status);
+}
+
 /* The name of the volume. It does not wait for a commit. */
 NTSTATUS F2SetLabel(F2_VCB *v, PIO_STACK_LOCATION sp, const FILE_FS_LABEL_INFORMATION *info)
 {
