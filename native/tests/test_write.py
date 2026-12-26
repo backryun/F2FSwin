@@ -102,6 +102,12 @@ def bind_writer(dll):
     dll.root_node.restype = None
     dll.f2_free_blocks.argtypes = [c.c_void_p]
     dll.f2_free_blocks.restype = c.c_uint64
+    dll.f2_missing_blocks.argtypes = [c.c_void_p, c.c_uint32, c.c_uint64, c.POINTER(c.c_uint64)]
+    dll.f2_missing_blocks.restype = c.c_int
+    dll.f2_promise.argtypes = [c.c_void_p, c.c_uint64]
+    dll.f2_promise.restype = None
+    dll.f2_used_blocks.argtypes = [c.c_void_p]
+    dll.f2_used_blocks.restype = c.c_uint64
     dll.f2_write.argtypes = [c.c_void_p, c.c_uint32, c.c_uint64, c.c_char_p, c.c_uint32,
                              c.POINTER(Time), c.POINTER(c.c_uint32)]
     dll.f2_write.restype = c.c_int
@@ -2145,6 +2151,80 @@ def test_cleaning_when_full(dll, name):
     return wrote
 
 
+def test_promise(dll, name):
+    """Holes that a mapping may fill later get their blocks, whatever other
+    files want. The driver asks for them before it allows the mapping."""
+    disk, done, now = Disk(load(name), mixed=True), c.c_uint32(), c.byref(Time(NOW, 700))
+    disk.log, missing = None, c.c_uint64()
+    with writing(dll, disk) as (volume, writer):
+        model = Tree(volume)
+        if b"reserved.bin" in model.folders[3]:
+            remove(dll, writer, 3, b"reserved.bin")
+            model.remove(3, b"reserved.bin")
+        size = commit(dll, disk, writer).size
+        free, addresses = dll.f2_free_blocks(writer), volume.inode(3).addresses
+        assert free > 40, free
+        # Contents in the inode, one block, the first nodes and many of them.
+        for pages in (0, 1, 5, 930, 930 + 1018, 930 + 2 * 1018 + 1, free // 3):
+            if pages > free // 2:
+                continue
+            ino = create(dll, writer, 3, b"holes")
+            resize(dll, writer, ino, pages * size)
+            assert dll.f2_missing_blocks(writer, ino, pages * size, c.byref(missing)) == OK
+            before = dll.f2_used_blocks(writer)
+            for page in range(pages):
+                write(dll, writer, ino, page * size, b"x")
+            assert dll.f2_used_blocks(writer) - before == missing.value, (pages, missing.value)
+            assert dll.f2_missing_blocks(writer, ino, pages * size, c.byref(missing)) == OK and not missing.value
+            assert dll.f2_missing_blocks(writer, ino, pages * size + 1, c.byref(missing)) == OK
+            assert missing.value <= 5 and (pages or not missing.value), (pages, missing.value)
+            remove(dll, writer, 3, b"holes")
+            commit(dll, disk, writer)
+        assert dll.f2_missing_blocks(writer, 3, 0, c.byref(missing)) == UNSUPPORTED
+
+        pages = dll.f2_free_blocks(writer) // 3
+        ino = create(dll, writer, 3, b"mapped")
+        model.create(3, b"mapped", ino, 0o100644, NOW)
+        resize(dll, writer, ino, pages * size)
+        model.resize(ino, pages * size)
+        write(dll, writer, ino, 7 * size, b"y" * size)
+        model.write(ino, 7 * size, b"y" * size)
+        assert dll.f2_missing_blocks(writer, ino, pages * size, c.byref(missing)) == OK
+        free = dll.f2_free_blocks(writer)
+        dll.f2_promise(writer, missing.value)
+        assert dll.f2_free_blocks(writer) == free - missing.value
+        # Contents and names stop where the promise begins.
+        filler, taken = create(dll, writer, 3, b"filler"), 0
+        model.create(3, b"filler", filler, 0o100644, NOW)
+        for tries in range(40):
+            while (status := dll.f2_write(writer, filler, taken * size, b"f" * size, size, now, c.byref(done))) == OK:
+                model.write(filler, taken * size, b"f" * size)
+                taken += 1
+            if status != FULL or not make_room(dll, disk, writer, tries):
+                break
+        assert status == FULL and dll.f2_free_blocks(writer) == 0, (status, dll.f2_free_blocks(writer))
+        assert taken > (free - missing.value) * 9 // 10 - 20, (taken, free, missing.value)
+        create(dll, writer, 3, b"one more", expected=FULL)
+        # Every page of the mapping still finds a place, in any order.
+        left, order = missing.value, list(range(pages))
+        random.Random(name).shuffle(order)
+        for i, page in enumerate(order):
+            before, data = dll.f2_used_blocks(writer), struct.pack("<I", page) * (size // 4)
+            dll.f2_promise(writer, 0)
+            for tries in range(20):
+                status = dll.f2_write(writer, ino, page * size, data, size, now, c.byref(done))
+                if status != FULL or not make_room(dll, disk, writer, tries):
+                    break
+            assert status == OK, (i, page, status)
+            model.write(ino, page * size, data)
+            left -= dll.f2_used_blocks(writer) - before
+            dll.f2_promise(writer, max(left, 0))
+        assert left == 0, left
+        commit(dll, disk, writer)
+        check_disk(dll, disk, model)
+    return pages
+
+
 def test_not_movable(dll, name):
     """Pinned files stay where they are, and so do blocks with a wrong owner."""
     base = Disk(load(name), mixed=True)
@@ -2591,6 +2671,7 @@ def main():
         ("test_cleaning_at_the_limit", used, "cleaning does not take segments from the reserve"),
         ("test_cleaning_without_room", used, "cleaning leaves room for the nodes that move along"),
         ("test_cleaning_when_full", used, "a worn volume takes as much as it promises"),
+        ("test_promise", [*sizes, "sector-4096-512", *used], "blocks that a mapping was promised are there later"),
         ("test_not_movable", [n for n in used if "4096" in n or "linux" in n],
          "cleaning leaves pinned files and damaged segments alone"),
         ("test_inline_full", ["worn sizes-4096-7.4", "worn combined-7.3.8"],

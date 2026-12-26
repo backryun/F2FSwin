@@ -82,6 +82,7 @@ struct F2_WRITER {
     uint32_t pending[LOGS]; /* Blocks that the commit takes from each log. */
     F2_PENDING view; /* Lets the parser read what is not committed yet. */
     uint64_t blocks; /* Allocated and reserved, as counted by the checkpoint. */
+    uint64_t promised; /* Kept for files that change in memory. */
     uint32_t nodes, inodes;
     uint32_t taken; /* Node numbers that are not free before the next commit. */
     int failed;
@@ -256,6 +257,14 @@ static int points_to_nodes(const F2_VOLUME *v, uint32_t offset)
     uint32_t n = POINTERS(v), last = 5 + 2 * n;
     return offset != XATTR_NODE_OFFSET && (offset == 3 || offset == 4 + n || offset == last ||
         (offset > last && (offset - last - 1) % (n + 1) == 0));
+}
+
+/* Whether the user's share has room for new blocks. */
+static int has_space(const F2_WRITER *w, uint32_t blocks)
+{
+    uint64_t share = le64(w->pack + 8);
+    if (w->blocks > share || blocks > share - w->blocks) return 0;
+    return !w->promised || f2_free_blocks(w) >= blocks;
 }
 
 /* Linux keeps the nodes of directories apart from those of files, and
@@ -705,7 +714,7 @@ static int replace_page(F2_WRITER *w, const F2_NODE *node, uint64_t page, uint32
     }
     if (!at.address) {
         if (v->features & FEATURE_QUOTA) return F2_UNSUPPORTED;
-        if (w->blocks + at.depth - at.found >= le64(w->pack + 8)) return F2_FULL;
+        if (!has_space(w, at.depth - at.found + 1)) return F2_FULL;
         if (node->kind != F2_DIR && check_room(w, data_step, w->reserved) != F2_OK) return F2_FULL;
     }
 
@@ -811,6 +820,12 @@ static uint64_t largest_size(const F2_VOLUME *v)
     return bytes < UINT64_C(1) << 44 ? bytes : UINT64_C(1) << 44;
 }
 
+static int is_fixed_file(const F2_NODE *node, const uint8_t *page)
+{
+    return node->kind != F2_FILE || node->unsupported || node->verity || node->cluster_pages ||
+        (page[3] & INODE_PINNED) || (le32(page + 80) & INODE_FIXED);
+}
+
 /* Read the inode in its current state and make it writable. */
 static int open_file(F2_WRITER *w, uint32_t ino, F2_NODE *node, uint8_t **page)
 {
@@ -818,9 +833,7 @@ static int open_file(F2_WRITER *w, uint32_t ino, F2_NODE *node, uint8_t **page)
     int status = look_node(w, ino, ino, 0, INODE_PAGE, &inode);
     if (status == F2_OK) status = parse_inode(w->v, ino, inode.block, inode.page, 0, node);
     if (status != F2_OK) return status;
-    if (node->kind != F2_FILE || node->unsupported || node->verity || node->cluster_pages ||
-        (inode.page[3] & INODE_PINNED) || (le32(inode.page + 80) & INODE_FIXED))
-        return F2_UNSUPPORTED;
+    if (is_fixed_file(node, inode.page)) return F2_UNSUPPORTED;
     status = check_room(w, data_step, w->keep);
     if (status != F2_OK) return status;
     status = change_node(w, ino, ino, 0, &changed);
@@ -839,7 +852,7 @@ static int leave_inode(F2_WRITER *w, F2_NODE *node, uint8_t *p)
     F2_VOLUME *v = w->v;
     uint32_t bytes = (uint32_t)node->size;
     if (v->features & FEATURE_QUOTA) return F2_UNSUPPORTED;
-    if (w->blocks >= le64(w->pack + 8)) return F2_FULL;
+    if (!has_space(w, 1)) return F2_FULL;
     /* Once the contents are out of the inode, the block has to work out. */
     int status = check_room(w, data_step, w->reserved);
     if (status != F2_OK) return status;
@@ -1251,7 +1264,7 @@ static int check_name_room(const F2_WRITER *w, int adds)
         [HOT_DATA] = 4, [HOT_NODE_LOG] = 6, [WARM_NODE_LOG] = 2, [COLD_NODE_LOG] = 4
     };
     const F2_VOLUME *v = w->v;
-    if (adds && (w->blocks + 8 > le64(w->pack + 8) || w->taken + 8 > v->nat_bytes * 8 * NAT_PER_BLOCK(v)))
+    if (adds && (!has_space(w, 8) || w->taken + 8 > v->nat_bytes * 8 * NAT_PER_BLOCK(v)))
         return F2_FULL;
     return check_room(w, step, w->keep);
 }
@@ -1638,7 +1651,7 @@ static int turn_into_link(F2_WRITER *w, uint32_t parent, const uint8_t *text, ui
     if (status != (directory ? F2_END : F2_OK)) return status == F2_OK ? F2_NOT_EMPTY : status;
     if (!node.inline_data || node.xattr_nid || (!directory && node.size) || node.links != (directory ? 2u : 1u))
         return F2_NOT_EMPTY;
-    if (w->blocks + 8 > le64(w->pack + 8)) return F2_FULL;
+    if (!has_space(w, 8)) return F2_FULL;
     status = check_room(w, step, w->keep);
     if (status == F2_OK) status = change_inode(w, parent, &folder);
     if (status == F2_OK) status = change_inode(w, found.ino, &inode);
@@ -2106,6 +2119,39 @@ int f2_is_changed(const F2_WRITER *w, uint32_t ino)
     return ino ? find_dirty(w, ino) != NULL : w->dirty_count != 0;
 }
 
+int f2_missing_blocks(F2_WRITER *w, uint32_t ino, uint64_t size, uint64_t *blocks)
+{
+    const F2_VOLUME *v = w->v;
+    F2_NODE node;
+    const uint8_t *page;
+    *blocks = 0;
+    if (w->failed) return F2_IO;
+    int status = look_inode(w, ino, &node, &page);
+    if (status != F2_OK) return status;
+    if (is_fixed_file(&node, page) || size > largest_size(v)) return F2_UNSUPPORTED;
+    if (node.inline_data && size <= inline_capacity(&node)) return F2_OK;
+    uint64_t n = POINTERS(v), pages = size / v->block_size + (size % v->block_size != 0);
+    uint64_t total = 1 + (node.xattr_nid != 0) + pages;
+    if (pages > node.addresses) {
+        uint64_t direct = (pages - node.addresses + n - 1) / n, indirect = direct > 2 ? (direct - 2 + n - 1) / n : 0;
+        total += direct + indirect + (indirect > 2);
+    }
+    /* Blocks past the end of the file count as well, which is rare. */
+    uint64_t used = le64(page + 24);
+    if (total > used) *blocks = total - used;
+    return *blocks && (v->features & FEATURE_QUOTA) ? F2_UNSUPPORTED : F2_OK;
+}
+
+void f2_promise(F2_WRITER *w, uint64_t blocks)
+{
+    w->promised = blocks;
+}
+
+uint64_t f2_used_blocks(const F2_WRITER *w)
+{
+    return w->blocks;
+}
+
 /* What Windows may promise to programs. The logs need some of the space for
  * themselves, so it can end before the user's share of the blocks does.
  * Cleaning can turn the rest of the slack into free segments. */
@@ -2119,7 +2165,8 @@ uint64_t f2_free_blocks(const F2_WRITER *w)
     if (slack < BLOCKS_PER_SEGMENT && check_room(w, data_step, w->reserved) != F2_OK) return 0;
     if (w->available > kept) room += (w->available - kept) * BLOCKS_PER_SEGMENT;
     room += slack;
-    return share < room ? share : room;
+    if (room > share) room = share;
+    return room > w->promised ? room - w->promised : 0;
 }
 
 static int pending_node(void *writer, uint32_t nid, uint32_t *owner, const uint8_t **page,

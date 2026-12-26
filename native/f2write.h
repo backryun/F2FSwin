@@ -44,7 +44,17 @@ int f2_writer_open(F2_VOLUME *v, const F2_WRITE_OPS *ops, F2_WRITER **writer);
 int f2_writer_close(F2_WRITER *w);
 /* Whether an inode changed since the last commit, or anything for zero. */
 int f2_is_changed(const F2_WRITER *w, uint32_t ino);
+/* Blocks for new data. What f2_promise keeps does not count. */
 uint64_t f2_free_blocks(const F2_WRITER *w);
+/* What a file of this size still lacks: its holes and the nodes for them.
+ * F2_UNSUPPORTED if the engine cannot write to it. */
+int f2_missing_blocks(F2_WRITER *w, uint32_t ino, uint64_t size, uint64_t *blocks);
+/* Windows can hold contents that nobody could refuse any more. Keep this many
+ * blocks for them, so that other requests end with F2_FULL first. Set it to
+ * zero while such contents are written. */
+void f2_promise(F2_WRITER *w, uint64_t blocks);
+/* Counts nodes and data. The difference tells what a request took. */
+uint64_t f2_used_blocks(const F2_WRITER *w);
 /* Write to a regular file, which grows when the data ends past its size.
  * A gap before the data reads as zero and takes no space. *done counts the
  * bytes accepted before an error. F2_FULL and F2_UNSUPPORTED leave the
