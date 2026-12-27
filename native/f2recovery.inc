@@ -191,6 +191,9 @@ static int scan_log(F2_VOLUME *v, const uint8_t *head, F2_GROW grow)
             status = parse_inode(v, r->ino, block, p, 0, &node);
             if (status != F2_OK) return status;
             r->xattr_nid = node.xattr_nid;
+            r->pages = (uint32_t)((node.size + v->block_size - 1) / v->block_size);
+            r->first = node.inline_data ? UINT32_MAX : node.addresses;
+            for (unsigned k = 0; k < 5; ++k) r->roots[k] = le32(p + INODE_NIDS(v) + 4 * k);
         }
         uint32_t following = le32(footer + 20);
         /* Even the terminator must be a possible next allocation. A
@@ -212,21 +215,58 @@ static int scan_log(F2_VOLUME *v, const uint8_t *head, F2_GROW grow)
     }
 }
 
-/* The latest inode can omit the dentry bit set by an earlier fsync. */
-static int inherit_dentry(F2_VOLUME *v, F2_LOG_NODE *r, const F2_LOG_NODE *prior)
+/* Convert the footer node offset back into a leaf position. Internal
+ * node numbers occupy gaps in the sequence and cannot carry file data. */
+typedef struct {
+    uint32_t slot, root, middle, child, index, ordinal;
+} LOG_PATH;
+
+static int leaf_path(const F2_VOLUME *v, uint32_t offset, LOG_PATH *path)
 {
-    if (!(prior->flags & LOG_FSYNC)) return F2_UNSUPPORTED;
-    int rc = load_page(v, prior->block, NODE_PAGE);
-    if (rc != F2_OK) return rc;
-    rc = load_page(v, r->block, CP_OTHER_PAGE);
-    if (rc != F2_OK) return rc;
-    const uint8_t *a = v->scratch[NODE_PAGE], *b = v->scratch[CP_OTHER_PAGE];
-    uint32_t n = le32(a + 88);
-    if (crc32(SUPER_MAGIC, a, v->block_size) != prior->crc ||
-        crc32(SUPER_MAGIC, b, v->block_size) != r->crc ||
-        le32(a + 68) != le32(b + 68) || !n || n > 255 ||
-        memcmp(a + 84, b + 84, 8 + n)) return F2_BAD;
-    r->flags |= LOG_DENTRY;
+    uint32_t n = POINTERS(v);
+    uint32_t twice = 5 + 2 * n;
+    if (!offset || offset == 3 || offset == twice) return 0;
+    if (offset <= 2) {
+        path->slot = offset - 1;
+        path->ordinal = path->slot;
+    } else if (offset < twice) {
+        uint32_t group = (offset - 3) / (n + 1);
+        path->slot = 2 + group;
+        path->root = 3 + group * (n + 1);
+        if (path->root == offset) return 0;
+        path->index = offset - path->root - 1;
+        path->ordinal = 2 + group * n + path->index;
+    } else {
+        path->slot = 4;
+        path->root = twice;
+        path->child = (offset - twice - 1) / (n + 1);
+        path->middle = twice + 1 + path->child * (n + 1);
+        if (path->child >= n || path->middle == offset) return 0;
+        path->index = offset - path->middle - 1;
+        path->ordinal = 2 + 2 * n + path->child * n + path->index;
+    }
+    return 1;
+}
+
+/* The entry in the inode through which the file reaches a leaf. */
+static uint32_t leaf_slot(const F2_VOLUME *v, const F2_LOG_NODE *r)
+{
+    LOG_PATH path = {0};
+    return leaf_path(v, r->flags >> 3, &path) ? path.slot : 0;
+}
+
+/* Whether the log has a leaf that its inode names and the checkpoint does not
+ * know. */
+static int check_saved(F2_VOLUME *v, uint32_t ino, uint32_t nid, int *missing)
+{
+    uint32_t owner, old = 0;
+    uint8_t version;
+    if (!nid) return F2_OK;
+    int status = checkpoint_nat(v, nid, &owner, &old, &version);
+    if (status != F2_OK || old) return status;
+    for (uint32_t i = 0; i < v->recovery.count; ++i)
+        if (v->log[i].ino == ino && v->log[i].nid == nid) return F2_OK;
+    *missing = 1;
     return F2_OK;
 }
 
@@ -262,6 +302,105 @@ static int check_xattr_prefix(F2_VOLUME *v, const F2_LOG_NODE *latest,
         ? F2_UNSUPPORTED : F2_OK;
 }
 
+/* The same for a change to attributes that already had a node. */
+static int check_unfinished_xattr(F2_VOLUME *v, const F2_LOG_NODE *inode, int *missing)
+{
+    const F2_LOG_NODE *external = NULL, *prior = NULL;
+    for (uint32_t i = v->recovery.count; i; --i) {
+        const F2_LOG_NODE *r = &v->log[i - 1];
+        if (r->ino != inode->ino) continue;
+        if (!external && (r->flags >> 3) == XATTR_NODE_OFFSET) external = r;
+        else if (external && r->nid == r->ino) prior = r;
+        if (prior) break;
+    }
+    if (external > inode) return F2_OK;
+    int status = check_xattr_prefix(v, inode, prior);
+    if (status != F2_UNSUPPORTED) return status == F2_IO ? status : F2_OK;
+    *missing = 1;
+    return F2_OK;
+}
+
+/* A power cut can interrupt an fsync, so that only a part of the nodes at the
+ * end of the log is there. Nobody was told that this file is safe. Leave out
+ * an inode without the new leaves that it names, and nodes without the inode
+ * that would name them. Everywhere else, this means damage. The levels above
+ * the leaves are never in the log. Without any leaf, they are most likely
+ * empty, because the file was cut after somebody wrote there. */
+static int drop_unfinished(F2_VOLUME *v)
+{
+    F2_RECOVERY *view = &v->recovery;
+    while (view->count) {
+        uint32_t ino = v->log[view->count - 1].ino, first = view->count, roots[6] = {0};
+        const F2_LOG_NODE *inode = NULL;
+        int missing = 0;
+        for (; first && v->log[first - 1].ino == ino; --first)
+            if (!inode && v->log[first - 1].nid == ino) inode = &v->log[first - 1];
+        uint32_t end = inode ? (uint32_t)(inode - v->log) + 1 : first;
+        for (uint32_t i = first; !inode && i; --i)
+            if (v->log[i - 1].nid == ino) inode = &v->log[i - 1];
+        if (inode) {
+            memcpy(roots, inode->roots, sizeof(inode->roots));
+            roots[5] = inode->xattr_nid;
+        } else {
+            uint32_t owner, block;
+            uint8_t version;
+            int status = checkpoint_nat(v, ino, &owner, &block, &version);
+            if (status == F2_OK && block) {
+                F2_NODE node;
+                status = f2_inode(v, ino, &node);
+                for (unsigned k = 0; status == F2_OK && k < 5; ++k)
+                    roots[k] = le32(v->scratch[INODE_PAGE] + INODE_NIDS(v) + 4 * k);
+                roots[5] = node.xattr_nid;
+            }
+            if (status != F2_OK) return status;
+        }
+        uint32_t count = view->count;
+        for (uint32_t i = end; i < view->count; ++i) {
+            const F2_LOG_NODE *r = &v->log[i];
+            LOG_PATH path = {0};
+            int xattrs = (r->flags >> 3) == XATTR_NODE_OFFSET;
+            if (r->nid == ino) continue;
+            if (!xattrs && !leaf_path(v, r->flags >> 3, &path)) return F2_BAD;
+            uint32_t slot = xattrs ? 5 : path.slot;
+            if (slot < 2 || xattrs ? roots[slot] == r->nid : roots[slot] != 0) continue;
+            view->count = i;
+            break;
+        }
+        if (end > first) {
+            for (unsigned k = 0; !missing && k < 6; ++k) {
+                if (k >= 2 && k < 5) continue;
+                int status = check_saved(v, ino, roots[k], &missing);
+                if (status != F2_OK) return status;
+            }
+            if (!missing && inode->xattr_nid) {
+                int status = check_unfinished_xattr(v, inode, &missing);
+                if (status != F2_OK) return status;
+            }
+            if (missing) view->count = end - 1;
+        }
+        if (view->count == count) return F2_OK;
+    }
+    return F2_OK;
+}
+
+/* The latest inode can omit the dentry bit set by an earlier fsync. */
+static int inherit_dentry(F2_VOLUME *v, F2_LOG_NODE *r, const F2_LOG_NODE *prior)
+{
+    if (!(prior->flags & LOG_FSYNC)) return F2_UNSUPPORTED;
+    int rc = load_page(v, prior->block, NODE_PAGE);
+    if (rc != F2_OK) return rc;
+    rc = load_page(v, r->block, CP_OTHER_PAGE);
+    if (rc != F2_OK) return rc;
+    const uint8_t *a = v->scratch[NODE_PAGE], *b = v->scratch[CP_OTHER_PAGE];
+    uint32_t n = le32(a + 88);
+    if (crc32(SUPER_MAGIC, a, v->block_size) != prior->crc ||
+        crc32(SUPER_MAGIC, b, v->block_size) != r->crc ||
+        le32(a + 68) != le32(b + 68) || !n || n > 255 ||
+        memcmp(a + 84, b + 84, 8 + n)) return F2_BAD;
+    r->flags |= LOG_DENTRY;
+    return F2_OK;
+}
+
 /* Walk one owner's committed records backwards. Clearing i_xattr_nid
  * retires every older xattr page, even when a later creation used a
  * different nid. Keep those pages in the log for media verification. */
@@ -290,6 +429,68 @@ static int select_xattrs(F2_VOLUME *v, uint32_t *limit, uint32_t first, uint32_t
     if (external && external->nid != latest->xattr_nid) return F2_BAD;
     if (latest->xattr_nid && (!external || latest > external))
         return check_xattr_prefix(v, latest, prior);
+    return F2_OK;
+}
+
+/* Take records out of an index that turned out to be obsolete. */
+static uint32_t keep_selected(const F2_VOLUME *v, uint32_t *ids, uint32_t count)
+{
+    uint32_t kept = 0;
+    for (uint32_t i = 0; i < count; ++i)
+        if (v->log[ids[i]].selected) ids[kept++] = ids[i];
+    return kept;
+}
+
+/* A leaf goes when its file is cut before it, and when the file grows again,
+ * another one takes its place. Linux logs neither, but the inode names all
+ * nodes at the top. Its sizes tell about the ones below. Refuse what stays
+ * ambiguous. A cut that no fsync has seen shows in the number of blocks,
+ * which the write engine compares. */
+static int select_leaves(F2_VOLUME *v, uint32_t *limit, uint32_t first, uint32_t end)
+{
+    F2_LOG_NODE *latest = NULL;
+    uint32_t cut = UINT32_MAX, changed = 0;
+    for (uint32_t j = end; j > first; --j) {
+        uint32_t i = v->by_path[j - 1];
+        F2_LOG_NODE *r = &v->log[i];
+        LOG_PATH path = {0};
+        if (!limit[i]) continue;
+        if (r->nid == r->ino) {
+            if (!latest) latest = r;
+            if (r->pages < cut) cut = r->pages;
+            for (unsigned k = 0; k < 5; ++k)
+                if (r->roots[k] != latest->roots[k]) changed |= 1u << k;
+            continue;
+        }
+        if (!latest || !leaf_path(v, r->flags >> 3, &path)) continue;
+        uint32_t root = latest->roots[path.slot];
+        int gone = !root || (changed & (1u << path.slot)) || (path.slot < 2 && root != r->nid);
+        if (!gone && latest->first != UINT32_MAX)
+            gone = (uint64_t)latest->first + (uint64_t)path.ordinal * POINTERS(v) >= cut;
+        if (!gone && path.slot >= 2) {
+            uint32_t owner, old_root = 0, old_leaf = 0;
+            uint8_t version;
+            int status = checkpoint_nat(v, root, &owner, &old_root, &version);
+            if (status == F2_OK) status = checkpoint_nat(v, r->nid, &owner, &old_leaf, &version);
+            if (status != F2_OK) return status;
+            gone = old_leaf && !old_root; /* An old leaf cannot be below a new node. */
+        }
+        for (uint32_t k = j - 1; !gone && path.slot >= 2 && k > first; --k) {
+            const F2_LOG_NODE *prior = &v->log[v->by_path[k - 1]];
+            if (prior->nid != prior->ino) continue;
+            if (!prior->roots[path.slot] || prior->roots[path.slot] == root) break;
+            /* One fsync writes its nodes in the order of their numbers, so this
+             * leaf came with the inode before it or with the one after it. */
+            gone = r->nid > r->ino;
+            for (uint32_t later = j; !gone && later < end; ++later) {
+                const F2_LOG_NODE *next = &v->log[v->by_path[later]];
+                gone = limit[v->by_path[later]] && next->flags >> 3 == r->flags >> 3;
+            }
+            if (!gone) return F2_UNSUPPORTED;
+        }
+        if (gone) limit[i] = 0;
+    }
+    if (latest) latest->cut = cut;
     return F2_OK;
 }
 
@@ -338,6 +539,7 @@ static int select_log(F2_VOLUME *v)
         while (end < count && v->log[v->by_path[first]].ino == v->log[v->by_path[end]].ino)
             ++end;
         int status = select_xattrs(v, limit, first, end);
+        if (status == F2_OK) status = select_leaves(v, limit, first, end);
         if (status != F2_OK) return status;
         first = end;
     }
@@ -372,9 +574,13 @@ static int select_log(F2_VOLUME *v)
     }
     sort_index(v, LOG_POSITION, v->by_path, selected);
     for (uint32_t j = 1; j < selected; ++j) {
-        const F2_LOG_NODE *a = &v->log[v->by_path[j - 1]], *b = &v->log[v->by_path[j]];
-        if (a->ino == b->ino && (a->flags >> 3) == (b->flags >> 3)) return F2_BAD;
+        F2_LOG_NODE *a = &v->log[v->by_path[j - 1]], *b = &v->log[v->by_path[j]];
+        if (a->ino != b->ino || (a->flags >> 3) != (b->flags >> 3)) continue;
+        if (leaf_slot(v, a) < 2) return F2_BAD;
+        a->selected = 0; /* Cut off and written again between two inodes. */
     }
+    (void)keep_selected(v, v->by_path, selected);
+    selected = keep_selected(v, v->by_nid, selected);
 
     /* Lookups must see the checkpoint until every selected record has
      * been checked against its original NAT entry and inode layout. */
@@ -412,14 +618,12 @@ static int select_log(F2_VOLUME *v)
                 if (!(v->features & FEATURE_INODE_CHECKSUM) &&
                     !same_inode_layout(v, v->scratch[NODE_PAGE], v->scratch[CP_OTHER_PAGE]))
                     return F2_BAD;
-                /* Never silently drop an indirect subtree that is still
-                 * part of the checkpoint or reinterpret its slot layout. */
+                /* What the file no longer names went when it was cut. */
                 const uint8_t *old_ids = v->scratch[NODE_PAGE] + INODE_NIDS(v);
                 const uint8_t *new_ids = v->scratch[CP_OTHER_PAGE] + INODE_NIDS(v);
                 for (unsigned k = 0; k < 5; ++k) {
                     uint32_t id = le32(old_ids + k * 4);
-                    if (id && id != le32(new_ids + k * 4)) return F2_UNSUPPORTED;
-                    if (!id && le32(new_ids + k * 4)) r->new_roots |= (uint8_t)(1u << k);
+                    if (id != le32(new_ids + k * 4) && le32(new_ids + k * 4)) r->new_roots |= (uint8_t)(1u << k);
                 }
             }
         } else {
@@ -536,39 +740,6 @@ static int index_runs(F2_VOLUME *v, uint32_t count)
     return F2_OK;
 }
 
-/* Convert the footer node offset back into a leaf position. Internal
- * node numbers occupy gaps in the sequence and cannot carry file data. */
-typedef struct {
-    uint32_t slot, root, middle, child, index, ordinal;
-} LOG_PATH;
-
-static int leaf_path(const F2_VOLUME *v, uint32_t offset, LOG_PATH *path)
-{
-    uint32_t n = POINTERS(v);
-    uint32_t twice = 5 + 2 * n;
-    if (!offset || offset == 3 || offset == twice) return 0;
-    if (offset <= 2) {
-        path->slot = offset - 1;
-        path->ordinal = path->slot;
-    } else if (offset < twice) {
-        uint32_t group = (offset - 3) / (n + 1);
-        path->slot = 2 + group;
-        path->root = 3 + group * (n + 1);
-        if (path->root == offset) return 0;
-        path->index = offset - path->root - 1;
-        path->ordinal = 2 + group * n + path->index;
-    } else {
-        path->slot = 4;
-        path->root = twice;
-        path->child = (offset - twice - 1) / (n + 1);
-        path->middle = twice + 1 + path->child * (n + 1);
-        if (path->child >= n || path->middle == offset) return 0;
-        path->index = offset - path->middle - 1;
-        path->ordinal = 2 + 2 * n + path->child * n + path->index;
-    }
-    return 1;
-}
-
 /* Existing branches must resolve to the same nid. A missing checkpoint
  * branch may only be filled by a newly allocated leaf at that offset. */
 static int validate_leaf(F2_VOLUME *v, const F2_LOG_NODE *r, const LOG_PATH *path)
@@ -589,31 +760,21 @@ static int validate_leaf(F2_VOLUME *v, const F2_LOG_NODE *r, const LOG_PATH *pat
             if (status != F2_OK) return status;
         }
         nid = le32(v->scratch[NODE_PAGE] + 4 * path->index);
-        if (!nid) return r->created ? F2_OK : F2_BAD;
-        if (r->created) return F2_BAD;
+        if (r->created) return F2_OK; /* Maybe in place of one that was cut off. */
     } else if (r->created != !!(inode && (inode->new_roots & (1u << path->slot)))) {
         return F2_BAD;
     }
     return nid == r->nid ? F2_OK : F2_BAD;
 }
 
-static int validate_new_root(F2_VOLUME *v, uint32_t ino, unsigned slot, uint32_t nid)
+static int validate_new_root(F2_VOLUME *v, uint32_t nid)
 {
     if (!valid_nid(v, nid) || nid <= 3) return F2_BAD;
     uint32_t owner, old;
     uint8_t version;
     int status = checkpoint_nat(v, nid, &owner, &old, &version);
     if (status != F2_OK) return status;
-    if (old || replayed(v, nid)) return F2_BAD;
-    int found = 0;
-    for (uint32_t j = log_path_start(v, ino, 0); j < v->recovery.selected; ++j) {
-        const F2_LOG_NODE *r = &v->log[v->by_path[j]];
-        if (r->ino != ino) break;
-        if (!r->created) continue;
-        LOG_PATH leaf = {0};
-        if (leaf_path(v, r->flags >> 3, &leaf) && leaf.slot == slot) found = 1;
-    }
-    return found ? F2_OK : F2_BAD;
+    return old || replayed(v, nid) ? F2_BAD : F2_OK;
 }
 
 static int validate_log_node(F2_VOLUME *v, F2_LOG_NODE *r, RUN_BUILDER *builder, uint8_t *xattrs)
@@ -652,7 +813,7 @@ static int validate_log_node(F2_VOLUME *v, F2_LOG_NODE *r, RUN_BUILDER *builder,
             for (unsigned j = 0; j < i; ++j)
                 if (le32(ids + 4 * j) == nid) return F2_BAD;
             if (i >= 2 && (r->new_roots & (1u << i))) {
-                status = validate_new_root(v, r->ino, i, nid);
+                status = validate_new_root(v, nid);
                 if (status != F2_OK) return status;
                 continue;
             }
@@ -718,6 +879,19 @@ static int recovery_probe(const F2_VOLUME *v, uint32_t fold, const uint8_t *name
     return F2_OK;
 }
 
+/* Somebody deleted this file again, and another one has its name now. */
+static void drop_logged_file(F2_VOLUME *v, uint32_t ino)
+{
+    for (uint32_t i = log_path_start(v, ino, 0); i < v->recovery.selected && v->log[v->by_path[i]].ino == ino; ++i)
+        v->log[v->by_path[i]].selected = 0;
+}
+
+static void drop_logged_files(F2_VOLUME *v)
+{
+    (void)keep_selected(v, v->by_path, v->recovery.selected);
+    v->recovery.selected = keep_selected(v, v->by_nid, v->recovery.selected);
+}
+
 /* Build the index before publishing any names. In particular, a previous
  * replacement must not hide a checkpoint entry from a later validation. */
 static int prepare_name(F2_VOLUME *v, F2_LOG_NODE *r, F2_NODE *dir)
@@ -767,7 +941,7 @@ static int check_checkpoint_name(F2_VOLUME *v, const F2_NODE *dir, uint32_t pend
     if (status != F2_OK) return status;
     F2_LOG_NODE *r = &v->log[index];
     if (r->replaced) return F2_BAD;
-    if (r->created ? owner != NULL : owner != r) return F2_UNSUPPORTED;
+    if (r->created ? owner >= r : owner != r) return F2_UNSUPPORTED;
     /* A match to the original inode needs no new entry. Clear that
      * temporary marker after the complete parent has been checked. */
     r->replaced = entry->ino;
@@ -821,25 +995,42 @@ static int recover_names(F2_VOLUME *v)
     }
     if (!count) return F2_OK;
     sort_index(v, LOG_HASH, v->by_hash, count);
+    /* Of new files with the same name, only the last one still exists. */
+    dir.ino = 0;
+    for (uint32_t j = 1; j < count; ++j) {
+        const F2_LOG_NODE *r = &v->log[v->by_hash[j]], *before = &v->log[v->by_hash[j - 1]];
+        if (r->parent != before->parent || r->name_hash != before->name_hash) continue;
+        const uint8_t *name = NULL;
+        uint32_t length = 0, index = 0;
+        int status = dir.ino == r->parent ? F2_OK : f2_inode(v, r->parent, &dir);
+        if (status == F2_OK) status = logged_name(v, r, NODE_PAGE, &name, &length);
+        if (status != F2_OK) return status;
+        F2_PROBE probe;
+        uint8_t key[F2_KEY_BYTES];
+        status = recovery_probe(v, dir.casefold, name, length, key, &probe);
+        if (status == F2_OK) status = find_logged_name(v, j, r->parent, &probe, &index);
+        if (status == F2_END) continue;
+        if (status != F2_OK) return status;
+        if (!r->created || !v->log[index].created) return F2_UNSUPPORTED;
+        /* The place of the earlier one, so that a third is found as well. */
+        drop_logged_file(v, v->log[index].ino);
+        for (uint32_t k = 0; k < j; ++k)
+            if (v->by_hash[k] == index) v->by_hash[k] = v->by_hash[j];
+    }
+    drop_logged_files(v);
+    sort_index(v, LOG_HASH, v->by_hash, count);
+    uint32_t distinct = 0;
+    for (uint32_t j = 0; j < count; ++j)
+        if (!j || v->by_hash[j] != v->by_hash[j - 1]) v->by_hash[distinct++] = v->by_hash[j];
+    count = distinct;
+
     dir.ino = 0;
     uint64_t remaining = DIR_MAX_BYTES;
     for (uint32_t j = 0; j < count; ++j) {
         const F2_LOG_NODE *r = &v->log[v->by_hash[j]];
-        if (dir.ino != r->parent) {
-            int status = check_parent(v, r->parent, count, &remaining, &dir);
-            if (status != F2_OK) return status;
-        } else if (r->name_hash == v->log[v->by_hash[j - 1]].name_hash) {
-            const uint8_t *name;
-            uint32_t length, index;
-            int status = logged_name(v, r, NODE_PAGE, &name, &length);
-            if (status != F2_OK) return status;
-            F2_PROBE probe;
-            uint8_t key[F2_KEY_BYTES];
-            status = recovery_probe(v, dir.casefold, name, length, key, &probe);
-            if (status != F2_OK) return status;
-            status = find_logged_name(v, j, r->parent, &probe, &index);
-            if (status != F2_END) return status == F2_OK ? F2_UNSUPPORTED : status;
-        }
+        if (dir.ino == r->parent) continue;
+        int status = check_parent(v, r->parent, count, &remaining, &dir);
+        if (status != F2_OK) return status;
     }
 
     uint32_t names = 0, replacements = 0;
@@ -852,12 +1043,17 @@ static int recover_names(F2_VOLUME *v)
             continue;
         }
         if (r->replaced) {
-            int status = check_replacement(v, r);
-            if (status != F2_OK) return status;
+            /* What was saved of the old file before that does not matter. */
+            drop_logged_file(v, r->replaced);
             v->by_replaced[replacements++] = i;
         }
         v->by_hash[names] = v->by_name[names] = i;
         ++names;
+    }
+    drop_logged_files(v);
+    for (uint32_t i = 0; i < replacements; ++i) {
+        int status = check_replacement(v, &v->log[v->by_replaced[i]]);
+        if (status != F2_OK) return status;
     }
     sort_index(v, LOG_REPLACED, v->by_replaced, replacements);
     for (uint32_t i = 1; i < replacements; ++i)
@@ -874,6 +1070,7 @@ static int recover_view(F2_VOLUME *v, const uint8_t *head, F2_GROW grow, uint8_t
     int status = recover_orphans(v, head, grow);
     if (status != F2_OK) return status;
     status = scan_log(v, head, grow);
+    if (status == F2_OK) status = drop_unfinished(v);
     if (status != F2_OK) return status;
     if (!(v->cp_flags & CP_UNMOUNT) || v->recovery.count) {
         if (!(v->cp_flags & CP_CRC_RECOVERY) || (v->cp_flags & CP_NOCRC_RECOVERY))
@@ -893,6 +1090,7 @@ static int recover_view(F2_VOLUME *v, const uint8_t *head, F2_GROW grow, uint8_t
     }
     if (!v->recovery.count) return F2_OK;
     status = select_log(v);
+    if (status == F2_OK) status = recover_names(v);
     if (status != F2_OK) return status;
     RUN_BUILDER builder = {grow, 0, 0};
     for (uint32_t i = 0; i < v->recovery.count; ++i) {
@@ -901,7 +1099,5 @@ static int recover_view(F2_VOLUME *v, const uint8_t *head, F2_GROW grow, uint8_t
         status = validate_log_node(v, r, &builder, xattrs);
         if (status != F2_OK) return status;
     }
-    status = index_runs(v, builder.count);
-    if (status != F2_OK) return status;
-    return recover_names(v);
+    return index_runs(v, builder.count);
 }

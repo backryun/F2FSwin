@@ -166,10 +166,25 @@ exercise both block sizes with an fsync after the checkpoint.
 
 Replay supports ordinary single-link files with inline data, sparse holes
 and direct, indirect or double-indirect addressing. A logged leaf can
-fill a missing branch in memory. Existing branches must still identify
-the same leaf. A committed name can
+fill a missing branch in memory. A committed name can
 replace a deleted single-link regular file in the same directory when
-its checkpoint inode confirms the old name and parent.
+its checkpoint inode confirms the old name and parent. Of several logged
+files with one name, only the last one exists.
+
+Linux does not log that a file was cut. Nodes that went away with its end can
+still be in the checkpoint and in the log. The inode names all nodes at the
+top, so a leaf below another one is obsolete, and so is a leaf past the
+smallest size that any logged inode has. When neither tells and the order of
+the log does not either, the driver refuses the mount. Linux 7.4 itself applies
+all of them, so its own recovery can bring old contents back into a hole. The
+[test volumes](../tests/fixtures/reuse-7.4.txt) show this.
+
+A reset can interrupt an fsync and leave a part of its nodes. If the last
+inode in the log names a new direct node or attributes that are missing, or if
+nodes at the end have no inode that names them, the driver leaves out that one
+fsync, which never returned to its program. Anywhere else in the log this
+counts as damage. A new indirect node without any leaf is empty. Linux leaves
+one behind when a file is cut before the pages past the cut were saved.
 
 On volumes with `inode_checksum`, every logged inode must contain a
 valid checksum. [Volumes without inode checksums](../tests/fixtures/noic-7.3.8.txt)

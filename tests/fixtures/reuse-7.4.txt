@@ -1,0 +1,83 @@
+SPDX-License-Identifier: GPL-3.0-only
+
+Files that were cut or deleted again before a reset, from Linux 7.4
+
+Block size   Image size   Kernel          Label
+4096         128 MiB      7.4.0 x86_64    REUSE-4096
+16384        256 MiB      7.4.0 arm64     REUSE-16384
+
+Both images have 512 blocks per segment, feature mask 0x968 and no checkpoint
+payload. After a sync, the guest changed these files, each step with an fsync,
+and was reset. reuse_files() in make_reuse_fixture.py names every page that is
+not zero, with the number that it holds.
+
+File         Before the sync                 After it
+roots.bin    five pages: in the inode, in    emptied, then one page below a new
+             both direct nodes and in two    direct node and one below a new
+             leaves of an indirect node      indirect one
+leaf.bin     the same                        cut between the two leaves, then
+                                             one page in a new second leaf
+below.bin    the same                        cut there as well, then one page in
+                                             a third leaf
+again.bin    the same                        as leaf.bin, without an fsync
+                                             between the cut and the new page
+late.bin     the same                        one page in the second leaf without
+                                             the inode, emptied, then one page
+                                             in a new third leaf
+tail.bin     the same                        one page in a third leaf, cut
+                                             between the first two, then one
+                                             page in a fourth leaf
+log.bin      one page                        one page in a new direct node,
+                                             emptied, then one in the inode
+direct.bin   one page                        one page in a new direct node,
+                                             emptied, then the same page again
+swap.bin     one page                        one page in a new indirect node,
+                                             emptied, then one in another leaf
+                                             of a new one
+empty.bin    one page                        one page in a new indirect node that
+                                             nobody saves, then cut before that page
+old.txt      "old"                           "saved", deleted, new file "new"
+twice.txt    "1"                             deleted, new file "2", deleted,
+                                             new file "3"
+
+Emptied files got their new page without an fsync in between. cp_interval keeps
+Linux from writing a checkpoint, and ipu_policy from replacing pages in place.
+
+Linux does not log that a node went away. Its own recovery brings some pages
+back into files that had holes there when they were saved. All other files are
+as before the reset.
+
+Block size 4096, SHA-256 before the reset and after the recovery of Linux 7.4.0
+34d44b459310a4e005547977ecf931bb2fbc0ec63893ff3cd9d89bd48d8ed18a  roots.bin
+98e128624e2a61a74746c7b33f5a329dbfadfd87443738d2a187a2532c211be7
+61e2aaf4fc9ec10095dbbe03de3ee9501172c593e44e53dab0bda49088f5567f  below.bin
+b3c2538886ce61a67f1aa4236b0140b667cabb6d39f2c90d297870c7192ef2af
+35e97f6f52b30aab2212bbad47a4fa19fb16c483e0f44958d848fdbe72572c91  late.bin
+1ac8ad9af7db8184b4bb575c93b25d5cf2b889135284f5d7220cc5b73fc2417d
+7563abb82d49c03faa2c9b4ab8ea76d804572d7f4c76e897bdd746c5a4e24502  tail.bin
+1286d26da9d8e91edce8ad8c972d082612d3dea8e4b399dbcb426a2e643d1c78
+35e97f6f52b30aab2212bbad47a4fa19fb16c483e0f44958d848fdbe72572c91  swap.bin
+997beeee326212942c37eaf9d9b30509762654dab356f127f196aecc91ab7004
+
+Block size 16384, SHA-256 before the reset and after the recovery of Linux 7.4.0
+76889ded1625db6f5a66611980041ed346a39c22a16bbdebd96901ace5ab913c  roots.bin
+67f90bded7585f10e5a1be50a54df0605d226455f1d536ab1694665e9ba0a008
+0b9115118d3ec26d62188bd2315763ab79b33bd934ca7cebe617b02d10be8436  below.bin
+32cc51bdf2d533df5151dc50888d6a0a693ff508581417dd0e52fddd1a1291dd
+b47a3a4ef93f7a9c642fbb68d55a069ada061a056a41a1cb5fcc5b164e0d403f  late.bin
+e0be2cb6474fd5d02e3a4cd395fd47fb219ad0fe4f04bee6942ff3c259a27687
+c4d308b9b4c0e11aa08b7cb9317c725a675dc0b1043d5742fa497687b81b0dec  tail.bin
+779e1df5e5ac78dc71cfef9f7211f177b41d33df99ce3cfb72995bf5e0aa47b6
+b47a3a4ef93f7a9c642fbb68d55a069ada061a056a41a1cb5fcc5b164e0d403f  swap.bin
+eab663d1e78abab0a6758124dd20aa063e95a2ffb0574f4abf62e6d68bf46f44
+
+SHA-256 of the uncompressed images
+
+9418f6ea59bb87d3b6287bf6e03da785303eecfd2cd4e3c76e90e5d6b19abdc5  reuse-4096-7.4.img
+494ce8aa0d1648b509b27d2c11daa5af3a1ecf44f8a8ccb17c4a8a75f19ba24b  reuse-16384-7.4.img
+
+Reproduction
+
+As in sizes-7.4.txt, with the labels REUSE-4096 and REUSE-16384 and with
+native/tests/make_reuse_fixture.py. The script prints the hashes above.
+UUIDs and timestamps vary.

@@ -83,21 +83,38 @@ def check_rejection(lib, raw, chain):
     reject(image, BAD)
     # A child cannot be an internal node, have a conflicting owner,
     # refer to a missing root or reuse a block claimed by another leaf.
-    for offset, value in ((4080, 3 * 8 + 3), (4080, 2041 * 8 + 3), (4080, 0xfffffffb),
-                          (4080, 4 * 8 + 3), (4076, 8), (710 * 4, 6788), (710 * 4, 6144),
-                          (710 * 4, 5119), (710 * 4, 4096), (710 * 4, 0xfffffffe)):
+    for offset, value in ((4080, 3 * 8 + 3), (4080, 2041 * 8 + 3), (4076, 8), (710 * 4, 6788),
+                          (710 * 4, 6144), (710 * 4, 5119), (710 * 4, 4096), (710 * 4, 0xfffffffe)):
         image = Image(raw)
         image.mutate(chain[-1] * 4096 + offset, struct.pack("<I", value))
-        reject(image, BAD)
-    for offset, value in ((4068, 0), (4068, 18), (4068, 19), (4068, 11), (84, 4)):
+        reject(image)
+    # A node at the end that the inode does not name looks like an fsync that
+    # the reset has interrupted. The new indirect node is empty then.
+    image = Image(raw)
+    image.mutate(chain[-1] * 4096 + 4080, struct.pack("<I", 0xfffffffb))
+    with opened(lib, image) as vol:
+        assert lib.replay_count(vol.handle) == len(chain) - 1
+        node = vol.inode(u32(raw, chain[-1] * 4096 + 4076))
+        assert vol.read(node, node.size - 32, 32) == (OK, bytes(32))
+    for offset, value in ((4068, 18), (4068, 19), (4068, 11), (84, 4)):
         change_inode(-2, offset, value)
     change_inode(-4, 92, 0x41414141)
     change_inode(-4, 4080, 3)
+    # A third file with the same name hides the second one as well.
     image = Image(raw)
     rewrite_inode(image, Node(block=chain[146]),
                   lambda n: struct.pack_into("<I11s", n, 88, 11, b"replace.txt"))
+    with opened(lib, image) as vol:
+        entries = dict(walk(vol, vol.inode(3)))
+        assert entries["sub/replace.txt"].ino == 16 and "sub/extra.txt" not in entries
+        for ino in (5, 15):
+            assert vol.dll.f2_inode(vol.handle, ino, c.byref(Node())) == BAD
+    # The old file was saved after the new one got its name.
+    image = Image(raw)
+    rewrite_inode(image, Node(block=chain[146]),
+                  lambda n: n.__setitem__(slice(84, 347), page(raw, chain[149])[84:347]))
     reject(image, UNSUPPORTED)
-    print("PASS segment aliases, cursor and I/O errors, invalid roots, conflicting leaves and duplicate names.")
+    print("PASS segment aliases, cursor and I/O errors, invalid roots, conflicting leaves and reused names.")
 
 
 def check_limit(lib, raw, chain):

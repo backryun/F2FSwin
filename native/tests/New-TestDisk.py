@@ -716,10 +716,11 @@ def write_disk(path, layout=READ_ONLY):
             disk.seek(location)
             disk.write(bytes([generation[0] ^ 1]))
         if layout == EA_CONFLICT:
-            # The replacement xattr node now claims to belong to stable.txt.
+            # An xattr node of update.txt now claims to belong to stable.txt. It
+            # is not the last one in the log, so no reset can explain it.
             validate(original.hexdigest() == EA4.fixture.sha256, "xattr source SHA-256")
-            location = PARTITION_OFFSET + 4639 * 4096 - 20
-            validate(read_at(disk, location, 4) == struct.pack("<I", 14), "external node owner")
+            location = PARTITION_OFFSET + 4626 * 4096 - 20
+            validate(read_at(disk, location, 4) == struct.pack("<I", 5), "external node owner")
             disk.seek(location)
             disk.write(struct.pack("<I", 11))
         if layout == FOLD_CONFLICT:

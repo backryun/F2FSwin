@@ -148,8 +148,11 @@ def errors(dll, raw, b, start, first, offset):
 def grouping(dll, raw, start):
     image = Image(raw)
     rewrite_inode(image, Node(block=start + 3), lambda p: p.__setitem__(slice(92, 107), b"file-028019.txt"))
-    with opened(dll, image, UNSUPPORTED):
-        pass
+    with opened(dll, image) as vol:  # The later file replaces the one that had this name.
+        last = u32(raw, (start + 4) * (1 << u32(raw, 1040)) - 24)
+        assert probe(vol, vol.inode(4), b"file-028019.txt") == last
+        names = list(listing(vol, vol.inode(4)))
+        assert names[-1] == b"file-028019.txt" and b"file-075349.txt" not in names
     # Identical bytes can be replayed under two different parents. Keep
     # the log in its original order even when the parent IDs interleave.
     def relocate(p):

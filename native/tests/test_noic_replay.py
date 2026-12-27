@@ -35,12 +35,9 @@ def check_linux(dll, raw, b):
         image = Image(raw, batch=True)
         if count < 4:
             image.flip((START + count + 1) * b - 8)
-        if count == 3:  # new.bin requires the next direct node.
-            with opened(dll, image, BAD):
-                pass
-            continue
         with opened(dll, image) as vol:
-            assert vol.volume_info()[1] == f"NOIC-{b}" and dll.replay_count(vol.handle) == count
+            # new.bin requires the next direct node, or its fsync never ended.
+            assert vol.volume_info()[1] == f"NOIC-{b}" and dll.replay_count(vol.handle) == (2 if count == 3 else count)
             files = dict(vol.directory(vol.inode(3)))
             assert files.keys() == ({"tiny.txt", "grow.bin", "new.bin"} if count == 4 else {"tiny.txt", "grow.bin"})
             assert vol.read(files["tiny.txt"], 0, 16) == (OK, b"after!\n" if count else b"before\n")

@@ -1745,6 +1745,19 @@ static int map_page(F2_VOLUME *v, const F2_NODE *node, uint8_t inode_version,
                 if (span) *span = 1;
                 if (prefix) *prefix = 1;
             }
+            if (v->recovery.count && depth > 1 && i == depth - 1) {
+                /* The checkpoint may still name a leaf that went away with
+                 * the end of the file, and that another one has replaced. */
+                const F2_LOG_NODE *root = replayed(v, node->ino);
+                uint32_t leaf = missing_leaf(v, node->ino, offsets[i]);
+                if (leaf) block = leaf;
+                else if (root && page_index - path[i] >= root->cut) block = 0;
+                if (!block) {
+                    if (span) *span = direct - path[i];
+                    if (prefix) *prefix = 1 + path[i];
+                    break;
+                }
+            }
             parent_nid = block;
             /* Avoid alternating between NAT and SIT pages for every 4 KiB.
              * Reuse only a fully validated node at the same logical offset.

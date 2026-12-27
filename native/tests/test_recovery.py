@@ -134,9 +134,20 @@ def check_invalid(dll, raw, first):
     reject(2, lambda n: struct.pack_into("<I", n, 84, 7))
     reject(2, lambda n: struct.pack_into("<I", n, 88, 256))
     reject(2, lambda n: n.__setitem__(92, ord("/")))
-    # Replacing an unmodified single-link file is supported. An inode
-    # already selected by the same replay must never be displaced.
-    reject(2, lambda n: struct.pack_into("<I10s", n, 88, 10, b"edited.bin"))
+    # A file can go after its last fsync, and a new one can take the name. In
+    # the log, the last one is right, and nothing of the others is shown.
+    for name, ino in ((b"edited.bin", 4), (b"sparse.bin", None)):
+        image = Image(raw)
+        rewrite_inode(image, Node(block=first + 2),
+                      lambda n: struct.pack_into(f"<I{len(name)}s", n, 88, len(name), name))
+        with opened(dll, image) as vol:
+            expected = dict(RECOVERED)
+            added = expected.pop("added.txt")
+            if ino:
+                expected[name.decode()] = added
+            files = compare(vol, expected)
+            assert files[name.decode()].ino == (7 if ino else 8)
+            assert dll.f2_inode(vol.handle, ino or 7, c.byref(Node())) == BAD
     replacement = Image(raw)
     rewrite_inode(replacement, Node(block=first + 2),
                   lambda n: struct.pack_into("<I8s", n, 88, 8, b"keep.txt"))
@@ -146,7 +157,12 @@ def check_invalid(dll, raw, first):
         compare(vol, expected)
         assert dll.f2_inode(vol.handle, 5, c.byref(Node())) == BAD
     reject(2, lambda n: n.__setitem__(FOOTER + 8, 3))
-    reject(3, lambda n: struct.pack_into("<I", n, 4052, 0))
+    # The leaf at the end could belong to an fsync that never ended.
+    image = Image(raw)
+    rewrite_inode(image, Node(block=first + 3), lambda n: struct.pack_into("<I", n, 4052, 0))
+    with opened(dll, image) as vol:
+        assert dll.replay_count(vol.handle) == 4
+        compare(vol, RECOVERED | {"sparse.bin": bytes(len(RECOVERED["sparse.bin"]))})
     for offset in (368, 396, FOOTER + 4):
         image = Image(raw)
         image.flip((first + 1) * BLOCK_SIZE + offset)
@@ -196,6 +212,7 @@ if __name__ == "__main__":
     bind(lib)
     lib.f2_volume_dirty.argtypes = [c.c_void_p]
     lib.f2_volume_dirty.restype = c.c_int
+    lib.replay_count.argtypes, lib.replay_count.restype = [c.c_void_p], c.c_uint32
     for stem, digest in HASHES.items():
         data = fixture(stem)
         assert hashlib.sha256(data).hexdigest() == digest

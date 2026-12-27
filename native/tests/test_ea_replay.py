@@ -69,10 +69,13 @@ def check_cuts(dll, raw, b):
         with opened(dll, cut(raw, b, count)) as vol:
             assert dll.replay_count(vol.handle) == count
             check_file(vol, b, vol.inode(ino), seed, changed)
-    # A partial write must never return a new prefix with the previous tail.
+    # The inode of the last update is there without the other half of the
+    # attributes. Show the state before that, never a mixture.
     for count in (1, 3, 5, 10, 12, 15, 18):
-        with opened(dll, cut(raw, b, count), BAD, UNSUPPORTED):
-            pass
+        with opened(dll, cut(raw, b, count)) as vol, opened(dll, cut(raw, b, count - 1)) as before:
+            assert dll.replay_count(vol.handle) == count - 1
+            assert dll.same_recovery(vol.handle, before.handle)
+            assert entries(vol).keys() == entries(before).keys()
     # A later fsync on another inode cannot commit the second update.
     image = Image(raw)
     rewrite_inode(image, Node(block=4624), lambda p: p.__setitem__(-16, 1), b)
@@ -127,8 +130,13 @@ def check_layouts(dll, raw, b):
 
 
 def check_errors(dll, raw, b):
-    for address, field, value in ((4638, -20, 11), (4638, -24, 16), (4621, -16, 11),
-                                  (4625, -16, 0xffffffff), (4616, -20, 4), (4612, -16, 3)):
+    # At the end, another owner or number looks like an unfinished fsync.
+    for field, value in ((-20, 11), (-24, 16)):
+        image = Image(raw)
+        image.mutate(4639 * b + field, struct.pack("<I", value))
+        with opened(dll, image) as vol:
+            assert dll.replay_count(vol.handle) == 17
+    for address, field, value in ((4621, -16, 11), (4625, -16, 0xffffffff), (4616, -20, 4), (4612, -16, 3)):
         image = Image(raw)
         image.mutate((address + 1) * b + field, struct.pack("<I", value))
         with opened(dll, image, BAD):

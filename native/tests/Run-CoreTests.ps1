@@ -35,6 +35,7 @@ $tests = @(
     'test_recovery.py'
     'test_orphans.py'
     'test_replay.py'
+    'test_reuse.py'
     'test_fsync.py'
     'test_claims.py'
     'test_dirs.py'

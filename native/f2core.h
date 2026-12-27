@@ -98,6 +98,9 @@ typedef struct {
 typedef struct {
     uint32_t block, nid, ino, flags, crc, parent, replaced, name_hash;
     uint32_t xattr_nid; /* External reference on this inode page, zero on other nodes. */
+    /* Also only of inodes: the other nodes, the size in blocks, the first
+     * page outside, and where the file was cut since the checkpoint. */
+    uint32_t roots[5], pages, first, cut;
     uint8_t version, selected, created, new_roots;
 } F2_LOG_NODE;
 
