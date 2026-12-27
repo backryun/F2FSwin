@@ -1383,7 +1383,6 @@ static int check_default_acl(F2_WRITER *w, const F2_NODE *dir, const uint8_t *in
     uint32_t used = 0, i = 0;
     if (!dir->xattr_nid && (!dir->xattr_words || le32(inode + INODE_NIDS(v) - 4 * dir->xattr_words) != XATTR_MAGIC))
         return F2_OK;
-    /* Attributes never change here, so those of the checkpoint are right. */
     int status = f2_inode(v, dir->ino, &node);
     uint8_t *entries = status == F2_OK ? w->ops.allocate(w->ops.context, F2_XATTR_MAX) : NULL;
     if (!entries) return status == F2_OK ? F2_NO_MEMORY : status;
@@ -1394,6 +1393,55 @@ static int check_default_acl(F2_WRITER *w, const F2_NODE *dir, const uint8_t *in
     }
     w->ops.release(w->ops.context, entries);
     return status;
+}
+
+/* Attributes start in the inode and go on in a node of their own when that
+ * has no room. The last ones are followed by zeros. */
+static int replace_xattrs(F2_WRITER *w, uint32_t ino, const uint8_t *entries, uint32_t bytes, const F2_TIME *now)
+{
+    F2_VOLUME *v = w->v;
+    F2_NODE node;
+    F2_DIRTY *outside, old;
+    const uint8_t *look;
+    uint8_t *p = NULL;
+    uint32_t used, needed = bytes ? XATTR_HEADER_SIZE + bytes + 4 : 0;
+    int status = look_inode(w, ino, &node, &look);
+    if (status != F2_OK) return status;
+    if ((node.kind != F2_FILE && node.kind != F2_DIR) || node.unsupported || (le32(look + 80) & INODE_FIXED) ||
+        check_xattrs(entries, bytes, &used) != F2_OK || used != bytes) return F2_UNSUPPORTED;
+    uint32_t inside = 4 * node.xattr_words;
+    if (needed > inside + NODE_FOOTER(v)) return F2_UNSUPPORTED;
+    int grows = needed > inside && !node.xattr_nid;
+    if ((grows || (node.xattr_nid && needed <= inside)) && (v->features & FEATURE_QUOTA)) return F2_UNSUPPORTED;
+    status = check_name_room(w, grows);
+    if (status != F2_OK) return status;
+
+    uint8_t *area = w->ops.allocate(w->ops.context, inside + v->block_size);
+    if (!area) return F2_NO_MEMORY;
+    memset(area, 0, (size_t)inside + v->block_size);
+    if (bytes) {
+        put32(area, XATTR_MAGIC);
+        put32(area + 4, 1);
+        memcpy(area + XATTR_HEADER_SIZE, entries, bytes);
+    }
+    status = change_inode(w, ino, &p);
+    if (status == F2_OK && inside) memcpy(p + INODE_NIDS(v) - inside, area, inside);
+    if (status == F2_OK && needed > inside) {
+        status = grows ? new_node(w, ino, XATTR_NODE_OFFSET, node.kind != F2_DIR, &outside) :
+            change_node(w, node.xattr_nid, ino, XATTR_NODE_OFFSET, &outside);
+        if (status == F2_OK) memcpy(outside->page, area + inside, NODE_FOOTER(v));
+        if (status == F2_OK) put32(p + 76, outside->nid);
+        else if (status == F2_FULL) status = F2_BAD;
+    } else if (status == F2_OK && node.xattr_nid) {
+        status = look_node(w, node.xattr_nid, ino, XATTR_NODE_OFFSET, NODE_PAGE, &old);
+        if (status == F2_OK) status = drop_node(w, old);
+        put32(p + 76, 0);
+    }
+    w->ops.release(w->ops.context, area);
+    if (status != F2_OK) return status;
+    touch(p, 1, now);
+    seal_inode(v, p);
+    return F2_OK;
 }
 
 static int make_inode(F2_WRITER *w, const F2_NODE *parent, const uint8_t *from, const F2_NAME *name,
@@ -1452,8 +1500,17 @@ static int make_inode(F2_WRITER *w, const F2_NODE *parent, const uint8_t *from, 
     return F2_OK;
 }
 
+/* Take back an inode that has no name yet, and its attributes. */
+static int undo_inode(F2_WRITER *w, uint32_t ino)
+{
+    uint32_t outside = le32(find_dirty(w, ino)->page + 76);
+    int status = outside ? drop_node(w, *find_dirty(w, outside)) : F2_OK;
+    return status == F2_OK ? drop_node(w, *find_dirty(w, ino)) : status;
+}
+
 static int create_name(F2_WRITER *w, uint32_t parent, const uint8_t *text, uint32_t length,
-                       const F2_OWNER *owner, const F2_TIME *now, uint32_t *ino)
+                       const F2_OWNER *owner, const uint8_t *entries, uint32_t bytes, const F2_TIME *now,
+                       uint32_t *ino)
 {
     F2_NODE dir = {0};
     F2_NAME name;
@@ -1473,9 +1530,10 @@ static int create_name(F2_WRITER *w, uint32_t parent, const uint8_t *text, uint3
     if (status == F2_OK) status = change_inode(w, parent, &inode);
     if (status == F2_OK) status = make_inode(w, &dir, inode, &name, owner, now, ino);
     if (status != F2_OK) return status;
-    status = add_name(w, &dir, inode, &name, room, *ino, type);
+    if (bytes) status = replace_xattrs(w, *ino, entries, bytes, now);
+    if (status == F2_OK) status = add_name(w, &dir, inode, &name, room, *ino, type);
     if (status == F2_FULL || status == F2_UNSUPPORTED) {
-        int undone = drop_node(w, *find_dirty(w, *ino));
+        int undone = undo_inode(w, *ino);
         return undone == F2_OK ? status : undone;
     }
     if (status != F2_OK) return status;
@@ -1841,55 +1899,6 @@ int f2_set_status(F2_WRITER *w, uint32_t ino, const F2_STATUS *status)
     return finish_request(w, set_status(w, ino, status));
 }
 
-/* Attributes start in the inode and go on in a node of their own when that
- * has no room. The last ones are followed by zeros. */
-static int replace_xattrs(F2_WRITER *w, uint32_t ino, const uint8_t *entries, uint32_t bytes, const F2_TIME *now)
-{
-    F2_VOLUME *v = w->v;
-    F2_NODE node;
-    F2_DIRTY *outside, old;
-    const uint8_t *look;
-    uint8_t *p = NULL;
-    uint32_t used, needed = bytes ? XATTR_HEADER_SIZE + bytes + 4 : 0;
-    int status = look_inode(w, ino, &node, &look);
-    if (status != F2_OK) return status;
-    if ((node.kind != F2_FILE && node.kind != F2_DIR) || node.unsupported || (le32(look + 80) & INODE_FIXED) ||
-        check_xattrs(entries, bytes, &used) != F2_OK || used != bytes) return F2_UNSUPPORTED;
-    uint32_t inside = 4 * node.xattr_words;
-    if (needed > inside + NODE_FOOTER(v)) return F2_UNSUPPORTED;
-    int grows = needed > inside && !node.xattr_nid;
-    if ((grows || (node.xattr_nid && needed <= inside)) && (v->features & FEATURE_QUOTA)) return F2_UNSUPPORTED;
-    status = check_name_room(w, grows);
-    if (status != F2_OK) return status;
-
-    uint8_t *area = w->ops.allocate(w->ops.context, inside + v->block_size);
-    if (!area) return F2_NO_MEMORY;
-    memset(area, 0, (size_t)inside + v->block_size);
-    if (bytes) {
-        put32(area, XATTR_MAGIC);
-        put32(area + 4, 1);
-        memcpy(area + XATTR_HEADER_SIZE, entries, bytes);
-    }
-    status = change_inode(w, ino, &p);
-    if (status == F2_OK && inside) memcpy(p + INODE_NIDS(v) - inside, area, inside);
-    if (status == F2_OK && needed > inside) {
-        status = grows ? new_node(w, ino, XATTR_NODE_OFFSET, node.kind != F2_DIR, &outside) :
-            change_node(w, node.xattr_nid, ino, XATTR_NODE_OFFSET, &outside);
-        if (status == F2_OK) memcpy(outside->page, area + inside, NODE_FOOTER(v));
-        if (status == F2_OK) put32(p + 76, outside->nid);
-        else if (status == F2_FULL) status = F2_BAD;
-    } else if (status == F2_OK && node.xattr_nid) {
-        status = look_node(w, node.xattr_nid, ino, XATTR_NODE_OFFSET, NODE_PAGE, &old);
-        if (status == F2_OK) status = drop_node(w, old);
-        put32(p + 76, 0);
-    }
-    w->ops.release(w->ops.context, area);
-    if (status != F2_OK) return status;
-    touch(p, 1, now);
-    seal_inode(v, p);
-    return F2_OK;
-}
-
 int f2_set_xattrs(F2_WRITER *w, uint32_t ino, const uint8_t *entries, uint32_t bytes, const F2_TIME *now)
 {
     if (w->failed) return F2_IO;
@@ -1898,12 +1907,12 @@ int f2_set_xattrs(F2_WRITER *w, uint32_t ino, const uint8_t *entries, uint32_t b
 }
 
 int f2_create(F2_WRITER *w, uint32_t parent, const uint8_t *name, uint32_t length,
-              const F2_OWNER *owner, const F2_TIME *now, uint32_t *ino)
+              const F2_OWNER *owner, const uint8_t *entries, uint32_t bytes, const F2_TIME *now, uint32_t *ino)
 {
     *ino = 0;
     if (w->failed) return F2_IO;
     w->keep = w->reserved;
-    int status = finish_request(w, create_name(w, parent, name, length, owner, now, ino));
+    int status = finish_request(w, create_name(w, parent, name, length, owner, entries, bytes, now, ino));
     if (status != F2_OK) *ino = 0;
     return status;
 }

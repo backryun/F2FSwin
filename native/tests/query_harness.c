@@ -2383,6 +2383,74 @@ static void ChangedAttributes(void)
     ccb.Access &= ~FILE_WRITE_EA;
 }
 
+static F2_NEW_EA newEa;
+
+static NTSTATUS NewEa(PVOID list, ULONG size, const F2_NODE *old, ULONG options)
+{
+    IRP create = {0};
+    IO_STACK_LOCATION stack = {0};
+    create.AssociatedIrp.SystemBuffer = list;
+    stack.Parameters.Create.EaLength = size;
+    stack.Parameters.Create.Options = options;
+    if (newEa.Entries) ExFreePoolWithTag(newEa.Entries, F2_TAG);
+    RtlZeroMemory(&newEa, sizeof(newEa));
+    return F2NewEa(&volume, &create, &stack, old, &newEa);
+}
+
+/* A list in a create request, for a new file and for one that it replaces. */
+static void CreatedAttributes(void)
+{
+    DECLSPEC_ALIGN(4) static UCHAR list[F2_XATTR_MAX + 512];
+    static UCHAR hidden[F2_XATTR_MAX], value[F2_XATTR_MAX];
+    uint32_t used, kept = 0, size = volume.Fs.block_size;
+    ULONG n;
+    Check(f2_xattrs(&volume.Fs, &fcb.Node, list, sizeof(list), &used) == F2_OK);
+    for (ULONG at = 0, step; at < used; at += step) {
+        step = (4u + list[at + 1] + list[at + 2] + (list[at + 3] << 8) + 3u) & ~3u;
+        if (list[at] == 1) continue;
+        memcpy(hidden + kept, list + at, step);
+        kept += step;
+    }
+    Check(kept && kept < used);
+    Check(NewEa(NULL, 0, NULL, FILE_NO_EA_KNOWLEDGE) == STATUS_SUCCESS && !newEa.Entries);
+    n = ChangeEa(list, "user.new", "ab", 2, TRUE);
+    n += ChangeEa(list + n, "$Kernel.Purge.X", "xyz", 3, TRUE);
+    n += ChangeEa(list + n, "USER.GONE", NULL, 0, TRUE);
+    n += ChangeEa(list + n, "USER.A1", "1", 1, FALSE);
+    Check(NewEa(list, n, NULL, FILE_NO_EA_KNOWLEDGE) == STATUS_ACCESS_DENIED);
+    Check(NewEa(list, n, NULL, 0) == STATUS_SUCCESS);
+    Check(newEa.Bytes == 20 && !memcmp(newEa.Entries, "\1\3\2\0newab\0\0\0\1\2\1\0a11\0", 20));
+    /* Those that Windows does not see stay with the old file. */
+    Check(NewEa(list, n, &fcb.Node, 0) == STATUS_SUCCESS && newEa.Bytes == kept + 20);
+    Check(!memcmp(newEa.Entries, hidden, kept) && !memcmp(newEa.Entries + kept, "\1\3\2\0newab\0\0\0\1\2\1\0a11\0", 20));
+    n = ChangeEa(list, "USER.GONE", NULL, 0, FALSE);
+    Check(NewEa(list, n, &fcb.Node, 0) == STATUS_SUCCESS && newEa.Bytes == kept);
+    Check(NewEa(list, n, NULL, 0) == STATUS_SUCCESS && newEa.Entries && !newEa.Bytes);
+
+    /* Programs try again without attributes if the volume cannot keep them all. */
+    static const char *bad[] = {"FOO", "$CI.X", "$KERNEL", "$KERNEL.", "USER.", "USER.A:B", "USER.~61"};
+    for (ULONG i = 0; i < RTL_NUMBER_OF(bad); ++i) {
+        n = ChangeEa(list, "USER.FINE", "x", 1, TRUE);
+        n += ChangeEa(list + n, bad[i], "x", 1, FALSE);
+        Check(NewEa(list, n, i % 2 ? &fcb.Node : NULL, 0) == STATUS_EAS_NOT_SUPPORTED);
+    }
+    n = ChangeEa(list, "USER.X", "x", 1, FALSE);
+    Check(NewEa(list, n - 1, NULL, 0) == STATUS_EA_LIST_INCONSISTENT);
+    Check(NewEa(NULL, n, NULL, 0) == STATUS_EA_LIST_INCONSISTENT);
+    ((PFILE_FULL_EA_INFORMATION)list)->Flags = FILE_NEED_EA;
+    Check(NewEa(list, n, NULL, 0) == STATUS_EAS_NOT_SUPPORTED);
+    volume.Fs.block_size = F2_BLOCK;
+    ULONG room = fcb.Node.xattr_words * 4 + F2_BLOCK - 24 - 24 - 4 - kept;
+    n = ChangeEa(list, "USER.FULL", value, (USHORT)(room - 8), FALSE);
+    Check(NewEa(list, n, &fcb.Node, 0) == STATUS_SUCCESS && newEa.Bytes == kept + room);
+    n = ChangeEa(list, "USER.FULL", value, (USHORT)(room - 7), FALSE);
+    Check(NewEa(list, n, &fcb.Node, 0) == STATUS_EAS_NOT_SUPPORTED);
+    n = ChangeEa(list, "USER.FULL", value, F2_XATTR_MAX - 1, FALSE);
+    Check(NewEa(list, n, NULL, 0) == STATUS_EAS_NOT_SUPPORTED);
+    volume.Fs.block_size = size;
+    Check(NewEa(NULL, 0, NULL, 0) == STATUS_SUCCESS);
+}
+
 static void ExtendedAttributes(void)
 {
     DECLSPEC_ALIGN(4) UCHAR list[512] = {0};
@@ -2450,6 +2518,7 @@ static void ExtendedAttributes(void)
     Check(EaQuery(0, 0, NULL, 0, 100) == STATUS_SUCCESS);
     EaRow(0, 0, "USER.~7E~2F~C3~A9._-0", "last", 4);
     ChangedAttributes();
+    CreatedAttributes();
     fcb.Node.xattr_words = 0;
     Check(EaQuery(SL_RESTART_SCAN, 0, NULL, 0, 100) == STATUS_NO_EAS_ON_FILE);
     fcb.Node.xattr_words = 1;

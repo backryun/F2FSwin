@@ -392,7 +392,7 @@ static NTSTATUS OpenTarget(F2_VCB *v, PFILE_OBJECT file, F2_CCB *c, NTSTATUS sta
     return STATUS_SUCCESS;
 }
 
-NTSTATUS F2Open(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp, PULONG_PTR result)
+static NTSTATUS Open(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp, F2_NEW_EA *ea, PULONG_PTR result)
 {
     PFILE_OBJECT file = sp->FileObject;
     ULONG opt = sp->Parameters.Create.Options;
@@ -412,8 +412,6 @@ NTSTATUS F2Open(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp, PULONG_PTR result)
         (disposition != FILE_OPEN && disposition != FILE_OPEN_IF) || FlagOn(access, mutations)))
         return STATUS_MEDIA_WRITE_PROTECTED;
     if (disposition > FILE_MAXIMUM_DISPOSITION || (overwrite && directory)) return STATUS_INVALID_PARAMETER;
-    if (sp->Parameters.Create.EaLength != 0)
-        return v->Writable ? STATUS_EAS_NOT_SUPPORTED : STATUS_NOT_SUPPORTED;
 
     F2_CCB *c = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*c), F2_TAG);
     if (!c) return STATUS_INSUFFICIENT_RESOURCES;
@@ -426,7 +424,8 @@ NTSTATUS F2Open(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp, PULONG_PTR result)
     } else if (existed && disposition == FILE_CREATE) {
         status = c->Volume ? STATUS_ACCESS_DENIED : STATUS_OBJECT_NAME_COLLISION;
     } else if (status == STATUS_OBJECT_NAME_NOT_FOUND && disposition != FILE_OPEN && disposition != FILE_OVERWRITE) {
-        status = v->Writable ? F2CreateFile(v, sp, c, directory, &node) : STATUS_MEDIA_WRITE_PROTECTED;
+        status = v->Writable ? F2NewEa(v, irp, sp, NULL, ea) : STATUS_MEDIA_WRITE_PROTECTED;
+        if (NT_SUCCESS(status)) status = F2CreateFile(v, sp, c, directory, ea, &node);
         *result = FILE_CREATED;
     }
     if (NT_SUCCESS(status) && !target && (node.kind == F2_DIR || c->LinkDirectory) && FlagOn(opt, FILE_NON_DIRECTORY_FILE))
@@ -443,6 +442,7 @@ NTSTATUS F2Open(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp, PULONG_PTR result)
             if (overwrite || FlagOn(access, FILE_WRITE_DATA | FILE_APPEND_DATA)) status = STATUS_ACCESS_DENIED;
             if (FlagOn(opt, FILE_DELETE_ON_CLOSE)) status = STATUS_CANNOT_DELETE;
         }
+        if (NT_SUCCESS(status) && overwrite) status = F2NewEa(v, irp, sp, &node, ea);
     }
     if (FlagOn(access, MAXIMUM_ALLOWED)) {
         access = (access & ~MAXIMUM_ALLOWED) | FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
@@ -500,7 +500,7 @@ NTSTATUS F2Open(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp, PULONG_PTR result)
     if (FlagOn(sp->Flags, SL_CASE_SENSITIVE)) SetFlag(file->Flags, FO_OPENED_CASE_SENSITIVE);
     if (!overwrite || !existed) return STATUS_SUCCESS;
     *result = disposition == FILE_SUPERSEDE ? FILE_SUPERSEDED : FILE_OVERWRITTEN;
-    status = F2Overwrite(v, irp, sp, c);
+    status = F2Overwrite(v, irp, sp, c, ea);
     if (!NT_SUCCESS(status)) {
         F2_CLOSED closed = {0};
         (void)F2ReleaseFile(v, file, NULL, &closed);
@@ -508,5 +508,13 @@ NTSTATUS F2Open(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp, PULONG_PTR result)
         F2FreeClosed(&closed);
         F2AcquireGate(v);
     }
+    return status;
+}
+
+NTSTATUS F2Open(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp, PULONG_PTR result)
+{
+    F2_NEW_EA ea = {0};
+    NTSTATUS status = Open(v, irp, sp, &ea, result);
+    if (ea.Entries) ExFreePoolWithTag(ea.Entries, F2_TAG);
     return status;
 }

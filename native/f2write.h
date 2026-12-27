@@ -82,9 +82,10 @@ int f2_set_xattrs(F2_WRITER *w, uint32_t ino, const uint8_t *entries, uint32_t b
  * name has changed. F2_END means that there is no such name. After F2_FULL,
  * F2_EXISTS, F2_NOT_EMPTY and F2_UNSUPPORTED the writer is usable, too.
  *
- * Create an empty regular file or a directory. */
+ * Create an empty regular file or a directory, with extended attributes like
+ * those of f2_set_xattrs if there are any. */
 int f2_create(F2_WRITER *w, uint32_t parent, const uint8_t *name, uint32_t length,
-              const F2_OWNER *owner, const F2_TIME *now, uint32_t *ino);
+              const F2_OWNER *owner, const uint8_t *entries, uint32_t bytes, const F2_TIME *now, uint32_t *ino);
 /* Give a file or a symbolic link one more name. */
 int f2_link(F2_WRITER *w, uint32_t ino, uint32_t parent, const uint8_t *name, uint32_t length, const F2_TIME *now);
 /* Turn an empty file or directory, as f2_create makes it, into a symbolic

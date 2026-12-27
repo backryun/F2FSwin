@@ -337,10 +337,70 @@ static BOOLEAN ReplaceEa(PUCHAR raw, PULONG used, const UCHAR *name, UCHAR lengt
     return TRUE;
 }
 
+/* Put a list from Windows into the entries. *done ends at the first one that
+ * is wrong. Windows keeps attributes of its own in programs, and as on NTFS,
+ * a new file does not get those from anybody else. */
+static NTSTATUS MergeEa(PUCHAR raw, PULONG used, PVOID list, ULONG left, BOOLEAN create, PULONG_PTR done)
+{
+    if (!list) return STATUS_EA_LIST_INCONSISTENT;
+    for (PUCHAR entry = list;;) {
+        PFILE_FULL_EA_INFORMATION p = (PFILE_FULL_EA_INFORMATION)entry;
+        UCHAR name[EA_NAME_LIMIT];
+        if (left < EA_HEADER + 1u) return STATUS_EA_LIST_INCONSISTENT;
+        ULONG n = p->EaNameLength, bytes = EA_HEADER + n + 1u + p->EaValueLength, step = p->NextEntryOffset;
+        if (bytes > left || p->EaName[n] || (step && (step < bytes || step >= left || (step & 3))))
+            return STATUS_EA_LIST_INCONSISTENT;
+        if (!CleanName((PUCHAR)p->EaName, n)) return STATUS_INVALID_EA_NAME;
+        if (!create || n <= 8 || !RtlEqualMemory(p->EaName, "$KERNEL.", 8)) {
+            UCHAR length = DecodeName((PUCHAR)p->EaName, n, name);
+            if (!length) return STATUS_INVALID_EA_NAME;
+            if (p->Flags) return STATUS_INVALID_PARAMETER; /* There is no place for them. */
+            if (!ReplaceEa(raw, used, name, length, (PUCHAR)p->EaName + n + 1, p->EaValueLength))
+                return STATUS_EA_TOO_LARGE;
+        }
+        if (!step) return STATUS_SUCCESS;
+        entry += step;
+        left -= step;
+        *done += step;
+    }
+}
+
+/* See f2_set_xattrs. */
+static BOOLEAN FitsEa(const F2_VCB *v, const F2_NODE *node, ULONG used)
+{
+    return used + 28u <= node->xattr_words * 4u + v->Fs.block_size - 24u;
+}
+
+/* The attributes for a new file, or for an old one that a program overwrites.
+ * On that one, they replace all that Windows can see. Programs that copy files
+ * try again without attributes after STATUS_EAS_NOT_SUPPORTED, so use it for
+ * everything that this volume cannot keep. */
+NTSTATUS F2NewEa(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp, const F2_NODE *old, F2_NEW_EA *ea)
+{
+    ULONG used = 0, length = sp->Parameters.Create.EaLength;
+    ULONG_PTR done = 0;
+    if (!length) return STATUS_SUCCESS;
+    if (FlagOn(sp->Parameters.Create.Options, FILE_NO_EA_KNOWLEDGE)) return STATUS_ACCESS_DENIED;
+    NTSTATUS status = old ? LoadEa(v, old, &used) : STATUS_SUCCESS;
+    if (!NT_SUCCESS(status)) return status;
+    ea->Entries = ExAllocatePool2(POOL_FLAG_PAGED, F2_XATTR_MAX, F2_TAG);
+    if (!ea->Entries) return STATUS_INSUFFICIENT_RESOURCES;
+    for (ULONG at = 0, size; at < used; at += size) {
+        const UCHAR *p = v->Scratch->xattrs + at;
+        size = Aligned(4u + p[1] + (p[2] | p[3] << 8));
+        if (p[0] == USER_INDEX) continue;
+        RtlCopyMemory(ea->Entries + ea->Bytes, p, size);
+        ea->Bytes += size;
+    }
+    status = MergeEa(ea->Entries, &ea->Bytes, irp->AssociatedIrp.SystemBuffer, length, TRUE, &done);
+    if (NT_SUCCESS(status) && old && !FitsEa(v, old, ea->Bytes)) status = STATUS_EA_TOO_LARGE;
+    return NT_SUCCESS(status) || status == STATUS_EA_LIST_INCONSISTENT ? status : STATUS_EAS_NOT_SUPPORTED;
+}
+
 /* Either all changes of a request happen or none. */
 NTSTATUS F2SetEa(F2_VCB *v, F2_CCB *ccb, PIO_STACK_LOCATION sp, PVOID list, PULONG_PTR written)
 {
-    ULONG left = sp->Parameters.SetEa.Length, used;
+    ULONG used;
     if (!v->Writable) return STATUS_MEDIA_WRITE_PROTECTED;
     if (ccb->Volume || !ccb->Fcb) return STATUS_INVALID_PARAMETER;
     if (!FlagOn(ccb->Access, FILE_WRITE_EA)) return STATUS_ACCESS_DENIED;
@@ -352,28 +412,8 @@ NTSTATUS F2SetEa(F2_VCB *v, F2_CCB *ccb, PIO_STACK_LOCATION sp, PVOID list, PULO
     PUCHAR raw = ExAllocatePool2(POOL_FLAG_PAGED, F2_XATTR_MAX, F2_TAG);
     if (!raw) return STATUS_INSUFFICIENT_RESOURCES;
     RtlCopyMemory(raw, v->Scratch->xattrs, used);
-    for (PUCHAR entry = list;;) {
-        PFILE_FULL_EA_INFORMATION p = (PFILE_FULL_EA_INFORMATION)entry;
-        UCHAR name[EA_NAME_LIMIT];
-        status = STATUS_EA_LIST_INCONSISTENT;
-        if (left < EA_HEADER + 1u) break;
-        ULONG n = p->EaNameLength, bytes = EA_HEADER + n + 1u + p->EaValueLength, step = p->NextEntryOffset;
-        if (bytes > left || p->EaName[n] || (step && (step < bytes || step >= left || (step & 3)))) break;
-        status = STATUS_INVALID_EA_NAME;
-        UCHAR length = CleanName((PUCHAR)p->EaName, n) ? DecodeName((PUCHAR)p->EaName, n, name) : 0;
-        if (!length) break;
-        status = STATUS_INVALID_PARAMETER;
-        if (p->Flags) break; /* There is no place for them. */
-        status = STATUS_EA_TOO_LARGE;
-        if (!ReplaceEa(raw, &used, name, length, (PUCHAR)p->EaName + n + 1, p->EaValueLength)) break;
-        status = STATUS_SUCCESS;
-        if (!step) break;
-        entry += step;
-        left -= step;
-        *written += step;
-    }
-    /* See f2_set_xattrs. */
-    if (NT_SUCCESS(status) && used + 28u > node->xattr_words * 4u + v->Fs.block_size - 24u) status = STATUS_EA_TOO_LARGE;
+    status = MergeEa(raw, &used, list, sp->Parameters.SetEa.Length, FALSE, written);
+    if (NT_SUCCESS(status) && !FitsEa(v, node, used)) status = STATUS_EA_TOO_LARGE;
     if (NT_SUCCESS(status)) {
         *written = 0;
         status = F2StoreEa(v, ccb, sp->FileObject, raw, used);

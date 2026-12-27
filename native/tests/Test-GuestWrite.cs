@@ -48,6 +48,13 @@ public static class Writes {
     [DllImport("ntdll.dll")]
     static extern int NtQueryEaFile(SafeFileHandle file, long[] status, [Out] byte[] data, int size, bool single,
                                     byte[] list, int listSize, IntPtr index, bool restart);
+    [StructLayout(LayoutKind.Sequential)]
+    struct ObjectAttributes { public int Size; public IntPtr Root, Name; public uint Flags; public IntPtr Security, Quality; }
+    [DllImport("ntdll.dll")]
+    static extern int NtCreateFile(out SafeFileHandle file, uint access, ref ObjectAttributes attributes, long[] status, IntPtr size,
+                                   uint flags, uint share, uint disposition, uint options, byte[] list, int listSize);
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern bool CreateDirectoryExW(string template, string path, IntPtr security);
 
     static string step = "";
     static Stopwatch clock = Stopwatch.StartNew();
@@ -143,7 +150,7 @@ public static class Writes {
     }
 
     // Names and values one after the other. An empty value deletes.
-    static int SetEa(string path, params object[] all) {
+    static byte[] List(object[] all) {
         MemoryStream s = new MemoryStream();
         for (int i = 0; i < all.Length; i += 2) {
             byte[] name = Encoding.ASCII.GetBytes((string)all[i]), value = (byte[])all[i + 1];
@@ -158,9 +165,13 @@ public static class Writes {
             s.Write(value, 0, value.Length);
             s.Write(new byte[4], 0, more ? step - bytes : 0);
         }
+        return s.ToArray();
+    }
+    static int SetEa(string path, params object[] all) {
+        byte[] list = List(all);
         using (SafeFileHandle h = CreateFileW(path, 0x10, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero)) {
             if (h.IsInvalid) throw new Win32Exception();
-            return NtSetEaFile(h, new long[2], s.ToArray(), (int)s.Length);
+            return NtSetEaFile(h, new long[2], list, list.Length);
         }
     }
     static string Short(string name, byte[] data, int start, int count) {
@@ -184,16 +195,125 @@ public static class Writes {
         return text;
     }
 
+    static string Text(object[] all) {
+        string result = "";
+        for (int i = 0; i < all.Length; i += 2) result += Short((string)all[i], (byte[])all[i + 1], 0, ((byte[])all[i + 1]).Length);
+        return result;
+    }
+
+    // What NtCreateFile returns. When it opens the file, the second half tells
+    // how: 0 replaced it, 1 opened it, 2 made a new one, and 3 emptied it.
+    static string Create(string path, uint disposition, uint options, params object[] all) {
+        path = "\\??\\" + path;
+        IntPtr text = Marshal.StringToHGlobalUni(path), name = Marshal.AllocHGlobal(2 * IntPtr.Size);
+        try {
+            Marshal.WriteInt32(name, path.Length * 0x20002);
+            Marshal.WriteIntPtr(name, IntPtr.Size, text);
+            ObjectAttributes attributes = new ObjectAttributes { Size = Marshal.SizeOf(typeof(ObjectAttributes)), Name = name, Flags = 0x40 };
+            byte[] list = List(all);
+            long[] result = new long[2];
+            SafeFileHandle h;
+            int status = NtCreateFile(out h, 0x100002, ref attributes, result, IntPtr.Zero, 0x80, 7, disposition, options | 0x20, list, list.Length);
+            using (h) return status.ToString("X") + (status == 0 ? " " + result[1] : "");
+        } finally {
+            Marshal.FreeHGlobal(name);
+            Marshal.FreeHGlobal(text);
+        }
+    }
+
+    // A new file gets its attributes together with its name.
+    static void NewAttributes(string t, bool ntfs) {
+        Begin("attributes of new files" + (ntfs ? ", on NTFS" : ""));
+        t += "ea new\\";
+        Directory.CreateDirectory(t);
+        object[] two = { "user.one", Data(1, 5), "USER.TWO", Data(2, 300) }, large = { "USER.LARGE", Data(3, 3500) };
+        object[] some = { "USER.KEPT", Data(4, 9), "$KERNEL.X", Data(5, 5), "USER.EMPTY", new byte[0] }, kept = { "USER.KEPT", Data(4, 9) };
+        const uint file = 0x40, folder = 1, through = 2, blind = 0x200;
+        int number = 0;
+        foreach (uint kind in new[] { file, folder, file | through }) {
+            foreach (uint disposition in kind == folder ? new uint[] { 2, 3 } : new uint[] { 0, 2, 3, 5 }) {
+                foreach (object[] all in new[] { two, large, some }) {
+                    string path = t + "ea " + ++number, made = Create(path, disposition, kind, all);
+                    Is(made == "0 2" && Attributes(path) == Text(all == some ? kept : all), made + ", new " + Attributes(path));
+                    Is(Create(path, 1, kind, "A:B", Data(6, 6)) == "0 1" && Create(path, 3, kind, two) == "0 1", "open");
+                    Is(Create(path, 2, kind, two) == "C0000035", "create again");
+                    Is(Attributes(path) == Text(all == some ? kept : all), "an open changed attributes");
+                }
+            }
+        }
+        // Those of the old contents go with them.
+        string old = t + "ea old";
+        File.WriteAllText(old, "old contents");
+        Is(SetEa(old, "USER.OLD", Data(7, 7)) == 0, "set");
+        string before = Attributes(old);
+        Is(Create(old, 4, file | blind, two) == "C0000022" && Create(t + "ea blind", 2, file | blind, two) == "C0000022", "a blind program");
+        Is(!File.Exists(t + "ea blind"), "a refused file is there");
+        if (!ntfs) {
+            // Copies try again without attributes after this status.
+            foreach (object[] all in new[] { new object[] { "FOO", Data(1, 1) }, new object[] { "USER.A", Data(1, 1), "$CI.X", Data(1, 1) },
+                                             new object[] { "USER.A", Data(1, 1), "USER.B", new byte[40000] }, new object[] { "A:B", Data(1, 1) } }) {
+                Is(Create(t + "ea bad", 2, file, all) == "C000004F" && Create(t + "ea bad", 3, folder, all) == "C000004F", "a new file with " + all[0]);
+                Is(Create(old, 4, file, all) == "C000004F" && Create(old, 0, file, all) == "C000004F", "an old file with " + all[0]);
+            }
+            Is(!File.Exists(t + "ea bad") && !Directory.Exists(t + "ea bad"), "a refused name is there");
+        }
+        Same(old, Encoding.UTF8.GetBytes("old contents"));
+        Is(Attributes(old) == before, "a refused request changed attributes");
+        Is(Create(old, 4, file, two) == "0 3" && Attributes(old) == Text(two) && new FileInfo(old).Length == 0, "overwrite: " + Attributes(old));
+        File.WriteAllText(old, "old contents");
+        Is(Create(old, 5, file | through, large) == "0 3" && Attributes(old) == Text(large) && new FileInfo(old).Length == 0, "overwrite with a large one");
+        Is(Create(old, 0, file, some) == "0 0" && Attributes(old) == Text(kept), "replace: " + Attributes(old));
+        for (int i = 0; i < number; i += 3) {
+            if (File.Exists(t + "ea " + i)) File.Delete(t + "ea " + i);
+            else if (Directory.Exists(t + "ea " + i)) Directory.Delete(t + "ea " + i);
+        }
+        Done();
+    }
+
+    // Programs copy the attributes along, and all contents in any case.
+    static void CopiedAttributes(string t, string work) {
+        Begin("copies of files with attributes");
+        string ntfs = work + "\\ea source", here = t + "ea new\\ea copy", folder = work + "\\ea folder";
+        object[] all = { "USER.NOTE", Data(1, 20), "USER.~C3~A9", Data(2, 900) };
+        foreach (int size in new[] { 0, 100, 300000 }) {
+            File.WriteAllBytes(ntfs, Data(size, size));
+            Is(SetEa(ntfs, all) == 0, "set");
+            File.Copy(ntfs, here + size);
+            File.Copy(here + size, here + size + " again");
+            // Over a file that has others.
+            Is(SetEa(here + size + " again", "USER.OTHER", Data(3, 3000)) == 0, "set another");
+            File.Copy(here + size, here + size + " again", true);
+            File.Copy(here + size + " again", ntfs + " back", true);
+            foreach (string path in new[] { here + size, here + size + " again", ntfs + " back" }) {
+                Same(path, Data(size, size));
+                Is(Attributes(path) == Text(all), path + " has " + Attributes(path));
+            }
+            // Linux has no place for this one.
+            Is(SetEa(ntfs, "FOO", Data(4, 4)) == 0, "a name of Windows");
+            File.Copy(ntfs, here + size + " plain");
+            Same(here + size + " plain", Data(size, size));
+            Is(Attributes(here + size + " plain") == "", "a part of the attributes");
+            Is(SetEa(ntfs, "FOO", new byte[0], "USER.BIG", Data(5, 20000)) == 0, "a big one");
+            File.Copy(ntfs, here + size + " big");
+            Same(here + size + " big", Data(size, size));
+            Is(Attributes(here + size + " big") == "", "a part of the big attributes");
+        }
+        Directory.CreateDirectory(folder);
+        Is(SetEa(folder, all) == 0, "set on a folder");
+        foreach (string path in new[] { work + "\\ea second", here + " folder" }) {
+            if (Directory.Exists(path)) Directory.Delete(path);
+            if (!CreateDirectoryExW(folder, path, IntPtr.Zero)) throw new Win32Exception();
+        }
+        Is(Attributes(here + " folder") == Attributes(work + "\\ea second"), "folder: " + Attributes(here + " folder"));
+        Done();
+    }
+
     static void ExtendedAttributes(string t) {
         Begin("extended attributes");
         string file = t + "ea.txt", folder = t + "ea folder";
         File.WriteAllText(file, "contents");
         Directory.CreateDirectory(folder);
-        Func<object[], string> text = all => {
-            string result = "";
-            for (int i = 0; i < all.Length; i += 2) result += Short((string)all[i], (byte[])all[i + 1], 0, ((byte[])all[i + 1]).Length);
-            return result;
-        };
+        Func<object[], string> text = Text;
         foreach (string path in new[] { file, folder }) {
             DateTime time = File.GetLastWriteTimeUtc(path);
             Is(Attributes(path) == "", "a new one has attributes");
@@ -366,6 +486,10 @@ public static class Writes {
         Sizes(t);
         Ends(t);
         ExtendedAttributes(t);
+        if (Directory.Exists(work + "\\ea new")) Directory.Delete(work + "\\ea new", true);
+        NewAttributes(work + "\\", true);
+        NewAttributes(t, false);
+        CopiedAttributes(t, work);
         Holes(t);
         Folders(t);
         Names(t);

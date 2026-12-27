@@ -914,7 +914,8 @@ VOID F2FinishDelete(F2_VCB *v, F2_CCB *c)
 }
 
 /* A new file or folder at the end of a path whose other parts exist. */
-NTSTATUS F2CreateFile(F2_VCB *v, PIO_STACK_LOCATION sp, F2_CCB *c, BOOLEAN directory, F2_NODE *node)
+NTSTATUS F2CreateFile(F2_VCB *v, PIO_STACK_LOCATION sp, F2_CCB *c, BOOLEAN directory, const F2_NEW_EA *ea,
+                      F2_NODE *node)
 {
     if (!c->ParentIno || !v->Writable) return STATUS_OBJECT_NAME_NOT_FOUND;
     F2_FCB *above = F2FindStream(v, c->ParentIno);
@@ -935,11 +936,13 @@ NTSTATUS F2CreateFile(F2_VCB *v, PIO_STACK_LOCATION sp, F2_CCB *c, BOOLEAN direc
     F2_TIME now = Now();
     uint32_t ino;
     ULONG tries = 0;
-    do code = f2_create(v->Writer, c->ParentIno, raw, bytes, &owner, &now, &ino);
+    do code = f2_create(v->Writer, c->ParentIno, raw, bytes, &owner, ea->Entries, ea->Bytes, &now, &ino);
     while (Reclaim(v, code, &tries));
     status = End(v, code);
     if (!v->Writer) return NT_SUCCESS(status) ? STATUS_IO_DEVICE_ERROR : status;
     Refresh(v, above);
+    /* It may work without them. See F2NewEa. */
+    if (status == STATUS_NOT_SUPPORTED && ea->Bytes) return STATUS_EAS_NOT_SUPPORTED;
     if (!NT_SUCCESS(status)) return status;
     Report(v, &c->Name, directory ? FILE_NOTIFY_CHANGE_DIR_NAME : FILE_NOTIFY_CHANGE_FILE_NAME, FILE_ACTION_ADDED);
     status = Finish(v, sp->FileObject, STATUS_SUCCESS);
@@ -950,9 +953,10 @@ NTSTATUS F2CreateFile(F2_VCB *v, PIO_STACK_LOCATION sp, F2_CCB *c, BOOLEAN direc
 }
 
 /* CREATE has set up the file object already. */
-NTSTATUS F2Overwrite(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp, F2_CCB *c)
+NTSTATUS F2Overwrite(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp, F2_CCB *c, const F2_NEW_EA *ea)
 {
     NTSTATUS status = Resize(v, c, irp, sp, 0, FALSE);
+    if (NT_SUCCESS(status) && ea->Entries) status = F2StoreEa(v, c, sp->FileObject, ea->Entries, ea->Bytes);
     if (!NT_SUCCESS(status)) return status;
     F2_FCB *f = c->Fcb;
     F2_TIME now = Now();

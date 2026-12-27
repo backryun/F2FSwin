@@ -327,12 +327,12 @@ one of the two is always complete.
 
 These limits remain:
 
-* Alternate streams and junctions cannot be created, and a new file cannot
-  get [extended attributes](#extended-attributes) in the same request. Copies
-  to an F2FS volume therefore lose them, and copies to NTFS keep them.
+* Alternate streams and junctions cannot be created.
   [New symbolic links](#hard-links-and-symbolic-links) need a relative
   target. A new hard link never replaces an existing file. Encrypted and
   fs-verity files cannot be changed.
+* Only [extended attributes](#extended-attributes) that Linux has a place for
+  can be stored. A copy of a file with others has the contents alone.
 * [Compressed files](#compressed-files) grow when something changes in them,
   because the driver stores what it changes without compression.
 * After heavy use, a large file can end up in pieces until the volume has
@@ -866,6 +866,16 @@ of a request happen or none. A new name has to be spelled like in a query.
 Names without `USER.` get `STATUS_INVALID_EA_NAME`. All attributes of a file
 together have up to about 4 KiB, or 16 KiB with 16 KiB blocks. Attributes in
 other namespaces stay as they are.
+
+A program can also name attributes when it creates a file or a directory. The
+new file has all of them, or it does not appear. Explorer, `copy` and
+`robocopy` keep the attributes of a file this way. For those of a folder, use
+`xcopy`, because `robocopy /dcopy:E` only sets them on NTFS. If one has another
+name than `USER.*`, or if they are too long, the request fails with
+`STATUS_EAS_NOT_SUPPORTED`, and these programs copy the contents alone. When a
+request overwrites a file and names attributes, they replace all `user.*`
+attributes of the old one. Without any, the old ones stay, as on Linux. NTFS
+deletes them.
 
 Windows EA names are case-insensitive. F2FSwin starts each name with
 `USER.`, converts lowercase ASCII letters to uppercase and keeps digits,

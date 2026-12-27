@@ -305,8 +305,15 @@ NTSTATUS F2Commit(F2_VCB *v);
 NTSTATUS F2CommitLast(F2_VCB *v); /* Before the disk goes to somebody else. */
 VOID F2CommitAll(VOID); /* Without Gate. */
 BOOLEAN F2IsReadOnly(const F2_NODE *node);
-NTSTATUS F2CreateFile(F2_VCB *v, PIO_STACK_LOCATION sp, F2_CCB *c, BOOLEAN directory, F2_NODE *node);
-NTSTATUS F2Overwrite(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp, F2_CCB *c);
+/* All attributes that a file gets from a create request. The caller frees them. */
+typedef struct {
+    PUCHAR Entries; /* NULL if the request names none. */
+    ULONG Bytes;
+} F2_NEW_EA;
+NTSTATUS F2NewEa(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp, const F2_NODE *old, F2_NEW_EA *ea);
+NTSTATUS F2CreateFile(F2_VCB *v, PIO_STACK_LOCATION sp, F2_CCB *c, BOOLEAN directory, const F2_NEW_EA *ea,
+                      F2_NODE *node);
+NTSTATUS F2Overwrite(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp, F2_CCB *c, const F2_NEW_EA *ea);
 NTSTATUS F2WriteFile(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp, PVOID data, ULONG length,
                      PULONG_PTR written);
 NTSTATUS F2SetInformation(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp);

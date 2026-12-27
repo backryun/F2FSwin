@@ -79,7 +79,8 @@ def bind_writer(dll):
         return key.raw[:length] if length > 0 else name
 
     names = [c.c_uint32, c.c_char_p, c.c_uint32]
-    dll.f2_create.argtypes = [c.c_void_p, *names, c.POINTER(Owner), c.POINTER(Time), c.POINTER(c.c_uint32)]
+    dll.f2_create.argtypes = [c.c_void_p, *names, c.POINTER(Owner), c.c_char_p, c.c_uint32, c.POINTER(Time),
+                              c.POINTER(c.c_uint32)]
     dll.f2_create.restype = c.c_int
     dll.f2_link.argtypes = [c.c_void_p, c.c_uint32, c.c_uint32, c.c_char_p, c.c_uint32, c.POINTER(Time)]
     dll.f2_link.restype = c.c_int
@@ -253,10 +254,10 @@ def resize(dll, writer, ino, size, expected=OK, now=NOW):
     assert status == expected, ("resize", ino, size, status)
 
 
-def create(dll, writer, parent, name, mode=0o100644, expected=OK, now=NOW, uid=1000, gid=100):
+def create(dll, writer, parent, name, mode=0o100644, expected=OK, now=NOW, uid=1000, gid=100, entries=b""):
     ino = c.c_uint32(0xFFFFFFFF)
-    status = dll.f2_create(writer, parent, name, len(name), c.byref(Owner(uid, gid, mode)), c.byref(Time(now, 700)),
-                           c.byref(ino))
+    status = dll.f2_create(writer, parent, name, len(name), c.byref(Owner(uid, gid, mode)), entries, len(entries),
+                           c.byref(Time(now, 700)), c.byref(ino))
     assert status == expected and bool(ino.value) == (status == OK), ("create", parent, name, status, expected)
     return ino.value
 
@@ -866,7 +867,7 @@ class Tree(Model):
         super().__init__(volume)
         self.creation_times = bool(volume.volume_info()[0][1] & 0x100)
         self.info, self.loose, self.digests = {}, {}, {}
-        self.folders, self.targets = {3: {}}, {}
+        self.folders, self.targets, self.attributes = {3: {}}, {}, {}
         paths = {b"": 3}
         for path, (fields, data) in sorted(self.tree.items(), key=lambda item: item[0].count(b"/")):
             info = dict(zip(FIELD_NAMES, fields))
@@ -904,7 +905,7 @@ class Tree(Model):
         super().resize(ino, size, now)
         self.touch(ino, now)
 
-    def create(self, parent, name, ino, mode, now, uid=1000, gid=100):
+    def create(self, parent, name, ino, mode, now, uid=1000, gid=100, entries=b""):
         above = self.info[parent]
         if above["mode"] & 0o2000:
             gid = above["gid"]
@@ -913,7 +914,7 @@ class Tree(Model):
         self.info[ino] = dict(ino=ino, kind=DIR if folder else FILE, mode=mode, uid=uid, gid=gid, xattr_nid=0,
                               xattr_words=50, atime=now * 10_000_000 + 7, birth=now * 10_000_000 + 7,
                               casefold=above["casefold"] if folder else 0, unsupported=0, verity=0, cluster_pages=0)
-        self.loose[ino] = set()
+        self.loose[ino], self.attributes[ino] = {"xattr_nid"}, entries
         self.touch(ino, now)
         self.touch(parent, now)
         self.folders[parent][name] = ino
@@ -930,7 +931,7 @@ class Tree(Model):
         if self.names(ino):
             self.touch(ino, now, ("ctime",))
             return
-        for known in (self.info, self.folders, self.files, self.targets):
+        for known in (self.info, self.folders, self.files, self.targets, self.attributes):
             known.pop(ino, None)
 
     def remove(self, parent, name, now=NOW):
@@ -1027,6 +1028,10 @@ class Tree(Model):
                     raw, got = c.create_string_buffer(4096), c.c_uint32()
                     assert volume.dll.f2_readlink(volume.handle, c.byref(node), raw, 4096, c.byref(got)) == OK
                     assert raw.raw[:got.value] == self.targets[ino], ("target", ino)
+                if ino in self.attributes:
+                    entries = self.attributes[ino]
+                    assert attributes(volume, ino) == entries, ("attributes", ino)
+                    assert bool(node.xattr_nid) == (len(entries) > INODE_ENTRIES), ("node of attributes", ino)
                 if ino in self.files:
                     self.files[ino][1].check(volume, node)
                     skip |= {"size", "inline_data", "data_start", "addresses"}
@@ -1134,6 +1139,13 @@ def largest(model):
     return max(dense, key=lambda n: n.size)
 
 
+INODE_ENTRIES = 4 * 50 - 24 - 4  # Without the header and the zeros at the end.
+
+
+def one_attribute(length):
+    return struct.pack("<BBH", 1, 1, length - 5) + b"x" + bytes([length % 251]) * (length - 5)
+
+
 WORDS = ["a", "readme", "Übung", "straße", "한글이름", "ｆｕｌｌ", "x" * 40, "Quarterly Report", "éè", "ÅNGSTRÖM", "ß",
          "i̇", "файл"]
 
@@ -1162,14 +1174,15 @@ def random_names(dll, writer, model, rng, count, now):
             mode = rng.choice((0o100644, 0o100755)) if action == "create" else rng.choice((0o40755, 0o42770))
             status = EXISTS if model.lookup(parent, name) is not None else OK
             number = c.c_uint32()
-            result = dll.f2_create(writer, parent, name, len(name), c.byref(Owner(1000, 100, mode)), when,
-                                   c.byref(number))
+            entries = one_attribute(4 * rng.randrange(2, 900)) if rng.random() < 0.2 else b""
+            result = dll.f2_create(writer, parent, name, len(name), c.byref(Owner(1000, 100, mode)), entries,
+                                   len(entries), when, c.byref(number))
             assert result in (status, FULL), ("create", parent, name, result, status)
             ino, status = number.value, result
             if status == OK:
                 assert ino not in model.info
-                model.create(parent, name, ino, mode, now)
-                if rng.random() < 0.2:
+                model.create(parent, name, ino, mode, now, entries=entries)
+                if not entries and rng.random() < 0.2:
                     target = b"../" * rng.randrange(3) + rng.choice((b"x", b"folder/" * rng.randrange(1, 580) + b"y"))
                     result = dll.f2_make_symlink(writer, parent, name, len(name), target, len(target), when)
                     assert result in (OK, FULL), ("symlink", parent, name, result)
@@ -1506,12 +1519,16 @@ def test_name_rules(dll, name):
             model = Tree(volume)
             before = attributes()
             for i in range(300):
-                text, ino = b"%0200d" % i, c.c_uint32()
-                status = dll.f2_create(writer, folder, text, 200, c.byref(Owner(1000, 100, 0o100644)),
-                                       c.byref(Time(NOW, 700)), c.byref(ino))
+                text, ino, used = b"%0200d" % i, c.c_uint32(), dll.f2_used_blocks(writer)
+                entries = one_attribute(8 + 4 * i)
+                status = dll.f2_create(writer, folder, text, 200, c.byref(Owner(1000, 100, 0o100644)), entries,
+                                       len(entries), c.byref(Time(NOW, 700)), c.byref(ino))
                 if status != OK:
+                    assert dll.f2_used_blocks(writer) == used and 8 + 4 * i <= INODE_ENTRIES
+                    create(dll, writer, folder, text, expected=status, entries=one_attribute(1000))
+                    assert dll.f2_used_blocks(writer) == used
                     break
-                model.create(folder, text, ino.value, 0o100644, NOW)
+                model.create(folder, text, ino.value, 0o100644, NOW, entries=entries)
             assert status == (UNSUPPORTED if bias else OK) and i > 5, (bias, status, i)
             commit(dll, disk, writer)
             check_disk(dll, disk, model)
@@ -1917,7 +1934,7 @@ def test_inline_full(dll, name):
         # Each new file needs a node. Names keep more room than contents.
         for i in range(9000):
             text = b"more %d" % i
-            status = dll.f2_create(writer, folder, text, len(text), owner, when, c.byref(new))
+            status = dll.f2_create(writer, folder, text, len(text), owner, None, 0, when, c.byref(new))
             if status != OK:
                 break
             model.create(folder, text, new.value, 0o100644, NOW, 0, 0)
@@ -2019,7 +2036,8 @@ def test_slack_for_names(dll, name):
             for i in range(9000):
                 # The nodes of files and of folders go to different logs.
                 text, mode = b"%d" % i, 0o100644 if i % 3 else 0o40755
-                status = dll.f2_create(writer, top, text, len(text), c.byref(Owner(0, 0, mode)), when, c.byref(new))
+                status = dll.f2_create(writer, top, text, len(text), c.byref(Owner(0, 0, mode)), None, 0, when,
+                                       c.byref(new))
                 if status != OK:
                     break
                 model.create(top, text, new.value, mode, NOW, 0, 0)
@@ -2507,6 +2525,64 @@ def test_attributes(dll, name):
     return moves
 
 
+def test_new_attributes(dll, name):
+    """A new file has all its attributes, or there is no new file."""
+    data, bad = load(name), pack_attributes({(1, b"a"): b"1"})
+    size = 1 << u32(data, 1040)
+    room = 200 + size - 24 - 24 - 4
+    disk = Disk(data, mixed=name.startswith("worn"))
+    with writing(dll, disk) as (volume, writer):
+        model = Tree(volume)
+        top = create(dll, writer, 3, b"new attributes", 0o40755)
+        model.create(3, b"new attributes", top, 0o40755, NOW)
+        for i, length in enumerate((0, 8, INODE_ENTRIES, INODE_ENTRIES + 4, room, room + 4) * 2):
+            text, mode = b"%d" % i, 0o100644 if i < 6 else 0o40755
+            entries, used = one_attribute(length) if length else b"", dll.f2_used_blocks(writer)
+            ino = create(dll, writer, top, text, mode, OK if length <= room else UNSUPPORTED, entries=entries)
+            assert dll.f2_used_blocks(writer) - used == (1 + (length > INODE_ENTRIES) if ino else 0), length
+            if ino:
+                model.create(top, text, ino, mode, NOW, entries=entries)
+            if ino and i % 2 and i < 6:
+                write(dll, writer, ino, 0, text * 3000)
+                model.write(ino, 0, text * 3000)
+        for wrong in (bad * 2, b"\0\1\0\0abcd", b"\1\1\xff\0a", bad + bytes(4)):
+            create(dll, writer, top, b"wrong", expected=UNSUPPORTED, entries=wrong)
+        create(dll, writer, top, b"1", expected=EXISTS, entries=bad)
+        model.check(volume)
+        commit(dll, disk, writer)
+        check_disk(dll, disk, model)
+        for text, ino in sorted(model.folders[top].items()):
+            used, kept = dll.f2_used_blocks(writer), len(model.attributes[ino]) > INODE_ENTRIES
+            remove(dll, writer, top, text)
+            assert used - dll.f2_used_blocks(writer) >= 1 + kept
+            model.remove(top, text)
+        commit(dll, disk, writer)
+        check_disk(dll, disk, model)
+    last = disk
+    # A name must find eight blocks. With its attributes, a file needs the
+    # room for them on top, and that shows only after the inode is there.
+    undone = 0
+    for spare in range(7, 12):
+        share = lambda head, _: struct.pack_into("<Q", head, 8, struct.unpack_from("<Q", head, 16)[0] + spare)
+        disk = Disk(change_checkpoint(last, share), mixed=name.startswith("worn"))
+        with writing(dll, disk) as (volume, writer):
+            model, used = Tree(volume), dll.f2_used_blocks(writer)
+            for text, entries, least in (b"many", one_attribute(1000), 9), (b"few", bad, 8), (b"none", b"", 8):
+                free = spare - (dll.f2_used_blocks(writer) - used)
+                before = dll.f2_used_blocks(writer)
+                status = OK if free >= least else FULL
+                ino = create(dll, writer, 3, text, expected=status, entries=entries)
+                if ino:
+                    model.create(3, text, ino, 0o100644, NOW, entries=entries)
+                else:
+                    assert dll.f2_used_blocks(writer) == before
+                    undone += free == 8
+            commit(dll, disk, writer)
+            check_disk(dll, disk, model)
+    assert undone, undone
+    return undone
+
+
 def test_cleaning_at_the_limit(dll, name):
     """Without a free segment to spare, only as much moves as has a place."""
     disk, rng, total = Disk(load(name), mixed=True), random.Random(5), 0
@@ -2563,7 +2639,8 @@ def test_cleaning_without_room(dll, name):
         disk.live = set()
         for i in range(1 << 20):
             text, ino = b"%d" % i, c.c_uint32()
-            status = dll.f2_create(writer, folder, text, len(text), c.byref(Owner(0, 0, 0o100644)), now, c.byref(ino))
+            status = dll.f2_create(writer, folder, text, len(text), c.byref(Owner(0, 0, 0o100644)), None, 0, now,
+                                   c.byref(ino))
             if status != OK:
                 break
             model.create(folder, text, ino.value, 0o100644, NOW, 0, 0)
@@ -2820,7 +2897,7 @@ def test_segments(dll, name):
         owner, when, names = c.byref(Owner(0, 0, 0o100644)), c.byref(Time(NOW + 5, 700)), []
         for i in range(4000):
             text, ino = b"full %d" % i, c.c_uint32()
-            status = dll.f2_create(writer, 3, text, len(text), owner, when, c.byref(ino))
+            status = dll.f2_create(writer, 3, text, len(text), owner, None, 0, when, c.byref(ino))
             if status != OK:
                 break
             names.append(text)
@@ -3084,11 +3161,12 @@ def test_io_errors(dll, name):
                         lambda: dll.f2_write(writer, node.ino, far, data, len(data), when, c.byref(done))]
             requests += [lambda ino=ino: dll.f2_write(writer, ino, 0, data, len(data), when, c.byref(done))
                          for ino in inside]
-            owner, folder = c.byref(Owner(0, 0, 0o40755)), c.c_uint32()
+            owner, folder, entries = c.byref(Owner(0, 0, 0o40755)), c.c_uint32(), one_attribute(1000)
             requests += [lambda: dll.f2_resize(writer, node.ino, 5000, when)]
             requests += [] if name in SMALL else [
-                lambda: dll.f2_create(writer, 3, b"io file", 7, c.byref(Owner(0, 0, 0o100644)), when, c.byref(done)),
-                lambda: dll.f2_create(writer, 3, b"io folder", 9, owner, when, c.byref(folder)),
+                lambda: dll.f2_create(writer, 3, b"io file", 7, c.byref(Owner(0, 0, 0o100644)), entries, 1000, when,
+                                      c.byref(done)),
+                lambda: dll.f2_create(writer, 3, b"io folder", 9, owner, None, 0, when, c.byref(folder)),
                 lambda: dll.f2_rename(writer, parent, stored, len(stored), folder, b"moved", 5, 0, when),
                 lambda: dll.f2_rename(writer, 3, b"io folder", 9, 3, b"new name", 8, 0, when),
                 lambda: dll.f2_link(writer, done, folder, b"second", 6, when),
@@ -3159,6 +3237,8 @@ def main():
          "a change of a compressed file stores its cluster as plain pages"),
         ("test_attributes", ["xattr-7.3.8", *sizes, "links-7.3.8", "casefold-7.3.8", "sector-4096-512", "worn xattr-7.3.8"],
          "extended attributes fill the inode and one more node"),
+        ("test_new_attributes", [*sizes, "links-7.3.8", "casefold-7.3.8", "worn xattr-7.3.8"],
+         "new files get all their attributes or do not appear"),
         ("test_stale", ["sector-4096-512", "casefold-7.3.8", "links-7.3.8"],
          "segments that wait to be discarded are neither forgotten nor in use"),
         ("test_label", [*large, *sizes, "casefold-7.3.8"], "both superblocks take a new name, and one is always good"),
