@@ -2283,6 +2283,13 @@ int f2_commit(F2_WRITER *w)
     return status;
 }
 
+void f2_mark_stale(F2_WRITER *w)
+{
+    for (uint32_t i = 0; i < main_segments(w->v); ++i)
+        if (!(w->state[i] & SEGMENT_BUSY)) w->state[i] |= SEGMENT_STALE;
+    w->stale = 0;
+}
+
 uint32_t f2_take_stale(F2_WRITER *w, uint32_t blocks, uint64_t *first)
 {
     uint32_t units = w->v->block_size / F2_BLOCK * BLOCKS_PER_SEGMENT, count = 0;

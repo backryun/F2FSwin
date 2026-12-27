@@ -114,6 +114,8 @@ int f2_clean(F2_WRITER *w, uint32_t blocks);
  * after the last ones, and names each segment only once. The next change can
  * already take them, so discard them before that. */
 uint32_t f2_take_stale(F2_WRITER *w, uint32_t blocks, uint64_t *first);
+/* Name all free segments, also those that were free before. */
+void f2_mark_stale(F2_WRITER *w);
 /* Up to 32 UTF-16 code units. Durable at once, without a commit. */
 int f2_set_label(F2_WRITER *w, const uint16_t *label, uint32_t length);
 /* Write a checkpoint, also when nothing has changed. After an error the

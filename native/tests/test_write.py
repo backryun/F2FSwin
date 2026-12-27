@@ -128,6 +128,7 @@ def bind_writer(dll):
     dll.f2_xattrs.restype = c.c_int
     dll.f2_set_xattrs.argtypes = [c.c_void_p, c.c_uint32, c.c_char_p, c.c_uint32, c.POINTER(Time)]
     dll.f2_set_xattrs.restype = c.c_int
+    dll.f2_mark_stale.argtypes, dll.f2_mark_stale.restype = [c.c_void_p], None
     dll.f2_is_worn.argtypes = [c.c_void_p]
     dll.f2_is_worn.restype = c.c_int
     dll.f2_commit.argtypes = [c.c_void_p]
@@ -2239,6 +2240,43 @@ def test_stale(dll, name):
     return kept
 
 
+def test_trim(dll, name):
+    """The disk can hear about all free segments at any time. What the last
+    commit or a later change uses is not among them."""
+    disk, rng, total = Disk(load(name), mixed=True), random.Random(name), 0
+    units = BLOCKS_PER_SEGMENT * ((1 << u32(disk.data, 1040)) // BLOCK_SIZE)
+    base, first = u32(disk.data, 1024 + 92) * units // BLOCKS_PER_SEGMENT, c.c_uint64()
+
+    def trim(writer):
+        named, most = set(), rng.choice((1, 7, 1000))
+        dll.f2_mark_stale(writer)
+        while count := dll.f2_take_stale(writer, most * units, c.byref(first)):
+            start, rest = divmod(first.value - base, units)
+            found = set(range(start, start + count // units))
+            assert not rest and len(found) <= most and not found & named, (first.value, count)
+            named |= found
+            disk.modified |= dict.fromkeys(range(first.value, first.value + count), DISCARDED)
+        return named
+
+    with writing(dll, disk) as (volume, writer):
+        model, named = Tree(volume), trim(writer)
+        model.check(volume)
+        assert commit(dll, disk, writer).empty <= named
+        for step in range(4):
+            free, start = commit(dll, disk, writer).empty, len(disk.log)
+            check_disk(dll, disk, model)
+            random_changes(dll, writer, disk, model, rng, 20, NOW + step)
+            random_names(dll, writer, model, rng, 20, NOW + step)
+            taken = {(entry[0] - base) // units for entry in disk.log[start:] if entry and entry[0] >= base}
+            named = trim(writer)
+            assert named == free - taken, (sorted(named ^ (free - taken))[:9], sorted(taken)[:9])
+            total += len(named)
+            model.check(volume)
+        commit(dll, disk, writer)
+        check_disk(dll, disk, model)
+    return total
+
+
 def test_label(dll, name):
     """Both superblocks get the new name and stay as they are otherwise. One
     of them is good at any time."""
@@ -3241,6 +3279,8 @@ def main():
          "new files get all their attributes or do not appear"),
         ("test_stale", ["sector-4096-512", "casefold-7.3.8", "links-7.3.8"],
          "segments that wait to be discarded are neither forgotten nor in use"),
+        ("test_trim", [*sizes, "casefold-7.3.8", "links-7.3.8", "worn sizes-4096-7.4", "worn combined-7.3.8"],
+         "all free segments and no others can be discarded at any time"),
         ("test_label", [*large, *sizes, "casefold-7.3.8"], "both superblocks take a new name, and one is always good"),
         ("test_cleaning_at_the_limit", used, "cleaning does not take segments from the reserve"),
         ("test_cleaning_without_room", used, "cleaning leaves room for the nodes that move along"),

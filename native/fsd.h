@@ -135,6 +135,8 @@ typedef struct _F2_VCB {
     F2_WRITER *Writer; /* NULL when nothing may change (any more). */
     BOOLEAN Writable; /* Fixed at mount, for paths that do not take Gate. */
     BOOLEAN Discards; /* The disk wants to know which blocks are free. */
+    BOOLEAN TrimDue; /* It may not know those from before the mount. */
+    BOOLEAN Trimming; /* It is being told about them. */
     BOOLEAN Stopping; /* Windows shuts down. Commit every change at once. */
     ULONGLONG Promised; /* The sum over all files. */
     ULONG ReadEpoch; /* Private readers copy the volume again when it differs. */

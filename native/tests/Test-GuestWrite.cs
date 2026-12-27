@@ -422,6 +422,44 @@ public static class Writes {
         return true;
     }
 
+    // Whole segments that hold zeros, in pieces of 4 KiB. They are free, except
+    // for the six that the last checkpoint goes on with. The test changes them
+    // behind the driver's back.
+    public static long[] Empty(string device, long start, long size) {
+        List<long> all = new List<long>();
+        using (FileStream s = Raw(device, FileAccess.Read)) {
+            byte[] super = Read(s, start, 4096);
+            int block = 1 << BitConverter.ToInt32(super, 1024 + 16), segment = 512 * block;
+            long first = BitConverter.ToUInt32(super, 1024 + 76) * (long)block, main = BitConverter.ToUInt32(super, 1024 + 92) * (long)block;
+            byte[] one = Read(s, start + first, 4096), two = Read(s, start + first + segment, 4096);
+            byte[] newest = BitConverter.ToUInt64(one, 0) > BitConverter.ToUInt64(two, 0) ? one : two;
+            int[] logs = new[] {36, 40, 44, 84, 88, 92}.Select(i => BitConverter.ToInt32(newest, i)).ToArray();
+            for (int n = 0; main + (n + 1L) * segment <= size && all.Count < 5 * 2048; ++n)
+                if (!logs.Contains(n) && Read(s, start + main + n * (long)segment, segment).All(b => b == 0))
+                    for (int i = 0; i < segment; i += 4096) all.Add(start + main + n * (long)segment + i);
+        }
+        return all.ToArray();
+    }
+    public static void Fill(string device, long[] places) {
+        byte[] data = Enumerable.Repeat((byte)0xA5, 4096).ToArray();
+        using (FileStream s = Raw(device, FileAccess.ReadWrite)) {
+            foreach (long at in places) { s.Position = at; s.Write(data, 0, data.Length); }
+            s.Flush(true);
+        }
+    }
+    public static int Filled(string device, long[] places) {
+        using (FileStream s = Raw(device, FileAccess.Read)) return places.Count(at => Read(s, at, 4096).All(b => b == 0xA5));
+    }
+    static FileStream Raw(string device, FileAccess access) {
+        return new FileStream(device, FileMode.Open, access, FileShare.ReadWrite, 4096);
+    }
+    static byte[] Read(FileStream s, long at, int size) {
+        byte[] data = new byte[size];
+        s.Position = at;
+        for (int done = 0, got; done < size; done += got) Is((got = s.Read(data, done, size - done)) != 0, "end of the disk");
+        return data;
+    }
+
     [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
     static extern uint GetCompressedFileSizeW(string name, out uint high);
 

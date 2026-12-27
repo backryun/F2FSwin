@@ -12,8 +12,10 @@
 #define QUIET_TIME (10ll * 10 * 1000 * 1000)
 #define CLEAN_PAUSE (2ll * 100 * 10 * 1000)
 #define CLEAN_REST 4
-/* How much one request tells the disk to forget. */
+/* How much one request tells the disk to forget, and how often the disk
+ * hears about all free segments of a volume. */
 #define DISCARD_BYTES (4ull * 1024 * 1024 * 1024)
+#define TRIM_INTERVAL (7ll * 24 * 60 * 60 * 10 * 1000 * 1000)
 /* How much one request may move to make room. */
 #define CLEAN_ROUNDS 8u
 #define CLEAN_BYTES (4u * 1024 * 1024)
@@ -45,36 +47,79 @@ BOOLEAN F2SupportsWrites(VOID)
     return Ready;
 }
 
-/* An administrator allows writing for each volume, by its UUID. */
-static BOOLEAN IsAllowed(const uint8_t *uuid)
+/* The registry has two values for a volume, by its UUID: whether an
+ * administrator allows writing, and when the disk last heard about all of its
+ * free segments. Do not hold Gate, because Windows may be using a registry
+ * file on that very volume. */
+typedef struct {
+    HANDLE Key;
+    UNICODE_STRING Name;
+    WCHAR Text[36 + 8];
+} F2_SETTING;
+
+static BOOLEAN OpenSetting(const uint8_t *uuid, BOOLEAN trim, ACCESS_MASK access, F2_SETTING *setting)
 {
     static const UNICODE_STRING sub = RTL_CONSTANT_STRING(L"Writable");
     static const WCHAR hex[] = L"0123456789abcdef";
-    WCHAR text[36];
+    PWCHAR text = setting->Text;
     ULONG n = 0;
     for (ULONG i = 0; i < 16; ++i) {
         if (i == 4 || i == 6 || i == 8 || i == 10) text[n++] = L'-';
         text[n++] = hex[uuid[i] >> 4];
         text[n++] = hex[uuid[i] & 15];
     }
-    UNICODE_STRING name = {sizeof(text), sizeof(text), text};
+    if (trim) RtlCopyMemory(text + n, L".trimmed", 8 * sizeof(WCHAR));
+    setting->Name.Buffer = text;
+    setting->Name.Length = setting->Name.MaximumLength = (USHORT)((n + (trim ? 8 : 0)) * sizeof(WCHAR));
     OBJECT_ATTRIBUTES attributes;
-    HANDLE service, list;
+    HANDLE service;
     InitializeObjectAttributes(&attributes, &ServiceKey, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
     if (!NT_SUCCESS(ZwOpenKey(&service, KEY_READ, &attributes))) return FALSE;
     InitializeObjectAttributes(&attributes, (PUNICODE_STRING)&sub, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, service, NULL);
-    NTSTATUS status = ZwOpenKey(&list, KEY_READ, &attributes);
+    NTSTATUS status = ZwOpenKey(&setting->Key, access, &attributes);
     ZwClose(service);
-    if (!NT_SUCCESS(status)) return FALSE;
+    return NT_SUCCESS(status);
+}
+
+static BOOLEAN ReadSetting(const uint8_t *uuid, BOOLEAN trim, ULONG type, PVOID value, ULONG size)
+{
+    F2_SETTING setting;
     union {
         KEY_VALUE_PARTIAL_INFORMATION Value;
-        UCHAR Bytes[FIELD_OFFSET(KEY_VALUE_PARTIAL_INFORMATION, Data) + sizeof(ULONG)];
+        UCHAR Bytes[FIELD_OFFSET(KEY_VALUE_PARTIAL_INFORMATION, Data) + sizeof(LONGLONG)];
     } data;
     ULONG bytes;
-    status = ZwQueryValueKey(list, &name, KeyValuePartialInformation, &data, sizeof(data), &bytes);
-    ZwClose(list);
-    return NT_SUCCESS(status) && data.Value.Type == REG_DWORD && data.Value.DataLength == sizeof(ULONG) &&
-        *(PULONG)data.Value.Data == 1;
+    if (!OpenSetting(uuid, trim, KEY_READ, &setting)) return FALSE;
+    NTSTATUS status = ZwQueryValueKey(setting.Key, &setting.Name, KeyValuePartialInformation, &data, sizeof(data), &bytes);
+    ZwClose(setting.Key);
+    if (!NT_SUCCESS(status) || data.Value.Type != type || data.Value.DataLength != size) return FALSE;
+    RtlCopyMemory(value, data.Value.Data, size);
+    return TRUE;
+}
+
+static BOOLEAN IsAllowed(const uint8_t *uuid)
+{
+    ULONG value;
+    return ReadSetting(uuid, FALSE, REG_DWORD, &value, sizeof(value)) && value == 1;
+}
+
+static BOOLEAN IsTrimDue(const uint8_t *uuid)
+{
+    LARGE_INTEGER now, last;
+    KeQuerySystemTimePrecise(&now);
+    /* Somebody can have set the clock back. */
+    return !ReadSetting(uuid, TRUE, REG_QWORD, &last, sizeof(last)) || last.QuadPart > now.QuadPart ||
+        now.QuadPart - last.QuadPart >= TRIM_INTERVAL;
+}
+
+static VOID SetTrimmed(const uint8_t *uuid)
+{
+    F2_SETTING setting;
+    LARGE_INTEGER now;
+    if (!OpenSetting(uuid, TRUE, KEY_WRITE, &setting)) return;
+    KeQuerySystemTimePrecise(&now);
+    (void)ZwSetValueKey(setting.Key, &setting.Name, 0, REG_QWORD, &now, sizeof(now));
+    ZwClose(setting.Key);
 }
 
 static int WriteBlocks(void *context, uint64_t block, uint32_t count, const uint8_t *data)
@@ -112,7 +157,8 @@ static void Release(void *context, void *memory)
     ExFreePoolWithTag(memory, F2_TAG);
 }
 
-static VOID WorkQuietly(F2_VCB *v);
+static BOOLEAN WorkQuietly(F2_VCB *v);
+static VOID Schedule(F2_VCB *v, LONGLONG delay, BOOLEAN quiet);
 static IO_WORKITEM_ROUTINE CommitWorker;
 _Use_decl_annotations_
 static VOID CommitWorker(PDEVICE_OBJECT device, PVOID context)
@@ -127,10 +173,11 @@ static VOID CommitWorker(PDEVICE_OBJECT device, PVOID context)
     F2AcquireGate(v);
     InterlockedExchange(&v->CommitQueued, 0);
     v->CommitWaits = FALSE;
-    if (!v->Dismounted && !v->Removing && NT_SUCCESS(F2Commit(v))) WorkQuietly(v);
+    BOOLEAN trimmed = !v->Dismounted && !v->Removing && NT_SUCCESS(F2Commit(v)) && WorkQuietly(v);
     F2PurgeLate(v);
     ExReleaseResourceLite(&v->Gate);
     FsRtlExitFileSystem();
+    if (trimmed) SetTrimmed(v->Fs.uuid);
     ExReleaseRundownProtection(&v->Lifetime);
 }
 
@@ -164,6 +211,10 @@ VOID F2AttachWriter(PDEVICE_OBJECT device)
     ExEnterCriticalRegionAndAcquireResourceExclusive(&MountLock);
     InsertTailList(&Mounts, &v->MountLink);
     ExReleaseResourceAndLeaveCriticalRegion(&MountLock);
+    if (!v->Discards || !IsTrimDue(v->Fs.uuid)) return;
+    v->TrimDue = TRUE;
+    v->LastUse = KeQueryInterruptTime();
+    Schedule(v, QUIET_TIME, TRUE);
 }
 
 /* Everything that was read before a change, except raw blocks. */
@@ -295,18 +346,22 @@ static VOID Rest(F2_VCB *v, ULONGLONG start)
     Schedule(v, max(CLEAN_PAUSE, CLEAN_REST * took), TRUE);
 }
 
+/* If not, come back when it may be. */
+static BOOLEAN IsQuiet(F2_VCB *v, ULONGLONG now)
+{
+    ULONGLONG quiet = now - v->LastUse;
+    if (quiet >= QUIET_TIME) return TRUE;
+    Schedule(v, QUIET_TIME - (LONGLONG)quiet, TRUE);
+    return FALSE;
+}
+
 /* Whole free segments keep large files in one piece. Get some back while
  * nobody needs the disk, but only after something was written, so that a
  * volume that is just read stays as it is. Every step ends with a commit. */
 static VOID CleanQuietly(F2_VCB *v)
 {
-    if (!f2_is_worn(v->Writer)) return;
-    ULONGLONG start = KeQueryInterruptTime(), quiet = start - v->LastUse;
-    if (quiet < QUIET_TIME) {
-        Schedule(v, QUIET_TIME - (LONGLONG)quiet, TRUE);
-        return;
-    }
-    if (!NT_SUCCESS(Begin(v))) return;
+    ULONGLONG start = KeQueryInterruptTime();
+    if (!f2_is_worn(v->Writer) || !IsQuiet(v, start) || !NT_SUCCESS(Begin(v))) return;
     NTSTATUS status = Check(v, f2_clean(v->Writer, 1));
     if (!NT_SUCCESS(F2Commit(v)) || !NT_SUCCESS(status)) return;
     Rest(v, start);
@@ -335,13 +390,33 @@ static BOOLEAN Discard(F2_VCB *v)
     return TRUE;
 }
 
-/* With Gate held, after everything was committed. */
-static VOID WorkQuietly(F2_VCB *v)
+/* With Gate held, after everything was committed. TRUE once the disk has
+ * heard about all segments that were free. */
+static BOOLEAN WorkQuietly(F2_VCB *v)
 {
     ULONGLONG start = KeQueryInterruptTime();
-    if (!v->Writer || v->Dismounted || v->DismountPending || v->Removing || v->LockOwner || v->Stopping) return;
-    if (Discard(v)) Rest(v, start);
-    else CleanQuietly(v);
+    if (!v->Writer || v->Dismounted || v->DismountPending || v->Removing || v->Stopping) return FALSE;
+    if (v->LockOwner) {
+        if (v->TrimDue || v->Trimming) Schedule(v, QUIET_TIME, TRUE);
+        return FALSE;
+    }
+    if (v->Trimming && !IsQuiet(v, start)) return FALSE;
+    if (Discard(v)) {
+        Rest(v, start);
+        return FALSE;
+    }
+    BOOLEAN trimmed = v->Trimming && v->Discards;
+    v->Trimming = FALSE;
+    if (v->TrimDue && v->Discards) {
+        if (!IsQuiet(v, start)) return FALSE;
+        v->TrimDue = FALSE;
+        v->Trimming = TRUE;
+        f2_mark_stale(v->Writer);
+        Rest(v, start);
+        return FALSE;
+    }
+    CleanQuietly(v);
+    return trimmed;
 }
 
 NTSTATUS F2CommitLast(F2_VCB *v)

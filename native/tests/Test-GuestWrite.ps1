@@ -19,9 +19,21 @@ if ($VMId -eq [guid]::Empty -or [guid]$guest.VirtualMachineId -ne $VMId -or
 $parts = @(Get-Disk | Where-Object { !$_.IsBoot -and !$_.IsSystem } | Get-Partition -ErrorAction SilentlyContinue |
     Where-Object { $_.Guid -match '^\{6f1d2c30-5b4e-4f7a-8a11-' })
 function Get-Number($part) { [Convert]::ToInt32($part.Guid.Substring(25, 10), 16) }
+$key = 'HKLM:\SYSTEM\CurrentControlSet\Services\F2FSwin'
+function Get-Uuid($part) {
+    $raw = [IO.File]::Open("\\.\PhysicalDrive$($part.DiskNumber)", 'Open', 'Read', 'ReadWrite')
+    try {
+        $raw.Position = $part.Offset
+        $block = New-Object byte[] 4096
+        if ($raw.Read($block, 0, 4096) -ne 4096 -or [BitConverter]::ToUInt32($block, 1024) -ne [uint32]'0xF2F52010') {
+            throw "No F2FS on disk $($part.DiskNumber)"
+        }
+    } finally { $raw.Dispose() }
+    $hex = -join ($block[1132..1147] | ForEach-Object { $_.ToString('x2') })
+    $hex -replace '^(.{8})(.{4})(.{4})(.{4})', '$1-$2-$3-$4-'
+}
 
 if ($Phase -eq 'Allow') {
-    $key = 'HKLM:\SYSTEM\CurrentControlSet\Services\F2FSwin'
     if (!(Test-Path -LiteralPath $key)) { throw 'Install the driver first.' }
     if ((Get-Service F2FSwin).Status -ne 'Stopped') { throw 'Start the driver afterwards.' }
     $null = New-Item -Path "$key\Writable" -Force
@@ -29,16 +41,7 @@ if ($Phase -eq 'Allow') {
         $disk = Get-Disk -Number $part.DiskNumber
         if ($disk.IsOffline) { $disk | Set-Disk -IsOffline $false }
         if ($disk.IsReadOnly) { $disk | Set-Disk -IsReadOnly $false }
-        $raw = [IO.File]::Open("\\.\PhysicalDrive$($part.DiskNumber)", 'Open', 'Read', 'ReadWrite')
-        try {
-            $raw.Position = $part.Offset
-            $block = New-Object byte[] 4096
-            if ($raw.Read($block, 0, 4096) -ne 4096 -or [BitConverter]::ToUInt32($block, 1024) -ne [uint32]'0xF2F52010') {
-                throw "No F2FS on disk $($part.DiskNumber)"
-            }
-        } finally { $raw.Dispose() }
-        $hex = -join ($block[1132..1147] | ForEach-Object { $_.ToString('x2') })
-        $uuid = $hex -replace '^(.{8})(.{4})(.{4})(.{4})', '$1-$2-$3-$4-'
+        $uuid = Get-Uuid $part
         if ((Get-Number $part) -notin $ReadOnly) {
             $null = New-ItemProperty -Path "$key\Writable" -Name $uuid -PropertyType DWord -Value 1 -Force
         }
@@ -131,8 +134,36 @@ function Test-Offline {
     Remove-Item -LiteralPath $path
     'PASS a file written just before the disk goes offline'
 }
+# Once a week, the disk hears about everything that is free. What was there
+# before the mount goes as well.
+function Test-Trim {
+    $disk = $part[0].DiskNumber
+    $device = "\\.\PhysicalDrive$disk"
+    $list, $name = "$key\Writable", "$(Get-Uuid $part[0]).trimmed"
+    $last = { (Get-Item -LiteralPath $list).GetValue($name) }
+    for ($i = 0; $i -lt 90 -and !(& $last); ++$i) { Start-Sleep -Seconds 1 }
+    if (!(& $last)) { throw 'The first mount did not end with a trim.' }
+    $empty = [F2FSwinTests.Writes]::Empty($device, $part[0].Offset, $part[0].Size)
+    if ($empty.Count -lt 1024) { throw "Only $($empty.Count) empty blocks." }
+    foreach ($days in 6, 8) {
+        Set-Disk -Number $disk -IsOffline $true
+        [F2FSwinTests.Writes]::Fill($device, $empty)
+        $time = [DateTime]::UtcNow.AddDays(-$days).ToFileTimeUtc()
+        Set-ItemProperty -LiteralPath $list -Name $name -Value $time -Type QWord
+        Set-Disk -Number $disk -IsOffline $false
+        for ($i = 0; $i -lt 40 -and !(Test-Path -LiteralPath $root); ++$i) { Start-Sleep -Milliseconds 250 }
+        $seconds = if ($days -lt 7) { 20 } else { 60 }
+        for ($i = 0; $i -lt $seconds -and ((& $last) -eq $time); ++$i) { Start-Sleep -Seconds 1 }
+        $left = [F2FSwinTests.Writes]::Filled($device, $empty)
+        if ($days -lt 7 -and ($i -lt $seconds -or $left -ne $empty.Count)) { throw "Another trim after $days days, $left blocks left." }
+        if ($days -gt 7 -and ($i -eq $seconds -or $left)) { throw "No trim after $days days, $left blocks left." }
+    }
+    "PASS a weekly trim of $($empty.Count) blocks that were free before the mount"
+}
 if ($Phase -eq 'Change') {
-    if (![F2FSwinTests.Writes]::Discards($root, "\\.\PhysicalDrive$($part[0].DiskNumber)", $part[0].Offset)) {
+    if ([F2FSwinTests.Writes]::Discards($root, "\\.\PhysicalDrive$($part[0].DiskNumber)", $part[0].Offset)) {
+        Test-Trim
+    } else {
         'SKIP a disk that discards nothing, or a volume without room for the test'
     }
     if (![F2FSwinTests.Writes]::Compressed($root)) { 'SKIP a volume without compressed files' }

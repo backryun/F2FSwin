@@ -406,10 +406,16 @@ so only after the last flush of that commit. From then on, no checkpoint that
 a mount would choose refers to these segments. One request covers up to 32
 runs and 4 GiB. The rest follows after a pause, like in [cleaning](#cleaning).
 
-The driver asks the disk at mount time whether it supports this, and stops for
-good if a request fails. It does not discard single blocks between others, nor
-segments that were already free when the volume was mounted. Linux does both,
-and `fstrim` there covers the whole volume.
+Linux may have freed blocks without telling the disk. So after mounting a
+writable volume, the driver also names all segments that are free already,
+unless it did so within the last seven days. It begins when nobody has used
+the volume for ten seconds, and pauses while somebody does. The registry has
+the time of the last complete round, as `<UUID>.trimmed` in the `Writable` key
+of the service. Without that value, the next mount starts another round.
+
+The driver asks the disk at mount time whether it supports this, and stops
+until the next mount if a request fails. It does not discard single blocks
+between others. Linux does, and `fstrim` there covers those as well.
 
 ## Write engine
 
@@ -422,7 +428,8 @@ its size. `f2_create`, `f2_link`, `f2_remove` and `f2_rename` change the names
 of files and directories, and `f2_set_status` changes times and permissions.
 `f2_make_symlink` turns an empty file or directory into a symbolic link.
 `f2_promise` keeps blocks free for files that can no longer be refused any.
-`f2_take_stale` names segments that the disk may discard, and `f2_set_label`
+`f2_take_stale` names segments that the disk may discard, after
+`f2_mark_stale` all that are free, and `f2_set_label`
 renames the volume, which is the only change outside of a checkpoint.
 `f2_commit` makes all changes since the last commit durable at once:
 
