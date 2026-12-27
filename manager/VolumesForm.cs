@@ -106,7 +106,7 @@ namespace F2FSwin
             if (!entry.Connected) return get("Allowed, not connected", "쓰기 허용, 연결 안 됨");
             if (entry.Access == Access.Write) return get("Writing allowed", "쓰기 허용");
             if (entry.Access == Access.None) return get("Cannot be opened", "열 수 없음");
-            if (entry.Dirty) return get("Read-only, not unmounted", "읽기 전용, 복구 필요");
+            if (entry.Dirty) return get("Needs recovery", "읽기 전용, 복구 필요");
             return entry.Allowed ? get("Read-only for now", "지금은 읽기 전용") : get("Read-only", "읽기 전용");
         }
 
