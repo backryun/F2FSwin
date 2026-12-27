@@ -941,10 +941,12 @@ NTSTATUS F2CreateFile(F2_VCB *v, PIO_STACK_LOCATION sp, F2_CCB *c, BOOLEAN direc
     if (!v->Writer) return NT_SUCCESS(status) ? STATUS_IO_DEVICE_ERROR : status;
     Refresh(v, above);
     if (!NT_SUCCESS(status)) return status;
-    code = f2_inode(&v->Fs, ino, node);
-    if (code != F2_OK) return F2Status(v, code);
     Report(v, &c->Name, directory ? FILE_NOTIFY_CHANGE_DIR_NAME : FILE_NOTIFY_CHANGE_FILE_NAME, FILE_ACTION_ADDED);
-    return Finish(v, sp->FileObject, STATUS_SUCCESS);
+    status = Finish(v, sp->FileObject, STATUS_SUCCESS);
+    if (!NT_SUCCESS(status)) return status;
+    /* A commit moves the inode, and there is no stream yet that would follow. */
+    code = f2_inode(&v->Fs, ino, node);
+    return code == F2_OK ? STATUS_SUCCESS : F2Status(v, code);
 }
 
 /* CREATE has set up the file object already. */

@@ -398,6 +398,8 @@ public static class Writes {
             f.Write(Data(99, 70000), 0, 70000);
             f.Flush(true);
         }
+        new FileStream(t + "through.bin", FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough).Dispose();
+        Same(t + "through.bin", new byte[0]);
         using (SafeFileHandle volume = CreateFileW("\\\\.\\" + root.TrimEnd('\\'), 0x40000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero))
             Is(!volume.IsInvalid && FlushFileBuffers(volume), "volume flush " + Marshal.GetLastWin32Error());
         Done();
