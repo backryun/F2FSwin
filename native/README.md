@@ -328,7 +328,8 @@ one of the two is always complete.
 These limits remain:
 
 * Alternate streams and junctions cannot be created, and a new file cannot
-  get [extended attributes](#extended-attributes) in the same request.
+  get [extended attributes](#extended-attributes) in the same request. Copies
+  to an F2FS volume therefore lose them, and copies to NTFS keep them.
   [New symbolic links](#hard-links-and-symbolic-links) need a relative
   target. A new hard link never replaces an existing file. Encrypted and
   fs-verity files cannot be changed.
