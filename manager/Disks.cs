@@ -28,7 +28,8 @@ namespace F2FSwin
     // them mounted, and dismounts them. Never writes to a disk.
     static class Disks
     {
-        const uint Read = 0x80000000, Layout = 0x70050, DeviceNumber = 0x2D1080, Lock = 0x90018, DismountVolume = 0x90020;
+        const uint Read = 0x80000000, Layout = 0x70050, DeviceNumber = 0x2D1080, Lock = 0x90018, DismountVolume = 0x90020,
+            IsDirty = 0x90078;
 
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         static extern SafeFileHandle CreateFileW(string path, uint access, uint share, IntPtr security,
@@ -129,6 +130,18 @@ namespace F2FSwin
                 }
                 if (!DeviceIoControl(volume, DismountVolume, IntPtr.Zero, 0, null, 0, out used, IntPtr.Zero)) throw new Win32Exception();
                 return true;
+            }
+        }
+
+        // Whether Linux left something behind that belongs into the volume.
+        public static bool NeedsRecovery(Partition partition)
+        {
+            using (SafeFileHandle volume = Open(partition.Device, Read))
+            {
+                var data = new byte[4];
+                uint used;
+                return !volume.IsInvalid && DeviceIoControl(volume, IsDirty, IntPtr.Zero, 0, data, 4, out used, IntPtr.Zero) &&
+                    (data[0] & 1) != 0;
             }
         }
 

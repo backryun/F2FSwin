@@ -139,7 +139,8 @@ UIDs, GIDs, POSIX ACLs or SELinux policies.
 
 [Recovery](f2recovery.inc) builds a temporary view when mounting a
 single-device volume with segment summaries. It never frees blocks or
-writes a checkpoint. Each mount starts from the disk again.
+writes a checkpoint. Each mount starts from the disk again, until an
+administrator allows the driver to [save the result](#saving-the-recovery).
 
 [FSCTL_IS_VOLUME_DIRTY](https://learn.microsoft.com/en-us/windows-hardware/drivers/ifs/fsctl-is-volume-dirty)
 reports `VOLUME_IS_DIRTY` if the selected checkpoint lacks the clean
@@ -270,6 +271,26 @@ file unlinked before the crash and a remount that left the clean flag
 set. The [parser tests](tests/test_recovery.py) compare the file list,
 sizes and hashes with Linux recovery on a separate copy.
 
+### Saving the recovery
+
+With [permission](#writing), the driver turns this view into a new checkpoint
+while it mounts the volume. [f2redo.inc](f2redo.inc) takes the pages of the log
+over as changed nodes and leaves the data where it is. It marks those blocks as
+used, writes their summaries, frees what they replace, adds the new names and
+deletes the orphans. Then one commit makes everything durable at once. Until
+its last block is written, nothing overwrites the log or its data, so after a
+power failure the next mount finds the same as before.
+
+Linux stores the number of blocks in each inode. If the result has another
+number, the log hides that something was cut, and the volume stays read-only. Only
+the last fsync may lack some, because the reset can have interrupted it. The
+volume also stays read-only with more than 64 MiB of logged nodes, without
+enough free segments and with quota files.
+
+The [tests](tests/test_write.py) interrupt this at many points and check that
+the volume shows the same files each time. They include every reset image from
+Linux in this repository.
+
 ## Segment summaries
 
 On an [ordinary 16 KiB volume](../tests/fixtures/plain-ssa.txt), closed
@@ -312,8 +333,12 @@ registry key with one value for each volume:
 reg add HKLM\SYSTEM\CurrentControlSet\Services\F2FSwin\Writable /v 01234567-89ab-cdef-0123-456789abcdef /t REG_DWORD /d 1
 ```
 
-It stays read-only if the disk is write-protected, if the volume needs
-recovery, or if the [write engine](#write-engine) does not support its layout.
+It stays read-only if the disk is write-protected, or if the
+[write engine](#write-engine) does not support its layout. A volume that Linux
+did not unmount needs the value 2, which also allows to [save the
+recovery](#saving-the-recovery). It counts for one mount, and the driver turns
+it into 1. **Never use 2 while Linux hibernates**, because its volumes look the
+same and it still remembers their old state.
 
 Programs can create, write, resize, rename and delete files and folders and
 set their times. The read-only attribute stands for the write permissions
@@ -510,8 +535,8 @@ enough space before it changes a name, so a refused request changes nothing.
 A file goes with its last name, together with all its blocks. There is no
 orphan list, so the caller must not remove a file that is still open.
 
-The engine refuses volumes that need recovery, `ro` images and sections of
-more than one segment. It does not write to encrypted, verity, pinned,
+The engine refuses `ro` images and sections of more than one segment. It
+does not write to encrypted, verity, pinned,
 immutable or append-only files. On a volume with quota files it only replaces
 blocks that exist, because it does not update the quota. Folders with a
 default access control list take no new files. New files in a compressed

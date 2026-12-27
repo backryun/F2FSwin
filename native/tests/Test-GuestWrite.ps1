@@ -2,12 +2,14 @@
 # Change files on writable F2FS disks from New-WriteDisk.py. Test VM only.
 #   Allow    before the driver starts: permit writing for every attached F2FS
 #            volume, except for the numbers in -ReadOnly.
+#   Recover  let the driver bring a volume up to date that Linux did not
+#            unmount. Without permission it must stay as it is.
 #   Change   run all tests on one volume and leave files behind.
 #   Compare  check those files, for example after another mount or a restart.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][guid]$VMId,
-    [Parameter(Mandatory)][ValidateSet('Allow','Change','Compare','List')][string]$Phase,
+    [Parameter(Mandatory)][ValidateSet('Allow','Recover','Change','Compare','List')][string]$Phase,
     [int]$Number,           # As given to New-WriteDisk.py.
     [int[]]$ReadOnly = @()
 )
@@ -159,6 +161,43 @@ function Test-Trim {
         if ($days -gt 7 -and ($i -eq $seconds -or $left)) { throw "No trim after $days days, $left blocks left." }
     }
     "PASS a weekly trim of $($empty.Count) blocks that were free before the mount"
+}
+function Test-Recovery {
+    $disk, $list, $uuid = $part[0].DiskNumber, "$key\Writable", (Get-Uuid $part[0])
+    $files = {
+        $all = Get-ChildItem -LiteralPath $root -Recurse -Force | Where-Object FullName -notlike '*System Volume Information*' | Sort-Object FullName
+        @($all | ForEach-Object {
+            # Some have holes of many gigabytes.
+            $hash = if ($_ -is [IO.FileInfo] -and $_.Length -lt 256MB) { (Get-FileHash -LiteralPath $_.FullName).Hash }
+            "$($_.FullName) $(if ($_ -is [IO.FileInfo]) { "$($_.Length) $($_.LastWriteTimeUtc.Ticks)" }) $hash"
+        }) -join "`n"
+    }
+    $again = {
+        Set-Disk -Number $disk -IsOffline $true
+        Set-Disk -Number $disk -IsOffline $false
+        for ($i = 0; $i -lt 60 -and !(Test-Path -LiteralPath $root); ++$i) { Start-Sleep -Milliseconds 250 }
+    }
+    $writes = { try { [IO.File]::WriteAllText("${root}probe.txt", 'x'); $true } catch { $false } }
+    $before = & $files
+    if (![F2FSwinTests.Writes]::IsDirty($root) -or (& $writes)) { throw 'This volume needs no recovery, or it was writable already.' }
+    & $again
+    if (![F2FSwinTests.Writes]::IsDirty($root) -or (& $writes) -or (& $files) -cne $before) { throw 'Another mount changed the volume.' }
+    Set-ItemProperty -LiteralPath $list -Name $uuid -Value 2 -Type DWord
+    & $again
+    if ((& $files) -cne $before) { throw 'The recovery changed files.' }
+    if ((Get-ItemPropertyValue -LiteralPath $list -Name $uuid) -ne 1) { throw 'The permission to recover is still there.' }
+    if ([F2FSwinTests.Writes]::IsDirty($root)) { throw 'The volume still needs recovery.' }
+    if (!(& $writes)) { throw 'The volume did not become writable.' }
+    & $again
+    Remove-Item -LiteralPath "${root}probe.txt"
+    if ((& $files) -cne $before) { throw 'Something is different after the next mount.' }
+    if (!(& $writes)) { throw 'The volume did not stay writable.' }
+    Remove-Item -LiteralPath "${root}probe.txt"
+    "PASS a volume that Linux did not unmount, with $(@($before -split "`n").Count) files and folders"
+}
+if ($Phase -eq 'Recover') {
+    Test-Recovery
+    return
 }
 if ($Phase -eq 'Change') {
     if ([F2FSwinTests.Writes]::Discards($root, "\\.\PhysicalDrive$($part[0].DiskNumber)", $part[0].Offset)) {

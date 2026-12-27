@@ -21,6 +21,7 @@ from test_core import (
     BAD, BLOCK_SIZE, BLOCKS_PER_SEGMENT, DIR, END, FILE, FIXTURES, IO, OK, UNSUPPORTED,
     Image, Node, bind, checkpoint, crc32, fixture, opened, rewrite_checkpoint, rewrite_inode, rewrite_super, u32,
 )
+from test_reuse import records
 
 FULL, EXISTS, NOT_EMPTY = 11, 12, 13
 WRITE = c.CFUNCTYPE(c.c_int, c.c_void_p, c.c_uint64, c.c_uint32, c.POINTER(c.c_uint8))
@@ -42,6 +43,14 @@ CLEAN = [
 ]
 # sload.f2fs left few free segments here and every log in slack reuse mode.
 SMALL = ["plain-ssa", "packed-ssa"]
+# Linux was reset here. The first ones are small enough for many power cuts.
+RESET = [
+    "replay-7.3.8", "recovery-7.3.8", "remount-7.3.8", "noic-4096-7.3.8", "ea-4096-7.4", "fsync-4096-7.3.8",
+    "synced recovery-7.3.8", "synced fsync-4096-7.3.8",
+    "reuse-4096-7.4", "reuse-16384-7.4", "noic-16384-7.3.8", "ea-16384-7.4", "fsync-16384-7.3.8",
+    "orphans-4096-7.3.8", "orphans-16384-7.3.8", "ea-4096-7.3.8", "ea-16384-7.3.8", "claims-4096-7.3.8", "claims-16384-7.3.8", "fold-4096-7.3.8",
+    "fold-16384-7.3.8", "dirs-4096-7.3.8", "dirs-16384-7.3.8",
+]
 REFUSED = [
     "readonly-7.3.8", "readonly16-7.3.8", "replay-7.3.8", "recovery-7.3.8", "remount-7.3.8",
     "orphans-4096-7.3.8", "orphans-16384-7.3.8", "fsync-4096-7.3.8", "fsync-16384-7.3.8",
@@ -92,7 +101,7 @@ def bind_writer(dll):
     dll.f2_remove.restype = c.c_int
     dll.f2_rename.argtypes = [c.c_void_p, *names, *names, c.c_int, c.POINTER(Time)]
     dll.f2_rename.restype = c.c_int
-    dll.open_writer.argtypes = [c.c_void_p, WRITE, FLUSH, c.POINTER(c.c_void_p)]
+    dll.open_writer.argtypes = [c.c_void_p, WRITE, FLUSH, c.POINTER(Time), c.POINTER(c.c_void_p)]
     dll.open_writer.restype = c.c_int
     dll.f2_writer_close.argtypes = [c.c_void_p]
     dll.f2_writer_close.restype = c.c_int
@@ -129,6 +138,7 @@ def bind_writer(dll):
     dll.f2_set_xattrs.argtypes = [c.c_void_p, c.c_uint32, c.c_char_p, c.c_uint32, c.POINTER(Time)]
     dll.f2_set_xattrs.restype = c.c_int
     dll.f2_mark_stale.argtypes, dll.f2_mark_stale.restype = [c.c_void_p], None
+    dll.f2_volume_dirty.argtypes, dll.f2_volume_dirty.restype = [c.c_void_p], c.c_int
     dll.f2_is_worn.argtypes = [c.c_void_p]
     dll.f2_is_worn.restype = c.c_int
     dll.f2_commit.argtypes = [c.c_void_p]
@@ -140,6 +150,8 @@ def load(name):
         return worn(name.removeprefix("worn "))
     if name.startswith("plus "):
         return plus(name.removeprefix("plus "))
+    if name.startswith("synced "):
+        return synced(name.removeprefix("synced "))
     path = FIXTURES / f"{name}.img.gz"
     if path.exists():
         return fixture(name)
@@ -230,10 +242,11 @@ class Disk(Image):
 
 
 @contextmanager
-def writing(dll, disk, expected=OK):
+def writing(dll, disk, expected=OK, redo=None):
     with opened(dll, disk) as volume:
         writer = c.c_void_p()
-        status = dll.open_writer(volume.handle, disk.write_callback, disk.flush_callback, c.byref(writer))
+        status = dll.open_writer(volume.handle, disk.write_callback, disk.flush_callback,
+                                 c.byref(Time(redo, 700)) if redo else None, c.byref(writer))
         assert status == expected and bool(writer) == (status == OK), ("open writer", status, expected)
         try:
             yield volume, writer
@@ -637,6 +650,7 @@ class Usage:
             links, places = u32(raw, 12), self.names.pop(ino, [])
             for parent, name in places:
                 assert self.folders[parent][name][1] == kinds[raw[1] >> 4], ("type", ino, name)
+            assert places or ino == 3, ("no name, and no list of orphans", ino)
             if ino in self.folders:
                 assert len(places) == (ino != 3), ("names of a folder", ino, places)
                 folder = self.folders[ino]
@@ -751,6 +765,16 @@ def plus(name):
     return disk.flat().data
 
 
+def synced(name):
+    """The same volume without what Linux saved after its last checkpoint."""
+    disk = Disk(load(name))
+    size, head = 1 << u32(disk.data, 1040), newest_pack(disk)[1]
+    block = u32(disk.data, 1024 + 92) + u32(head, 40) * BLOCKS_PER_SEGMENT + struct.unpack_from("<H", head, 70)[0]
+    data = bytearray(disk.data)
+    data[block * size:(block + 1) * size] = bytes(size)
+    return bytes(data)
+
+
 def test_empty_commit(dll, name):
     """A new checkpoint without a change, twice, so both packs are used."""
     disk = Disk(load(name))
@@ -763,8 +787,157 @@ def test_empty_commit(dll, name):
     assert disk.log.count(None) == 4 and disk.log[-1] is None
 
 
+def saved(volume):
+    """What a mount shows of a volume, with all attributes. Folders that get
+    their new names now have another time and maybe another size."""
+    result = {}
+    for path, (fields, data) in tree(volume).items():
+        info = dict(zip(FIELD_NAMES, fields))
+        info.pop("sparse")  # Not known for sure before the levels in between exist.
+        if info["kind"] == DIR:
+            for field in ("mtime", "ctime", "size", "inline_data", "data_start", "addresses"):
+                info.pop(field)
+            if not volume.volume_info()[0][1] & 0x100:  # No creation times, so this is another ctime.
+                info.pop("birth")
+        known = info["kind"] in (DIR, FILE) and not info["unsupported"]
+        result[path] = info, data, attributes(volume, info["ino"]) if known else None
+    return result
+
+
+def check_redo(dll, disk, before):
+    """The volume is clean and takes changes, for one that Linux left behind."""
+    with opened(dll, disk.copy()) as volume:
+        assert not dll.f2_volume_dirty(volume.handle) and saved(volume) == before
+    usage = Usage(disk)
+    with writing(dll, disk) as (volume, writer):
+        model, rng = Tree(volume), random.Random(5)
+        commit(dll, disk, writer)
+        for step in range(2):
+            random_names(dll, writer, model, rng, 30, NOW + step)
+            random_changes(dll, writer, disk, model, rng, 10, NOW + step)
+            commit(dll, disk, writer)
+            check_disk(dll, disk, model)
+    return usage
+
+
+def test_redo(dll, name):
+    """What Linux had saved before it stopped becomes a checkpoint."""
+    disk = Disk(load(name), mixed=True)
+    with opened(dll, disk) as volume:
+        before, version = saved(volume), volume.volume_info()[0][2]
+        assert dll.f2_volume_dirty(volume.handle)
+    with writing(dll, disk, UNSUPPORTED):
+        assert not disk.log
+    with writing(dll, disk, redo=NOW) as (volume, writer):
+        assert not dll.f2_volume_dirty(volume.handle) and not dll.f2_is_changed(writer, 0)
+        assert saved(volume) == before and volume.volume_info()[0][2] == version + 1
+    check_redo(dll, disk, before)
+    return len(before)
+
+
+def test_redo_cut(dll, name):
+    """A power cut in between leaves the volume as Linux did, or finished."""
+    base, rng, checked = load(name), random.Random(name), 0
+    disk = Disk(base, mixed=True)
+    with writing(dll, disk, redo=NOW) as (volume, _):
+        before, version = saved(volume), volume.volume_info()[0][2]
+    assert disk.log[-1] is None and disk.log.count(None) == 2
+    first = disk.log.index(None)
+    epochs = disk.log[:first], disk.log[first + 1:-1]
+
+    def check(modified, again=False):
+        nonlocal checked
+        checked += 1
+        cut = Disk(base, modified, True)
+        with opened(dll, cut) as volume:
+            now = volume.volume_info()[0][2]
+            assert saved(volume) == before and now in (version - 1, version), now
+            assert bool(dll.f2_volume_dirty(volume.handle)) == (now < version)
+        if now < version and again:
+            with writing(dll, cut, redo=NOW) as (volume, _):
+                assert saved(volume) == before
+            Usage(cut)
+        return now
+
+    seen = set()
+    for number, epoch in enumerate(epochs):
+        done = dict(epochs[0]) if number else {}
+        for count in {0, len(epoch), *(rng.randrange(len(epoch) + 1) for _ in range(12))}:
+            seen.add(check(done | dict(epoch[:count]), count % 3 == 0))
+        for i in range(12):
+            chance = rng.choice((0.2, 0.5, 0.9))
+            seen.add(check(done | dict(item for item in epoch if rng.random() < chance), i % 3 == 0))
+    assert seen == {version - 1, version}
+    return checked
+
+
+def test_redo_refused(dll, name):
+    """Something is wrong with the log that reading does not show."""
+    base, latest = load(name), {}
+    size = 1 << u32(base, 1040)
+    log = records(base, size)
+    for at, nid, ino, _ in log:
+        if nid == ino:
+            latest[ino] = at
+    first, last = log[0][2], log[-1][2]
+    assert first != last
+
+    def check(disk, status, change=lambda: None):
+        with opened(dll, disk) as volume:
+            before, writer = saved(volume), c.c_void_p()
+            change()
+            assert dll.open_writer(volume.handle, disk.write_callback, disk.flush_callback, c.byref(Time(NOW, 0)),
+                                   c.byref(writer)) == status
+            assert bool(writer) == (status == OK) and (status == OK or None not in disk.log)
+            dll.f2_writer_close(writer)
+            change()
+            assert saved(volume) == before
+
+    # The inode counts other blocks than the log shows. Only the last fsync can
+    # be unfinished and miss some.
+    for ino, more, status in ((first, 1, UNSUPPORTED), (first, -1, UNSUPPORTED), (last, -1, UNSUPPORTED), (last, 1, OK)):
+        disk, blocks = Disk(base, mixed=True), struct.unpack_from("<Q", base, latest[ino] * size + 24)[0] + more
+        if not blocks:
+            continue  # The mount refuses that already.
+        rewrite_inode(disk, Node(block=latest[ino]), lambda raw: struct.pack_into("<Q", raw, 24, blocks), size)
+        check(disk, status)
+        if status == OK:
+            Usage(disk)
+    # A node of the log is another one than at the mount.
+    disk = Disk(base, mixed=True)
+    leaf = [at for at, nid, ino, _ in log if nid != ino][-1]
+    check(disk, BAD, lambda: disk.flip((leaf + 1) * size - 4))
+
+
+def test_redo_errors(dll, name):
+    """After a failed request, the volume still shows the same for reading."""
+    base = load(name)
+    with opened(dll, Disk(base)) as volume:
+        before = saved(volume)
+    fail, failed = 0, 0
+    while True:
+        disk = Disk(base, mixed=True)
+        with opened(dll, disk) as volume:
+            writer = c.c_void_p()
+            disk.fail_after = fail
+            status = dll.open_writer(volume.handle, disk.write_callback, disk.flush_callback, c.byref(Time(NOW, 0)),
+                                     c.byref(writer))
+            disk.fail_after = None
+            assert status in (OK, IO) and bool(writer) == (status == OK), status
+            assert saved(volume) == before
+            dll.f2_writer_close(writer)
+        if status == OK:
+            break
+        failed += 1
+        with writing(dll, disk, redo=NOW) as (volume, _):
+            assert saved(volume) == before
+        fail += 1 + fail // 40
+    assert failed > 20, failed
+    return failed
+
+
 def test_refused(dll, name):
-    """No SSA to update, or a pending replay that Linux has to finish."""
+    """No SSA to update, or a pending replay that nobody has allowed."""
     disk = Disk(load(name))
     with writing(dll, disk, UNSUPPORTED):
         pass
@@ -3245,6 +3418,10 @@ def main():
     groups = [
         ("test_empty_commit", CLEAN, "new checkpoints keep every file"),
         ("test_refused", REFUSED, "volumes without SSA or with a pending replay are refused"),
+        ("test_redo", RESET, "what Linux saved before a reset becomes a clean checkpoint"),
+        ("test_redo_cut", RESET[:9], "a power cut while that happens changes nothing"),
+        ("test_redo_refused", ["recovery-7.3.8", "reuse-4096-7.4", "reuse-16384-7.4"], "a log that does not add up is refused"),
+        ("test_redo_errors", [*RESET[:5], "reuse-4096-7.4"], "neither does a failed read, write or flush"),
         ("test_changes", CLEAN + used, "random writes and sizes match the model after each commit"),
         ("test_names", [n for n in CLEAN if n != "lookup-7.3.8"] + used,
          "names are created, moved and removed like in the model"),

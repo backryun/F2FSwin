@@ -50,7 +50,13 @@ BOOLEAN F2SupportsWrites(VOID)
 /* The registry has two values for a volume, by its UUID: whether an
  * administrator allows writing, and when the disk last heard about all of its
  * free segments. Do not hold Gate, because Windows may be using a registry
- * file on that very volume. */
+ * file on that very volume.
+ *
+ * Volumes that nobody unmounted need the second kind of permission. They look
+ * the same if Linux only sleeps with its memory on a disk. It would go on
+ * with what it remembers, and damage a volume that has changed since. So this
+ * permission counts once, and becomes the ordinary one. */
+enum { ALLOW_NOTHING, ALLOW_WRITING, ALLOW_RECOVERY };
 typedef struct {
     HANDLE Key;
     UNICODE_STRING Name;
@@ -97,10 +103,19 @@ static BOOLEAN ReadSetting(const uint8_t *uuid, BOOLEAN trim, ULONG type, PVOID 
     return TRUE;
 }
 
-static BOOLEAN IsAllowed(const uint8_t *uuid)
+static BOOLEAN ChangeSetting(const uint8_t *uuid, BOOLEAN trim, ULONG type, PVOID value, ULONG size)
+{
+    F2_SETTING setting;
+    if (!OpenSetting(uuid, trim, KEY_WRITE, &setting)) return FALSE;
+    NTSTATUS status = ZwSetValueKey(setting.Key, &setting.Name, 0, type, value, size);
+    ZwClose(setting.Key);
+    return NT_SUCCESS(status);
+}
+
+static ULONG WhatIsAllowed(const uint8_t *uuid)
 {
     ULONG value;
-    return ReadSetting(uuid, FALSE, REG_DWORD, &value, sizeof(value)) && value == 1;
+    return ReadSetting(uuid, FALSE, REG_DWORD, &value, sizeof(value)) && value <= ALLOW_RECOVERY ? value : ALLOW_NOTHING;
 }
 
 static BOOLEAN IsTrimDue(const uint8_t *uuid)
@@ -114,12 +129,9 @@ static BOOLEAN IsTrimDue(const uint8_t *uuid)
 
 static VOID SetTrimmed(const uint8_t *uuid)
 {
-    F2_SETTING setting;
     LARGE_INTEGER now;
-    if (!OpenSetting(uuid, TRUE, KEY_WRITE, &setting)) return;
     KeQuerySystemTimePrecise(&now);
-    (void)ZwSetValueKey(setting.Key, &setting.Name, 0, REG_QWORD, &now, sizeof(now));
-    ZwClose(setting.Key);
+    (void)ChangeSetting(uuid, TRUE, REG_QWORD, &now, sizeof(now));
 }
 
 static int WriteBlocks(void *context, uint64_t block, uint32_t count, const uint8_t *data)
@@ -197,14 +209,24 @@ static VOID CommitDpc(PKDPC dpc, PVOID context, PVOID arg1, PVOID arg2)
 VOID F2AttachWriter(PDEVICE_OBJECT device)
 {
     F2_VCB *v = device->DeviceExtension;
-    if (!Ready || !IsAllowed(v->Fs.uuid) || !v->Fs.read_blocks || !F2IsDiskWritable(v)) return;
+    ULONG allowed = Ready ? WhatIsAllowed(v->Fs.uuid) : ALLOW_NOTHING;
+    if (allowed == ALLOW_NOTHING || !v->Fs.read_blocks || !F2IsDiskWritable(v)) return;
     v->CommitWork = IoAllocateWorkItem(device);
     v->Out.Data = ExAllocatePool2(POOL_FLAG_NON_PAGED, F2_WRITE_RUNS * F2_WRITE_BLOCKS * F2_BLOCK, F2_TAG);
     if (!v->CommitWork || !v->Out.Data) return;
     KeInitializeTimer(&v->CommitTimer);
     KeInitializeDpc(&v->CommitDpc, CommitDpc, v);
     F2_WRITE_OPS ops = {WriteBlocks, Flush, Allocate, Release, v};
-    if (f2_writer_open(&v->Fs, &ops, &v->Writer) != F2_OK) return;
+    F2_TIME now = Now();
+    BOOLEAN recover = allowed == ALLOW_RECOVERY;
+    allowed = ALLOW_WRITING;
+    if (recover) recover = ChangeSetting(v->Fs.uuid, FALSE, REG_DWORD, &allowed, sizeof(allowed));
+    if (f2_writer_open(&v->Fs, &ops, recover ? &now : NULL, &v->Writer) != F2_OK) {
+        F2DropWrites(v);
+        F2DropBlocks(v);
+        return;
+    }
+    F2FreeRecovery(&v->Fs);
     v->Writable = TRUE;
     v->Discards = F2CanDiscard(v);
     ClearFlag(device->Characteristics, FILE_READ_ONLY_DEVICE);

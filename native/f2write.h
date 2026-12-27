@@ -34,11 +34,16 @@ typedef struct {
 
 typedef struct F2_WRITER F2_WRITER;
 
-/* The volume must be mounted, cleanly unmounted before that, and stay
- * valid until close. It shows every change at once, but an F2_NODE is a
- * snapshot: read it again after a change to that inode and after a commit.
- * The owner serializes both objects and all copies of the volume. */
-int f2_writer_open(F2_VOLUME *v, const F2_WRITE_OPS *ops, F2_WRITER **writer);
+/* The volume must be mounted and stay valid until close. It shows every
+ * change at once, but an F2_NODE is a snapshot: read it again after a change
+ * to that inode and after a commit. The owner serializes both objects and all
+ * copies of the volume.
+ *
+ * If nobody unmounted the volume before, redo must name the current time.
+ * Then a first commit saves what the mount found after the last checkpoint,
+ * and the caller can free the memory of the recovery. On any error the volume
+ * is as it was, for reading. */
+int f2_writer_open(F2_VOLUME *v, const F2_WRITE_OPS *ops, const F2_TIME *redo, F2_WRITER **writer);
 /* Drops everything since the last commit. Without F2_OK, the volume could
  * not be read any more. */
 int f2_writer_close(F2_WRITER *w);

@@ -202,8 +202,8 @@ static void release_test(void *context, void *memory)
 }
 
 TEST_API int open_writer(F2_VOLUME *volume, int (*write)(void *, uint64_t, uint32_t, const uint8_t *),
-                         int (*flush)(void *), F2_WRITER **writer)
+                         int (*flush)(void *), const F2_TIME *redo, F2_WRITER **writer)
 {
     F2_WRITE_OPS ops = { write, flush, allocate_test, release_test, NULL };
-    return f2_writer_open(volume, &ops, writer);
+    return f2_writer_open(volume, &ops, redo, writer);
 }

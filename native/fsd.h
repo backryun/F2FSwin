@@ -302,6 +302,7 @@ VOID F2DetachWriter(F2_VCB *v);
 int F2QueueWrites(F2_VCB *v, uint64_t block, uint32_t count, const uint8_t *data);
 int F2SendWrites(F2_VCB *v);
 VOID F2DropWrites(F2_VCB *v);
+VOID F2FreeRecovery(F2_VOLUME *fs);
 BOOLEAN F2PatchBlocks(const F2_VCB *v, uint64_t block, uint32_t count, uint8_t *out);
 NTSTATUS F2Commit(F2_VCB *v);
 NTSTATUS F2CommitLast(F2_VCB *v); /* Before the disk goes to somebody else. */

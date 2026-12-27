@@ -850,12 +850,33 @@ static int open_cluster(F2_WRITER *w, const F2_NODE *node, uint64_t page)
     return F2_OK;
 }
 
+/* Free the nodes of a file from this page on, with all blocks below them. */
+static int cut_roots(F2_WRITER *w, const F2_NODE *node, uint8_t *inode, uint64_t first)
+{
+    uint32_t n = POINTERS(w->v), slots = direct_slots(w->v, node), offset = 1;
+    uint64_t start = node->addresses, width = slots;
+    int status = F2_OK;
+    for (uint32_t root = 0; status == F2_OK && root < 5; ++root) {
+        uint8_t *p = inode + INODE_NIDS(w->v) + 4 * root;
+        uint32_t level = root / 2;
+        if (level && !(root % 2)) width *= n;
+        if (le32(p) && first < start + width) {
+            uint64_t kept = first > start ? first - start : 0;
+            status = cut_node(w, node->ino, le32(p), offset, level, slots, kept);
+            if (!kept) put32(p, 0);
+        }
+        start += width;
+        offset += level ? n + 1 : 1;
+    }
+    return status;
+}
+
 /* Everything from node->size on reads as zero afterwards and has no block.
  * F2_FULL leaves the file as it was. */
 static int trim(F2_WRITER *w, const F2_NODE *node)
 {
     F2_VOLUME *v = w->v;
-    uint32_t n = POINTERS(v), slots = direct_slots(v, node), rest = (uint32_t)(node->size % v->block_size);
+    uint32_t rest = (uint32_t)(node->size % v->block_size);
     uint64_t first = node->size / v->block_size;
     int status = F2_OK;
     if (v->features & FEATURE_QUOTA) return F2_UNSUPPORTED;
@@ -884,20 +905,7 @@ static int trim(F2_WRITER *w, const F2_NODE *node)
         status = drop_data(w, le32(p), &inode, (uint32_t)i);
         put32(p, 0);
     }
-    uint64_t start = node->addresses, width = slots;
-    uint32_t offset = 1;
-    for (uint32_t root = 0; status == F2_OK && root < 5; ++root) {
-        uint8_t *p = page + INODE_NIDS(v) + 4 * root;
-        uint32_t level = root / 2;
-        if (level && !(root % 2)) width *= n;
-        if (le32(p) && first < start + width) {
-            uint64_t kept = first > start ? first - start : 0;
-            status = cut_node(w, node->ino, le32(p), offset, level, slots, kept);
-            if (!kept) put32(p, 0);
-        }
-        start += width;
-        offset += level ? n + 1 : 1;
-    }
+    if (status == F2_OK) status = cut_roots(w, node, page, first);
     memset(page + INODE_EXTENT, 0, 12);
     if (status == F2_OK && w->cut.counted) {
         if (w->cut.saved < 0 || (uint64_t)w->cut.saved > le64(page + INODE_SAVED)) return F2_BAD;
@@ -1559,6 +1567,20 @@ static int check_removal(F2_WRITER *w, const F2_NODE *node, const uint8_t *page)
 }
 
 /* One name less. The last one takes the contents and the inode along. */
+/* The inode has changed already, and no name leads to it any more. */
+static int drop_inode(F2_WRITER *w, F2_NODE *node)
+{
+    int status = F2_OK;
+    node->size = 0;
+    if (!node->inline_data && node->kind != F2_SPECIAL) status = trim(w, node);
+    if (status == F2_OK && node->xattr_nid) {
+        F2_DIRTY xattrs;
+        status = look_node(w, node->xattr_nid, node->ino, XATTR_NODE_OFFSET, NODE_PAGE, &xattrs);
+        if (status == F2_OK) status = drop_node(w, xattrs);
+    }
+    return status == F2_OK ? drop_node(w, *find_dirty(w, node->ino)) : status;
+}
+
 static int drop_link(F2_WRITER *w, uint32_t ino, const F2_TIME *now)
 {
     F2_NODE node;
@@ -1573,14 +1595,7 @@ static int drop_link(F2_WRITER *w, uint32_t ino, const F2_TIME *now)
         seal_inode(w->v, inode);
         return F2_OK;
     }
-    node.size = 0;
-    if (!node.inline_data && node.kind != F2_SPECIAL) status = trim(w, &node);
-    if (status == F2_OK && node.xattr_nid) {
-        F2_DIRTY xattrs;
-        status = look_node(w, node.xattr_nid, ino, XATTR_NODE_OFFSET, NODE_PAGE, &xattrs);
-        if (status == F2_OK) status = drop_node(w, xattrs);
-    }
-    return status == F2_OK ? drop_node(w, *find_dirty(w, ino)) : status;
+    return drop_inode(w, &node);
 }
 
 static int unlink_name(F2_WRITER *w, uint32_t parent, const uint8_t *text, uint32_t length, const F2_TIME *now)
@@ -2459,6 +2474,15 @@ static int load_logs(F2_WRITER *w)
                 memcpy(log->summary + slot * SUMMARY_ENTRY_SIZE,
                        v->scratch[DATA_SUMMARY_PAGE] + position, SUMMARY_ENTRY_SIZE);
             }
+        } else if (is_node && !(v->cp_flags & (CP_UNMOUNT | CP_FASTBOOT))) {
+            /* Linux saves these summaries only when it unmounts. */
+            uint32_t first = v->main_blk + log->segment * BLOCKS_PER_SEGMENT;
+            for (uint32_t bit = 0; bit < BLOCKS_PER_SEGMENT; ++bit) {
+                if (!msb_bit(record + 2, bit)) continue;
+                int status = read_fs_block(v, first + bit, w->block);
+                if (status != F2_OK) return status;
+                memcpy(log->summary + bit * SUMMARY_ENTRY_SIZE, w->block + NODE_FOOTER(v), 4);
+            }
         } else {
             int status = read_fs_block(v, is_node ? nodes + k : v->summary_start + i, w->block);
             if (status != F2_OK) return status;
@@ -2523,10 +2547,13 @@ int f2_writer_close(F2_WRITER *w)
     return f2_inode(v, 3, &v->root);
 }
 
-int f2_writer_open(F2_VOLUME *v, const F2_WRITE_OPS *ops, F2_WRITER **writer)
+#include "f2redo.inc"
+
+int f2_writer_open(F2_VOLUME *v, const F2_WRITE_OPS *ops, const F2_TIME *redo, F2_WRITER **writer)
 {
+    const int dirty = f2_volume_dirty(v);
     *writer = NULL;
-    if ((v->features & FEATURE_RO) || f2_volume_dirty(v)) return F2_UNSUPPORTED;
+    if ((v->features & FEATURE_RO) || (dirty && (!redo || (v->features & FEATURE_QUOTA)))) return F2_UNSUPPORTED;
     F2_WRITER *w = ops->allocate(ops->context, (uint32_t)sizeof(*w));
     if (!w) return F2_NO_MEMORY;
     memset(w, 0, sizeof(*w));
@@ -2549,14 +2576,18 @@ int f2_writer_open(F2_VOLUME *v, const F2_WRITE_OPS *ops, F2_WRITER **writer)
         w->state = w->sit + (size_t)segments * SIT_RECORD_SIZE;
         status = load_volume(w);
     }
+    if (status == F2_OK) {
+        w->view.node = pending_node;
+        w->view.data = pending_data;
+        w->view.writer = w;
+        v->pending = &w->view;
+        if (dirty) status = redo_log(w, redo);
+    }
     if (status != F2_OK) {
+        v->pending = NULL;
         free_writer(w);
         return status;
     }
-    w->view.node = pending_node;
-    w->view.data = pending_data;
-    w->view.writer = w;
-    v->pending = &w->view;
     *writer = w;
     return F2_OK;
 }

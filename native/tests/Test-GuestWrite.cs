@@ -450,6 +450,17 @@ public static class Writes {
     public static int Filled(string device, long[] places) {
         using (FileStream s = Raw(device, FileAccess.Read)) return places.Count(at => Read(s, at, 4096).All(b => b == 0xA5));
     }
+    // Whether Linux left something behind that belongs into the volume.
+    public static bool IsDirty(string root) {
+        IntPtr memory = Marshal.AllocHGlobal(4);
+        try {
+            using (SafeFileHandle h = CreateFileW("\\\\.\\" + root.Substring(0, 2), 0x80000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero)) {
+                int got;
+                Is(!h.IsInvalid && DeviceIoControl(h, 0x90078, IntPtr.Zero, 0, memory, 4, out got, IntPtr.Zero), "dirty query");
+                return (Marshal.ReadInt32(memory) & 1) != 0;
+            }
+        } finally { Marshal.FreeHGlobal(memory); }
+    }
     static FileStream Raw(string device, FileAccess access) {
         return new FileStream(device, FileMode.Open, access, FileShare.ReadWrite, 4096);
     }

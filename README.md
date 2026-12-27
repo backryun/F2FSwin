@@ -16,11 +16,11 @@ F2FSwin supports single-device volumes with 512 blocks per segment. The
 [test volumes](tests/fixtures) come from Linux versions between 5.10 and 7.4.
 It reads 4 KiB and [16 KiB blocks with ordinary or packed segment summaries](native/README.md#segment-summaries).
 Unmount the volume cleanly on Linux when possible. After an unexpected
-shutdown, F2FSwin can [reconstruct some fsync updates in memory](native/README.md#read-only-recovery),
-including writes to large sparse files, changes to external extended
-attributes and recreation of a deleted file under the same name.
-It leaves the disk unchanged. If recovery requires an unsupported operation,
-the driver refuses the mount. Use Linux to recover a separate copy.
+shutdown, F2FSwin [reconstructs what programs had saved](native/README.md#read-only-recovery)
+since the last checkpoint. It leaves the disk unchanged until you
+[allow the recovery](manager/README.md#writing), and the volume is writable
+after that. If recovery requires an unsupported operation, the driver refuses
+the mount. Use Linux to recover a separate copy.
 
 F2FSwin can also mount [images made with `mkfs.f2fs -O ro`](native/README.md#read-only-images)
 that omit the segment summary area. It checks their allocation maps at

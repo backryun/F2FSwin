@@ -93,10 +93,14 @@ lose more than that. Everyone who uses the PC can change every file on the
 volume, because Linux permissions do not apply. The driver notes list what
 [does not work yet](../native/README.md#writing).
 
-Some volumes stay read-only: those that were not unmounted cleanly on Linux,
-write-protected disks and [layouts that the driver cannot
-change](../native/README.md#write-engine). Mounting and unmounting a volume
-on Linux solves the first case.
+If Linux did not unmount a volume, for example because of a power failure,
+the list says so and offers **Recover...**. The driver then saves everything
+that Linux had not finished, and the volume becomes writable. **Do not do this
+while Linux hibernates.** Its volumes look the same, and Linux damages them if
+they have changed when it wakes up. Start it and shut it down first.
+
+Write-protected disks and [layouts that the driver cannot
+change](../native/README.md#write-engine) stay read-only.
 
 ## Remove
 
@@ -124,7 +128,8 @@ that worries you.
 `F2FSwin.exe /quiet install|remove|on|off|status` does the same without a
 window. `/quiet write E:` allows writing to a volume and `/quiet read-only E:`
 takes it back. Both also accept the UUID, which `status` shows. There is no
-warning here.
+warning here. A volume that Linux did not unmount needs
+`/quiet write E: /recover`.
 
 The program returns 0, 170 if a volume is in use, or 3010 if a restart is
 needed. With `/restart` it restarts by itself. It writes to `setup.log` in

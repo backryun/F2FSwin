@@ -653,7 +653,7 @@ static void *GrowRecovery(void *context, void *old, uint32_t used, uint32_t byte
     return p;
 }
 
-static VOID FreeRecovery(F2_VOLUME *fs)
+VOID F2FreeRecovery(F2_VOLUME *fs)
 {
     if (fs->orphans) ExFreePoolWithTag(fs->orphans, F2_TAG);
     if (fs->log) ExFreePoolWithTag(fs->log, F2_TAG);
@@ -680,7 +680,7 @@ static VOID FreeReadBuffers(F2_VCB *v)
     F2DropBlocks(v);
     F2DropContents(v);
     FreeWorkspace(v);
-    FreeRecovery(&v->Fs);
+    F2FreeRecovery(&v->Fs);
     if (v->Scratch) ExFreePoolWithTag(v->Scratch, F2_TAG);
     v->Scratch = NULL;
     v->Fs.scratch = NULL;
@@ -909,7 +909,7 @@ NTSTATUS F2Verify(F2_VCB *v, PVPB vpb)
             if (v->Writer) {
                 /* The state in memory is newer than the checkpoint that was
                  * just compared, and refers to the same volume structure. */
-                FreeRecovery(check);
+                F2FreeRecovery(check);
                 *check = v->Fs;
                 check->scratch_valid = check->mapped_nodes = 0;
             }
@@ -918,7 +918,7 @@ NTSTATUS F2Verify(F2_VCB *v, PVPB vpb)
             check->read_blocks = v->Fs.read_blocks;
             check->read_buffer = v->Fs.read_buffer;
             v->Sectors = sectors;
-            FreeRecovery(&v->Fs);
+            F2FreeRecovery(&v->Fs);
             RtlCopyMemory(&v->Fs, check, sizeof(*check));
             check->orphans = NULL; /* Ownership passed to the live volume. */
             check->log = NULL;
@@ -932,7 +932,7 @@ NTSTATUS F2Verify(F2_VCB *v, PVPB vpb)
             IoReleaseVpbSpinLock(saved);
         }
     }
-    FreeRecovery(check);
+    F2FreeRecovery(check);
     ExFreePoolWithTag(check, F2_TAG);
     if (status == STATUS_WRONG_VOLUME) F2Detach(v);
     return status;
