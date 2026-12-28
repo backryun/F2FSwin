@@ -556,6 +556,7 @@ public static class Writes {
         MappedHoles(root, t);
         Database(t);
         Growing(t);
+        Enormous(t);
         Cached(work + "\\", "cached reads of a changing file, on NTFS");
         Cached(t, "cached reads of a changing file");
         Versions(t);
@@ -1353,6 +1354,46 @@ public static class Writes {
             Same(path, data);
             File.Delete(path);
         }
+        Done();
+    }
+
+    // Windows needs memory for all pages of a mapped file, even in a hole. When
+    // that is too much, the file keeps its size, and everything goes on.
+    static void Enormous(string t) {
+        Begin("a mapped file that gets too large");
+        string path = t + "enormous.bin";
+        byte[] data = Data(41, 1000000), back = new byte[4096];
+        File.WriteAllBytes(path, data);
+        using (FileStream f = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite, 1)) {
+            Is(f.Read(back, 0, 4096) == 4096, "first read");
+            using (MemoryMappedFile map = MemoryMappedFile.CreateFromFile(f, null, 0, MemoryMappedFileAccess.ReadWrite, null, HandleInheritability.None, true))
+            using (MemoryMappedViewAccessor view = map.CreateViewAccessor(0, 65536)) {
+                long size = data.Length;
+                for (int bits = 36; bits <= 41; ++bits) {
+                    try { f.SetLength(size = 1L << bits); }
+                    catch (IOException) { size = f.Length; Is(size < 1L << bits, "length after an error"); }
+                    // A write behind the end does the same.
+                    long end = (1L << bits) + 5000;
+                    try {
+                        f.Position = end - 5000;
+                        f.Write(data, 0, 5000);
+                        size = end;
+                    } catch (IOException) { }
+                    Is(f.Length == size, "length " + f.Length + " instead of " + size);
+                    byte now = (byte)bits;
+                    view.Write(100 + bits, data[100 + bits] = now);
+                    f.Position = 200 + bits;
+                    f.Write(new[] {data[200 + bits] = now}, 0, 1);
+                    f.Flush();
+                    Is(view.ReadByte(200 + bits) == now, "the view shows the write");
+                    f.Position = 0;
+                    Is(f.Read(back, 0, 4096) == 4096 && back.SequenceEqual(data.Take(4096)), "read after " + bits + " bits");
+                }
+            }
+            f.SetLength(data.Length);
+        }
+        Same(path, data);
+        File.Delete(path);
         Done();
     }
 

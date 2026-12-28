@@ -719,23 +719,34 @@ static NTSTATUS PrepareStream(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION
 {
     F2_FCB *f = c->Fcb;
     if (!f->Sections.ImageSectionObject && !f->Sections.DataSectionObject) return STATUS_SUCCESS;
+    NTSTATUS status = STATUS_SUCCESS;
     ExReleaseResourceLite(&v->Gate);
-    NTSTATUS status = DropPages(f, offset, length, wait);
-    F2AcquireGate(v);
+    __try {
+        status = DropPages(f, offset, length, wait);
+    } __finally {
+        F2AcquireGate(v);
+    }
     return F2CheckRequest(v, c, irp, sp, status);
 }
 
 /* Called with the stream locked, after its size changed. A section that
  * nobody reads through Cc grows when somebody asks for a larger one. Windows
  * may be creating it right now and would wait for itself here. */
-static VOID ResizeCache(F2_VCB *v, F2_FCB *f, PFILE_OBJECT file, BOOLEAN grown)
+static NTSTATUS ResizeCache(F2_VCB *v, F2_FCB *f, PFILE_OBJECT file, BOOLEAN grown)
 {
-    if (!f->Sections.SharedCacheMap && (grown || !f->Sections.DataSectionObject)) return;
+    if (!f->Sections.SharedCacheMap && (grown || !f->Sections.DataSectionObject)) return STATUS_SUCCESS;
     CC_FILE_SIZES sizes = {f->Header.AllocationSize, f->Header.FileSize, f->Header.ValidDataLength};
+    NTSTATUS status;
     ExReleaseResourceLite(&v->Gate);
-    NTSTATUS status = CcSetFileSizesEx(file, &sizes);
+    /* It has a result, but raises an exception when a section cannot grow. */
+    __try {
+        status = CcSetFileSizesEx(file, &sizes);
+    } __except (FsRtlIsNtstatusExpected(GetExceptionCode()) ?
+                EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+        status = GetExceptionCode();
+    }
     F2AcquireGate(v);
-    if (!NT_SUCCESS(status)) f->CacheDisabled = TRUE;
+    return status;
 }
 
 /* Every request that writes contents ends here. */
@@ -764,7 +775,17 @@ static NTSTATUS SetSize(F2_VCB *v, F2_FCB *f, PFILE_OBJECT file, uint64_t size)
     while (Reclaim(v, code, &tries));
     NTSTATUS status = End(v, code);
     if (v->Writer) Refresh(v, f);
-    if (f->Node.size != before) ResizeCache(v, f, file, f->Node.size > before);
+    if (f->Node.size == before) return status;
+    NTSTATUS mapped = ResizeCache(v, f, file, f->Node.size > before);
+    if (NT_SUCCESS(mapped)) return status;
+    /* Windows needs memory for every page of a mapped file, even in a hole.
+     * Without it, the file keeps its size. */
+    if (NT_SUCCESS(status) && size > before && NT_SUCCESS(Begin(v))) {
+        status = End(v, f2_resize(v->Writer, f->Node.ino, before, &now));
+        if (v->Writer) Refresh(v, f);
+        if (NT_SUCCESS(status) && f->Node.size == before) return mapped;
+    }
+    f->CacheDisabled = TRUE;
     return status;
 }
 
@@ -776,7 +797,7 @@ static NTSTATUS WritePaging(F2_VCB *v, F2_FCB *f, uint64_t offset, const UCHAR *
                             PULONG_PTR written)
 {
     *written = length;
-    if (!f->PagesLead || f->Gone || offset >= f->Node.size) return STATUS_SUCCESS;
+    if (!f->PagesLead || f->Gone || (v->Writer && offset >= f->Node.size)) return STATUS_SUCCESS;
     NTSTATUS status = Begin(v);
     if (!NT_SUCCESS(status)) return status;
     /* The holes were promised to this file. */
@@ -813,6 +834,12 @@ static NTSTATUS WriteMapped(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION s
     default: status = STATUS_IO_DEVICE_ERROR;
     }
     if (NT_SUCCESS(status) && offset + length > f->Node.size) status = SetSize(v, f, file, offset + length);
+    /* When the write of another file fails, all sizes go back to those of the
+     * last checkpoint. That can already have happened, as SetSize lets go of
+     * Gate, or while the pages are filled below. The cache has to be large
+     * enough in any case. Windows crashes when somebody writes behind it. */
+    CC_FILE_SIZES sizes = F2CacheSizes(f);
+    if (NT_SUCCESS(status) && offset + length > (uint64_t)sizes.FileSize.QuadPart) status = STATUS_IO_DEVICE_ERROR;
     if (!NT_SUCCESS(status)) {
         SetPromise(v, f, min(f->Promised, promised));
         return status;
@@ -821,7 +848,7 @@ static NTSTATUS WriteMapped(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION s
     ExReleaseResourceLite(&v->Gate);
     __try {
         __try {
-            F2StartCache(f, file);
+            F2StartCache(f, file, &sizes);
             while (NT_SUCCESS(status) && *done < length) {
                 LARGE_INTEGER at;
                 IO_STATUS_BLOCK result = {0};
@@ -884,7 +911,8 @@ NTSTATUS F2WriteFile(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp, PVOI
             if (NT_SUCCESS(status)) status = Begin(v);
             if (!NT_SUCCESS(status)) __leave;
             status = WriteBytes(v, f, (uint64_t)at.QuadPart, data, length, &done);
-            if (f->Node.size != before) ResizeCache(v, f, file, f->Node.size > before);
+            if (f->Node.size != before && !NT_SUCCESS(ResizeCache(v, f, file, f->Node.size > before)))
+                f->CacheDisabled = TRUE;
             /* Buffered readers hold the lock of the stream. Windows and virus
              * scanners do not when they read pages in through a section of
              * their own, so old contents may have come back. In that case

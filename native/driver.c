@@ -264,7 +264,7 @@ static BOOLEAN CanReadFast(const volatile F2_VCB *v, const volatile F2_CCB *c)
 /* A failed write first disables the cache and then puts back the old sizes,
  * without the lock of the stream. Read them before looking at CacheDisabled,
  * so that nobody copies past the end of the cache map. */
-static CC_FILE_SIZES CacheSizes(const F2_FCB *f)
+CC_FILE_SIZES F2CacheSizes(const F2_FCB *f)
 {
     CC_FILE_SIZES sizes;
     sizes.AllocationSize.QuadPart = ReadAcquire64(&f->Header.AllocationSize.QuadPart);
@@ -297,7 +297,7 @@ static BOOLEAN FastRead(PFILE_OBJECT file, PLARGE_INTEGER offset, ULONG length, 
         return FALSE;
     }
     if (ExAcquireRundownProtection(&c->CachedReads)) {
-        LONGLONG size = CacheSizes(f).FileSize.QuadPart;
+        LONGLONG size = F2CacheSizes(f).FileSize.QuadPart;
         if (offset->QuadPart < size) bytes = (ULONG)min(length, size - offset->QuadPart);
         if (bytes && CanReadFast(v, c)) {
             IoSetTopLevelIrp((PIRP)FSRTL_FAST_IO_TOP_LEVEL_IRP);
@@ -333,11 +333,10 @@ static CACHE_MANAGER_CALLBACKS CacheCallbacks = {
  * do not turn that off with CcSetAdditionalCacheAttributes. Cc would treat
  * the cache map as one that was created that way, and Windows crashes when
  * a file of more than 2 MiB grows. */
-VOID F2StartCache(F2_FCB *f, PFILE_OBJECT file)
+VOID F2StartCache(F2_FCB *f, PFILE_OBJECT file, PCC_FILE_SIZES sizes)
 {
     if (file->PrivateCacheMap) return;
-    CC_FILE_SIZES sizes = CacheSizes(f);
-    CcInitializeCacheMap(file, &sizes, FALSE, &CacheCallbacks, f);
+    CcInitializeCacheMap(file, sizes, FALSE, &CacheCallbacks, f);
     CcSetReadAheadGranularity(file, F2_READ_AHEAD);
 }
 
@@ -375,16 +374,17 @@ static BOOLEAN TryCachedRead(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION 
     else if (v->Writable) ExAcquireResourceSharedLite(&f->Resource, TRUE);
     __try {
         __try {
+            /* The size may have changed since Gate was released. A failed
+             * write can change it again, so only look at it once. */
+            CC_FILE_SIZES sizes = F2CacheSizes(f);
             if (start) {
-                F2StartCache(f, file);
+                F2StartCache(f, file, &sizes);
                 ExConvertExclusiveToSharedLite(&f->Resource);
             }
-            /* The size may have changed since Gate was released. */
-            CC_FILE_SIZES sizes = CacheSizes(f);
             if (offset >= sizes.FileSize.QuadPart) ExRaiseStatus(STATUS_END_OF_FILE);
             length = (ULONG)min(out->Length, sizes.FileSize.QuadPart - offset);
             if (ReadBooleanAcquire(&f->CacheDisabled)) __leave;
-            if (initialize) F2StartCache(f, file);
+            if (initialize) F2StartCache(f, file, &sizes);
             copied = CcCopyRead(file, &at, length, TRUE, out->Data, &result);
         } __except (FsRtlIsNtstatusExpected(GetExceptionCode()) ?
                     EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
@@ -991,6 +991,8 @@ static NTSTATUS DispatchVolume(PDEVICE_OBJECT device, PIRP irp, PIO_STACK_LOCATI
                     EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
             status = GetExceptionCode();
             *written = 0;
+            /* It can come from a call that was made without Gate. */
+            if (!ExIsResourceAcquiredExclusiveLite(&v->Gate)) F2AcquireGate(v);
         }
         /* A paging request may already hold a stream that this would lock. */
         if (sp->MajorFunction != IRP_MJ_CLEANUP && sp->MajorFunction != IRP_MJ_CLOSE &&

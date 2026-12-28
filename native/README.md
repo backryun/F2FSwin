@@ -416,7 +416,10 @@ them. Writes are passed on to the engine at once, after reserving what they
 need, so a full disk is still reported by the request that hits it.
 Unbuffered reads write the pages first. The same rules apply once somebody
 writes to a file that is mapped for reading. A mapped file can grow, but
-cutting it fails with `ERROR_USER_MAPPED_FILE`, as on NTFS. A file cannot be
+cutting it fails with `ERROR_USER_MAPPED_FILE`, as on NTFS. Windows needs
+memory for every page of a mapped file, even in a hole. If there is not enough,
+growing it fails with `ERROR_NO_SYSTEM_RESOURCES`, and the file keeps its size.
+With 6 GB of memory, that happened between 750 GB and 1 TB. A file cannot be
 opened without sharing write access while a writable view of it exists.
 
 After a failed write, a view still shows its changes, but flushing it fails

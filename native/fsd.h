@@ -340,7 +340,8 @@ VOID F2FinishDelete(F2_VCB *v, F2_CCB *c);
 /* These release Gate. Afterwards, check the request again. */
 NTSTATUS F2WritePages(F2_VCB *v, F2_FCB *f, LONGLONG offset, ULONG length);
 NTSTATUS F2WriteAllPages(F2_VCB *v, F2_FCB *only);
-VOID F2StartCache(F2_FCB *f, PFILE_OBJECT file); /* With Resource held exclusively, without Gate. May raise. */
+CC_FILE_SIZES F2CacheSizes(const F2_FCB *f);
+VOID F2StartCache(F2_FCB *f, PFILE_OBJECT file, PCC_FILE_SIZES sizes); /* With Resource held exclusively, without Gate. May raise. */
 VOID F2ForgetPages(F2_VCB *v, F2_FCB *f);
 VOID F2DropKeptStreams(F2_VCB *v);
 VOID F2PurgeIdleStreams(F2_VCB *v, ULONG allowedOpens);

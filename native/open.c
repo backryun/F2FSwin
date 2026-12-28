@@ -128,12 +128,12 @@ NTSTATUS F2WritePages(F2_VCB *v, F2_FCB *f, LONGLONG offset, ULONG length)
     LARGE_INTEGER at;
     at.QuadPart = offset;
     ExReleaseResourceLite(&v->Gate);
+    ExAcquireResourceExclusiveLite(&f->Resource, TRUE);
     __try {
-        ExAcquireResourceExclusiveLite(&f->Resource, TRUE);
         CcCoherencyFlushAndPurgeCache(&f->Sections, length ? &at : NULL, length, &result, CC_FLUSH_AND_PURGE_NO_PURGE |
             (MmDoesFileHaveUserWritableReferences(&f->Sections) ? 0 : CC_FLUSH_AND_PURGE_WRITEABLE_VIEWS_NOTSEEN));
-        ExReleaseResourceLite(&f->Resource);
     } __finally {
+        ExReleaseResourceLite(&f->Resource);
         F2AcquireGate(v);
     }
     return result.Status;
