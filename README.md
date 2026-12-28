@@ -119,11 +119,14 @@ The test suite also requires [uv](https://docs.astral.sh/uv/) and Python 3.14 or
 ```powershell
 pwsh -NoProfile -File .\native\tests\Run-CoreTests.ps1
 pwsh -NoProfile -File .\native\tests\Run-QueryTests.ps1 -Analyze
+pwsh -NoProfile -File .\native\tests\Run-DamageTests.ps1
 ```
 
 The first suite reads the [test images](tests/fixtures) through the same C
 parser as the driver. The second checks path resolution and the file,
-directory and volume information returned to Windows. Both run in user mode.
+directory and volume information returned to Windows. The third reads and
+changes randomly damaged copies of the images with the address sanitizer of
+MSVC. All of them run in user mode.
 
 See [Driver notes](native/README.md) for the read path and test coverage.
 The [Hyper-V guide](native/tests/HyperV.md) (Korean) covers test signing and

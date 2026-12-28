@@ -1406,6 +1406,16 @@ links the driver's `query.obj` against user-mode stubs. It checks twelve
 directory information classes, short buffers, name filters and enumeration
 across multiple requests.
 
+The [damage test](tests/damage.c) changes the metadata and the compressed
+data of a test image at random, corrects the checksums so that the damage gets
+further, and then reads and changes the volume. The driver may refuse anything,
+but it must not touch memory that is not its own, write outside of the volume,
+keep memory, read without an end or commit something that it cannot mount. The
+address sanitizer of MSVC watches the memory. By default, `Run-DamageTests.ps1` tries 500 damaged
+versions of 20 images in about a minute. Use `-First` and `-Count` for others.
+A failure names its seed, which repeats it. The test covers the parser and the
+write engine but not the code between them and Windows.
+
 The [16 KiB tests](tests/test_wide.py) check each compressed cluster and
 reconstruct the five Merkle trees independently. The [guest test](tests/Test-GuestWide.ps1)
 alternates between compressed and verified streams and checks boundary
