@@ -1670,9 +1670,16 @@ def test_name_rules(dll, name):
         disk, ino = flagged(inherit, lambda w, s: create(dll, w, 3, b"new", mode, s), OK)
         with opened(dll, disk.copy()) as volume:
             assert inode_field(disk, volume, ino, 80) == flags
-            assert inode_field(disk, volume, ino, 364) == (4321 if mode == 0o40755 else 0)
+            assert inode_field(disk, volume, ino, 364) == 4321
     for action in actions[2:]:
         flagged(inherit, action)  # The file has another project than the folder.
+
+    def save(writer, status):  # As many programs do, with a new file that takes the old name.
+        ino = create(dll, writer, 3, b"temporary", expected=status)
+        rename(dll, writer, 3, b"temporary", 3, b"other")
+        return ino
+
+    flagged(inherit, save, OK)
     # With more buckets on the first level, the names could not stay where they
     # are when they leave the inode.
     for bias in (0, 2):

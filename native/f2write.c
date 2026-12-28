@@ -1481,7 +1481,7 @@ static int make_inode(F2_WRITER *w, const F2_NODE *parent, const uint8_t *from, 
         start += INODE_MAX_EXTRA;
         put16(p + INODE_ADDR_START, INODE_MAX_EXTRA);
         if (v->features & FEATURE_FLEX_XATTR) put16(p + INODE_ADDR_START + 2, DEFAULT_XATTR_WORDS);
-        if ((flags & INODE_PROJECT) && (from[3] & INODE_FLAG_EXTRA)) memcpy(p + 364, from + 364, 4);
+        if ((le32(from + 80) & INODE_PROJECT) && (from[3] & INODE_FLAG_EXTRA)) memcpy(p + 364, from + 364, 4);
         if (v->features & FEATURE_INODE_CRTIME) {
             put64(p + 372, (uint64_t)now->seconds);
             put32(p + 380, now->nanoseconds);
