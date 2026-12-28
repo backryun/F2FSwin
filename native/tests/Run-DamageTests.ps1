@@ -6,7 +6,8 @@ param(
     [long]$First = 1, # Other seeds damage other places.
     [int]$Count = 500, # Per image.
     [int]$Jobs = 4,
-    [string[]]$Image
+    [string[]]$Image,
+    [string]$Save # Only write the damaged volumes to this folder, for Test-GuestDamage.ps1.
 )
 $ErrorActionPreference = 'Stop'
 $native = (Resolve-Path -LiteralPath "$PSScriptRoot\..").Path
@@ -26,6 +27,7 @@ Invoke-F2KitBuild -VisualStudioPath $VisualStudioPath -Action {
         Pop-Location
     }
     # The library of the sanitizer is next to the compiler, which is in PATH here.
-    & uv run --quiet --directory $PSScriptRoot --no-sync -- python -I test_damage.py $program --first $First --count $Count --jobs $Jobs @(@($Image) -split ',' -ne '')
+    $more = if ($Save) { '--save', (New-Item -Force -ItemType Directory -Path $Save).FullName }
+    & uv run --quiet --directory $PSScriptRoot --no-sync -- python -I test_damage.py $program --first $First --count $Count --jobs $Jobs @more @(@($Image) -split ',' -ne '')
     if ($LASTEXITCODE) { exit $LASTEXITCODE }
 }

@@ -1416,8 +1416,15 @@ but it must not touch memory that is not its own, write outside of the volume,
 keep memory, read without an end or commit something that it cannot mount. The
 address sanitizer of MSVC watches the memory. By default, `Run-DamageTests.ps1` tries 500 damaged
 versions of 20 images in about a minute. Use `-First` and `-Count` for others.
-A failure names its seed, which repeats it. The test covers the parser and the
+A failure names its seed, which repeats it. This covers the parser and the
 write engine but not the code between them and Windows.
+
+For that, the [guest test](tests/Test-GuestDamage.cs) puts the same damaged
+volumes on disks of the test VM. Three threads list, read, write, map, rename
+and delete files on each, while the disk may go offline. Every request has to
+end, and a volume that the driver changed has to mount again after a dismount.
+`Run-DamageTests.ps1 -Save` writes the volumes for it to a folder. See the
+[Hyper-V guide](tests/HyperV.md) for how to run it.
 
 The [16 KiB tests](tests/test_wide.py) check each compressed cluster and
 reconstruct the five Merkle trees independently. The [guest test](tests/Test-GuestWide.ps1)

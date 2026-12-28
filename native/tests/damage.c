@@ -8,7 +8,8 @@
  * Built with /fsanitize=address by Run-DamageTests.ps1. The image comes from
  * the standard input. The same seed always does the same.
  *
- * usage: damage FIRST_SEED COUNT < IMAGE */
+ * usage: damage FIRST_SEED COUNT [save] < IMAGE
+ * With "save", only write what is different in each damaged volume. */
 #define f2_lz4_decode guarded_lz4
 #define f2_lzo_decode guarded_lzo
 #include "../f2write.c"
@@ -757,14 +758,32 @@ static void change(F2_VOLUME *v, uint32_t steps)
 
 static uint32_t mounted;
 
-static void run(void)
+static void start(void)
 {
-    int status;
     reads = 0;
     known_count = commits = 0;
     /* Neighboring seeds have nothing in common, and none is zero. */
     state = (seed + 1) * 0x9e3779b97f4a7c15u;
     damage();
+}
+
+/* The seed, the number of 4 KiB units, and for each its number and contents. */
+static void save(void)
+{
+    start();
+    uint32_t head[] = { (uint32_t)seed, listed };
+    fwrite(head, sizeof(head), 1, stdout);
+    for (uint32_t i = 0; i < listed; ++i) {
+        fwrite(&list[i], sizeof(list[i]), 1, stdout);
+        fwrite(changed[list[i]], F2_BLOCK, 1, stdout);
+    }
+    restore_volume();
+}
+
+static void run(void)
+{
+    int status;
+    start();
     for (uint32_t round = 0; round < 2; ++round) {
         MOUNTED *m = mount(&status);
         if (status == F2_OK) {
@@ -783,7 +802,8 @@ static void run(void)
 
 int main(int argc, char **argv)
 {
-    if (argc != 3) return 2;
+    int only_save = argc == 4 && !strcmp(argv[3], "save");
+    if (argc != 3 && !only_save) return 2;
     size_t capacity = 512u << 20, bytes;
     image = get(capacity);
     _setmode(_fileno(stdin), _O_BINARY);
@@ -798,7 +818,11 @@ int main(int argc, char **argv)
     survey();
     __asan_set_death_callback(name_seed);
     uint64_t end = strtoull(argv[1], NULL, 10) + strtoull(argv[2], NULL, 10);
-    for (seed = strtoull(argv[1], NULL, 10); seed < end; ++seed) run();
-    printf("%u mounted\n", mounted);
+    if (only_save) _setmode(_fileno(stdout), _O_BINARY);
+    for (seed = strtoull(argv[1], NULL, 10); seed < end; ++seed) {
+        if (only_save) save();
+        else run();
+    }
+    if (!only_save) printf("%u mounted\n", mounted);
     return 0;
 }
