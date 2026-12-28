@@ -343,8 +343,9 @@ same and it still remembers their old state.
 Programs can create, write, resize, rename and delete files and folders and
 set their times. The read-only attribute stands for the write permissions
 of Linux, and other attributes are dropped. New files belong to the owner
-of their folder and get the mode 0644, folders 0755. Windows permissions do
-not exist here: every user of the PC can change every file.
+of their folder and get the mode 0644, folders 0755, unless a default access
+control list of the folder says otherwise. Windows permissions do not exist
+here: every user of the PC can change every file.
 
 Data goes to free blocks and only counts from the next checkpoint. After a
 crash or a power failure, the volume is as it was at the last one. The
@@ -551,10 +552,13 @@ orphan list, so the caller must not remove a file that is still open.
 
 The engine refuses `ro` images and sections of more than one segment. It
 does not write to encrypted, verity, pinned, immutable or append-only files.
-Folders with a default access control list take no new files. New files in a
-compressed folder are not compressed. `f2_set_xattrs` replaces all attributes
-of a file at once. They start in the inode, and a node of their own takes what
-does not fit.
+New files in a compressed folder are not compressed. `f2_set_xattrs` replaces
+all attributes of a file at once. They start in the inode, and a node of their
+own takes what does not fit.
+
+If a folder has a default access control list, [new files](f2acl.inc) get their
+own list and their permissions from it, [as on Linux](../tests/fixtures/acls-7.4.txt).
+A later change of the permissions also changes the list.
 
 The [write tests](tests/test_write.py) compare files and names with a
 separate model after each commit. They also follow every address and every

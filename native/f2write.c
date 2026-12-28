@@ -31,7 +31,6 @@
 #define INODE_DIRECTORY_ONLY (0x10000u | INODE_PROJECT | INODE_CASEFOLD)
 #define INODE_INHERITED (0x08u | 0x40u | 0x80u | INODE_DIRECTORY_ONLY) /* With sync, no dump, no atime. */
 #define DEFAULT_XATTR_WORDS 50u
-#define XATTR_DEFAULT_ACL 3u
 #define INODE_RELEASED 0x80u /* Linux does not change this compressed file either. */
 #define INODE_SAVED 384u /* What compression saves. These blocks stay counted. */
 #define INODE_EXTENT 348u /* The largest mapping, a hint that Linux reads through. */
@@ -1432,27 +1431,6 @@ static void add_links(uint8_t *inode, uint32_t more)
     put32(inode + 12, le32(inode + 12) + more);
 }
 
-/* New files would have to take over the access list that the directory
- * sets for them. */
-static int check_default_acl(F2_WRITER *w, const F2_NODE *dir, const uint8_t *inode)
-{
-    F2_VOLUME *v = w->v;
-    F2_NODE node;
-    uint32_t used = 0, i = 0;
-    if (!dir->xattr_nid && (!dir->xattr_words || le32(inode + INODE_NIDS(v) - 4 * dir->xattr_words) != XATTR_MAGIC))
-        return F2_OK;
-    int status = f2_inode(v, dir->ino, &node);
-    uint8_t *entries = status == F2_OK ? w->ops.allocate(w->ops.context, F2_XATTR_MAX) : NULL;
-    if (!entries) return status == F2_OK ? F2_NO_MEMORY : status;
-    status = f2_xattrs(v, &node, entries, F2_XATTR_MAX, &used);
-    while (status == F2_OK && i < used) {
-        if (entries[i] == XATTR_DEFAULT_ACL) status = F2_UNSUPPORTED;
-        i += xattr_entry_size(entries + i);
-    }
-    w->ops.release(w->ops.context, entries);
-    return status;
-}
-
 /* Attributes start in the inode and go on in a node of their own when that
  * has no room. The last ones are followed by zeros. */
 static int replace_xattrs(F2_WRITER *w, uint32_t ino, const uint8_t *entries, uint32_t bytes, const F2_TIME *now)
@@ -1500,6 +1478,8 @@ static int replace_xattrs(F2_WRITER *w, uint32_t ino, const uint8_t *entries, ui
     seal_inode(v, p);
     return F2_OK;
 }
+
+#include "f2acl.inc"
 
 static int make_inode(F2_WRITER *w, const F2_NODE *parent, const uint8_t *from, const F2_NAME *name,
                       const F2_OWNER *owner, const F2_TIME *now, uint32_t *ino)
@@ -1567,9 +1547,9 @@ static int undo_inode(F2_WRITER *w, uint32_t ino)
     return status == F2_OK ? drop_node(w, *find_dirty(w, ino)) : status;
 }
 
-static int create_name(F2_WRITER *w, uint32_t parent, const uint8_t *text, uint32_t length,
-                       const F2_OWNER *owner, const uint8_t *entries, uint32_t bytes, const F2_TIME *now,
-                       uint32_t *ino)
+static int create_inode(F2_WRITER *w, uint32_t parent, const uint8_t *text, uint32_t length,
+                        const F2_OWNER *owner, const uint8_t *entries, uint32_t bytes, const F2_TIME *now,
+                        uint32_t *ino)
 {
     F2_NODE dir = {0};
     F2_NAME name;
@@ -1580,8 +1560,6 @@ static int create_name(F2_WRITER *w, uint32_t parent, const uint8_t *text, uint3
     if (type != F2_DENTRY_REGULAR && type != F2_DENTRY_DIRECTORY) return F2_UNSUPPORTED;
     int status = look_directory(w, parent, &dir, &look);
     if (status == F2_OK) status = set_name(w->v, &dir, text, length, &name);
-    if (status == F2_OK) status = check_default_acl(w, &dir, look);
-    if (status == F2_OK) status = look_directory(w, parent, &dir, &look);
     if (status == F2_OK) status = find_name(w, &dir, look, &name, 0, &found, &room);
     if (status != F2_END) return status == F2_OK ? F2_EXISTS : status;
     status = check_name_room(w, 1);
@@ -1600,6 +1578,18 @@ static int create_name(F2_WRITER *w, uint32_t parent, const uint8_t *text, uint3
     touch(inode, 2, now);
     seal_inode(w->v, inode);
     return F2_OK;
+}
+
+static int create_name(F2_WRITER *w, uint32_t parent, const uint8_t *text, uint32_t length,
+                       const F2_OWNER *owner, const uint8_t *entries, uint32_t bytes, const F2_TIME *now,
+                       uint32_t *ino)
+{
+    F2_OWNER actual = *owner;
+    uint8_t *all;
+    int status = inherit_acl(w, parent, &actual.mode, entries, &bytes, &all);
+    if (status == F2_OK) status = create_inode(w, parent, text, length, &actual, all ? all : entries, bytes, now, ino);
+    if (all) w->ops.release(w->ops.context, all);
+    return status;
 }
 
 /* Whether the last name of this inode may go. */
@@ -1858,10 +1848,12 @@ static int turn_into_link(F2_WRITER *w, uint32_t parent, const uint8_t *text, ui
         return F2_UNSUPPORTED;
     if (directory) status = find_any_name(w, &node, look);
     if (status != (directory ? F2_END : F2_OK)) return status == F2_OK ? F2_NOT_EMPTY : status;
-    if (!node.inline_data || node.xattr_nid || (!directory && node.size) || node.links != (directory ? 2u : 1u))
-        return F2_NOT_EMPTY;
+    if (!node.inline_data || (!directory && node.size) || node.links != (directory ? 2u : 1u)) return F2_NOT_EMPTY;
     if (!has_space(w, 8)) return F2_FULL;
     status = check_room(w, step, w->keep);
+    if (status == F2_OK) status = drop_acls(w, &node, now);
+    if (status == F2_OK) status = look_inode(w, found.ino, &node, &look);
+    if (status == F2_OK && node.xattr_nid) status = F2_NOT_EMPTY;
     if (status == F2_OK) status = change_inode(w, parent, &folder);
     if (status == F2_OK) status = change_inode(w, found.ino, &inode);
     if (status != F2_OK) return status;
@@ -1933,7 +1925,10 @@ static int set_status(F2_WRITER *w, uint32_t ino, const F2_STATUS *new)
     int status = look_inode(w, ino, &node, &look);
     if (status != F2_OK) return status;
     if (le32(look + 80) & INODE_FIXED) return F2_UNSUPPORTED;
+    F2_TIME changed = { (int64_t)le64(look + 40), le32(look + 60) };
     status = check_name_room(w, 0);
+    if (status == F2_OK && new->permissions && (node.kind == F2_FILE || node.kind == F2_DIR) && !node.unsupported)
+        status = change_acl(w, ino, *new->permissions, &changed);
     if (status == F2_OK) status = change_inode(w, ino, &p);
     if (status != F2_OK) return status;
     if (new->accessed) touch(p, 0, new->accessed);

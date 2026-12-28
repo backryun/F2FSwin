@@ -1,0 +1,40 @@
+SPDX-License-Identifier: GPL-3.0-only
+
+Default access control lists from Linux 7.4
+
+A clean image for the write engine with 4096-byte blocks, 128 MiB, 512 blocks
+per segment, feature mask 0x968 and the label ACLS-4096. The kernel was 7.4.0
+for x86_64.
+
+Folder   Default list
+list0    nothing but the owner, the group and the others
+list1    a user and a mask. The folder has the setgid bit and another owner.
+list2    two groups and a mask that takes permissions away
+list3    two users, and less for the owner than for the others
+list4    34 users, which do not fit into an inode
+
+native/tests/default_acls.c made the same six entries in each of them, with
+umask 022:
+
+644           open with mode 0666
+444           open with mode 0444
+folder        mkdir with mode 0777
+644 to 444    open with mode 0666, then fchmod. The same for 755 and 620.
+
+The write tests create these files again and compare modes and attributes.
+
+SHA-256 of the uncompressed image
+
+80263804c5cd68d06381c0e0602122e60735aa0b70914e266e1607c9073f2cf0  acls-4096-7.4.img
+
+Reproduction
+
+Compile native/tests/default_acls.c as a static x86_64 Linux executable. Format
+an image like the one in sizes-7.4.txt for b=4096, with the label ACLS-4096.
+Then run from the repository root:
+
+  uv run --no-sync -- python -I native/tests/make_acl_fixture.py \
+    --base base-4096.img --qemu "$qemu_system" --share "$qemu_share" \
+    --runtime "$runtime" --helper "$helper" --work work-acls
+
+UUIDs and timestamps vary.

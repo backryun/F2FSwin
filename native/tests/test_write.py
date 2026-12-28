@@ -40,6 +40,7 @@ CLEAN = [
     "casefold-7.3.8", "links-7.3.8", "xattr-7.3.8", "verity-7.3.8", "lz4-7.3.8", "lzo-7.3.8",
     "plain-ssa", "packed-ssa", "combined-7.3.8", "combined4k-7.4", "wide-7.3.8", "wide-7.4",
     "sector-4096-512", "sector-16384-4096", "sizes-4096-7.4", "sizes-16384-7.4", "quota-4096-7.4", "quota-16384-7.4",
+    "acls-4096-7.4",
 ]
 # sload.f2fs left few free segments here and every log in slack reuse mode.
 SMALL = ["plain-ssa", "packed-ssa"]
@@ -2504,6 +2505,66 @@ def test_trim(dll, name):
     return total
 
 
+def test_access_lists(dll, name):
+    """The same files as Linux made, below the same default access lists."""
+    disk = Disk(load(name))
+    with writing(dll, disk) as (volume, writer):
+        model = Tree(volume)
+        commit(dll, disk, writer)
+        lists = lambda ino: (volume.inode(ino).mode, attributes(volume, ino))
+
+        def chmod(ino, mode, status=OK):
+            before, mode = volume.inode(ino).ctime, c.c_uint32(mode)
+            assert dll.f2_set_status(writer, ino, c.byref(Status(permissions=c.pointer(mode)))) == status
+            assert volume.inode(ino).ctime == before
+
+        for i in range(5):
+            folder = model.folders[3][b"list%d" % i]
+            linux = dict(model.folders[folder])
+            for text, mode, later in ((b"644", 0o100644, None), (b"444", 0o100444, None), (b"folder", 0o40755, None),
+                                      (b"644 to 444", 0o100644, 0o444), (b"644 to 755", 0o100644, 0o755),
+                                      (b"644 to 620", 0o100644, 0o620)):
+                for extra in (b"", one_attribute(100)):
+                    ino = create(dll, writer, folder, b"ours " + text + extra[:1], mode, entries=extra)
+                    if later:
+                        chmod(ino, later)
+                    expected = lists(linux[text])
+                    assert lists(ino) == (expected[0], expected[1] + extra), (i, text, lists(ino), expected)
+            # Links have no lists, whether they were a file or a folder before.
+            for mode in (0o100644, 0o40755):
+                for size in (0, 100, 1000):
+                    text = b"link %o %d" % (mode, size)
+                    ino = create(dll, writer, folder, text, mode, entries=one_attribute(size) if size else b"")
+                    symlink(dll, writer, folder, text, b"644", NOT_EMPTY if size == 1000 else OK)
+                    if size < 1000:
+                        assert lists(ino) == (0o120777, one_attribute(size) if size else b"")
+                        assert not volume.inode(ino).xattr_nid
+        commit(dll, disk, writer)
+        # Attributes that do not fit next to the lists leave nothing behind.
+        folder, used = model.folders[3][b"list4"], dll.f2_used_blocks(writer)
+        most = 4 * 50 + (1 << u32(disk.data, 1040)) - 24 - 24 - 4
+        create(dll, writer, 3, b"alone", entries=one_attribute(most))
+        create(dll, writer, folder, b"with a list", entries=one_attribute(most), expected=UNSUPPORTED)
+        remove(dll, writer, 3, b"alone")
+        assert dll.f2_used_blocks(writer) == used
+        # Lists that make no sense. New files are refused, and a change of the
+        # permissions leaves the list alone.
+        entry = lambda tag, value, *number: struct.pack("<HH" + "I" * len(number), tag, value, *number)
+        owner, group, mask, other = entry(1, 7), entry(4, 5), entry(16, 7), entry(32, 5)
+        whole, version = owner + group + mask + other, struct.pack("<I", 1)
+        for value in (b"", version, struct.pack("<I", 2) + whole, version + owner + group, version + owner + other,
+                      version + group + other, version + whole + other, version + owner + group + other + entry(2, 7, 5),
+                      version + whole + entry(3, 7, 5), version + whole + entry(8, 7), version + whole + b"\x02\0"):
+            raw = pack_attributes({(3, b""): value, (2, b""): value})
+            folder = create(dll, writer, 3, b"broken", 0o40755, entries=raw)
+            assert lists(folder)[1] == raw
+            create(dll, writer, folder, b"new", expected=UNSUPPORTED)
+            chmod(folder, 0o711)
+            assert lists(folder) == (0o40711, raw)
+            remove(dll, writer, 3, b"broken")
+        commit(dll, disk, writer)
+
+
 def test_label(dll, name):
     """Both superblocks get the new name and stay as they are otherwise. One
     of them is good at any time."""
@@ -3599,7 +3660,7 @@ def main():
         ("test_redo_refused", ["recovery-7.3.8", "reuse-4096-7.4", "reuse-16384-7.4", "quota-log-4096-7.4"], "a log that does not add up is refused"),
         ("test_redo_errors", [*RESET[:5], "reuse-4096-7.4", "quota-log-4096-7.4"], "neither does a failed read, write or flush"),
         ("test_changes", CLEAN + used, "random writes and sizes match the model after each commit"),
-        ("test_names", [n for n in CLEAN if n != "lookup-7.3.8"] + used,
+        ("test_names", [n for n in CLEAN if n not in ("lookup-7.3.8", "acls-4096-7.4")] + used,
          "names are created, moved and removed like in the model"),
         ("test_many_names", ["linux-7.3.8", "casefold-7.3.8", "sector-16384-4096", "sizes-16384-7.4"],
          "a folder grows over several levels and empties again"),
@@ -3629,6 +3690,7 @@ def main():
          "a change of a compressed file stores its cluster as plain pages"),
         ("test_attributes", ["xattr-7.3.8", *sizes, "links-7.3.8", "casefold-7.3.8", "sector-4096-512", "worn xattr-7.3.8"],
          "extended attributes fill the inode and one more node"),
+        ("test_access_lists", ["acls-4096-7.4"], "new files and changed permissions have the access lists of Linux"),
         ("test_new_attributes", [*sizes, "links-7.3.8", "casefold-7.3.8", "worn xattr-7.3.8"],
          "new files get all their attributes or do not appear"),
         ("test_stale", ["sector-4096-512", "casefold-7.3.8", "links-7.3.8"],
@@ -3653,7 +3715,7 @@ def main():
         ("test_power_cut", [*large, *sizes, *quotas, *used[2:], "plus lz4-7.3.8", "plus lzo-7.3.8"], "a power cut leaves the old or the new checkpoint"),
         ("test_io_errors", [*large, *sizes, *quotas, *used[2:], "plus lz4-7.3.8", "plus lzo-7.3.8"], "each failed read, write or flush leaves the old checkpoint"),
     ]
-    with ProcessPoolExecutor(6) as pool:
+    with ProcessPoolExecutor(6, max_tasks_per_child=8) as pool:  # Python keeps the memory of large images.
         jobs = [(test, name, pool.submit(run, sys.argv[1], test, name)) for test, names, _ in groups for name in names]
         failed, results = [], {}
         for test, name, job in jobs:

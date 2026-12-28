@@ -88,7 +88,9 @@ int f2_set_xattrs(F2_WRITER *w, uint32_t ino, const uint8_t *entries, uint32_t b
  * F2_EXISTS, F2_NOT_EMPTY and F2_UNSUPPORTED the writer is usable, too.
  *
  * Create an empty regular file or a directory, with extended attributes like
- * those of f2_set_xattrs if there are any. */
+ * those of f2_set_xattrs if there are any. A default access list of the parent
+ * decides about the permissions, except that a file without write permission
+ * never gets any. */
 int f2_create(F2_WRITER *w, uint32_t parent, const uint8_t *name, uint32_t length,
               const F2_OWNER *owner, const uint8_t *entries, uint32_t bytes, const F2_TIME *now, uint32_t *ino);
 /* Give a file or a symbolic link one more name. */

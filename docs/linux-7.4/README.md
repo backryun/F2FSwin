@@ -104,9 +104,9 @@
 | [D25](disk.md#d25) | `f2_next`, `f2_lookup_exact` | TEA 해시로 후보 블록을 찾고 이름 바이트, inode 번호, 길이와 연속 슬롯을 검사한다. [Linux 표본의 8,196개 항목](../../tests/fixtures/lookup-7.3.8.txt)을 순차 열거 결과와 대조했다. 인라인·블록 디렉터리의 할당 비트맵과 이름 배열, 재개 커서도 처리한다. |
 | [D26](disk.md#d26) | `f2_xattrs` | 인라인과 외부 노드의 결합 영역에서 헤더 매직과 참조 수 검사 |
 | [D27](disk.md#d27) | `f2_xattrs` · [Windows EA](../../native/ea.c) | 이름·값 경계와 중복 검사. 영역에 걸친 값도 복원하고 `user.*`만 Windows에 공개 |
-| [D28](disk.md#d28) | 미구현 | ID가 있는 ACL 항목과 사용자·그룹 매핑은 12단계 |
-| [D29](disk.md#d29) | 미구현 | 축약 ACL 권한과 마스크 해석은 12단계 |
-| [D30](disk.md#d30) | 미구현 | ACL 버전 확인과 정책 적용은 12단계 |
+| [D28](disk.md#d28) | [`match_acl`](../../native/f2acl.inc) | 번호가 있는 사용자와 그룹의 항목. 쓰기 가능한 볼륨의 새 파일이 물려받는다. Windows 계정으로 바꾸지 않음 |
+| [D29](disk.md#d29) | [`match_acl`](../../native/f2acl.inc) | 소유자, 소유 그룹이나 마스크, 나머지의 권한. 파일의 권한을 바꾸면 함께 바뀐다 |
+| [D30](disk.md#d30) | [`match_acl`](../../native/f2acl.inc) | 버전 1만 처리. 접근을 막는 데에는 쓰지 않음 |
 | [D31](disk.md#d31) | `read_cluster` · [LZO](../../native/f2lzo.c) · [LZ4](../../native/f2lz4.c) · [Zstd](../../native/f2zstd.c) | 24바이트 압축 헤더, 블록 수·길이·예약 필드·선택적 CRC 확인 및 LZO·LZO-RLE·LZ4·LZ4HC·Zstd 해제 |
 | [D32](disk.md#d32) | [`f2_open_verity`, `f2_read_verified`](../../native/f2verity.c) | 확장 속성의 설명자 위치와 트리 크기를 대조한다. 열 때 보관한 루트 해시를 기준으로 읽는 범위를 검증한다. |
 
