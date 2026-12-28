@@ -27,7 +27,8 @@ static LIST_ENTRY Mounts; /* Writable volumes. */
 static ERESOURCE MountLock; /* Comes after Gate. */
 static BOOLEAN Ready;
 static KEVENT Awake;
-#define WAKE_LIMIT (30ll * 10 * 1000 * 1000)
+#define WAKE_STEP (30ll * 10 * 1000 * 1000)
+#define WAKE_STEPS 20u
 
 static F2_TIME UnixTime(LONGLONG windows)
 {
@@ -314,14 +315,17 @@ VOID F2DetachWriter(F2_VCB *v)
 /* Whether this is still the volume on the disk. Another system may have used
  * it while Windows was asleep, and a write that is based on old memory would
  * damage it. The end of a sleep does not depend on this thread, but do not
- * wait forever for it. */
+ * wait forever for it. Time also passes while Windows saves its memory and
+ * nothing else runs, but that uses up only one step. */
 static NTSTATUS CheckDisk(F2_VCB *v)
 {
     if (v->Asleep) {
         LARGE_INTEGER limit;
-        limit.QuadPart = -WAKE_LIMIT;
-        if (KeWaitForSingleObject(&Awake, Executive, KernelMode, FALSE, &limit) != STATUS_SUCCESS)
-            return STATUS_DEVICE_NOT_READY;
+        NTSTATUS status = STATUS_TIMEOUT;
+        limit.QuadPart = -WAKE_STEP;
+        for (ULONG i = 0; i < WAKE_STEPS && status != STATUS_SUCCESS; ++i)
+            status = KeWaitForSingleObject(&Awake, Executive, KernelMode, FALSE, &limit);
+        if (status != STATUS_SUCCESS) return STATUS_DEVICE_NOT_READY;
         v->Asleep = FALSE;
         F2NoticeSleep(v);
     }
