@@ -65,7 +65,7 @@ typedef struct {
     WCHAR Text[36 + 8];
 } F2_SETTING;
 
-static BOOLEAN OpenSetting(const uint8_t *uuid, BOOLEAN trim, ACCESS_MASK access, F2_SETTING *setting)
+static NTSTATUS OpenSetting(const uint8_t *uuid, BOOLEAN trim, ACCESS_MASK access, F2_SETTING *setting)
 {
     static const UNICODE_STRING sub = RTL_CONSTANT_STRING(L"Writable");
     static const WCHAR hex[] = L"0123456789abcdef";
@@ -82,14 +82,15 @@ static BOOLEAN OpenSetting(const uint8_t *uuid, BOOLEAN trim, ACCESS_MASK access
     OBJECT_ATTRIBUTES attributes;
     HANDLE service;
     InitializeObjectAttributes(&attributes, &ServiceKey, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
-    if (!NT_SUCCESS(ZwOpenKey(&service, KEY_READ, &attributes))) return FALSE;
+    NTSTATUS status = ZwOpenKey(&service, KEY_READ, &attributes);
+    if (!NT_SUCCESS(status)) return status;
     InitializeObjectAttributes(&attributes, (PUNICODE_STRING)&sub, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, service, NULL);
-    NTSTATUS status = ZwOpenKey(&setting->Key, access, &attributes);
+    status = ZwOpenKey(&setting->Key, access, &attributes);
     ZwClose(service);
-    return NT_SUCCESS(status);
+    return status;
 }
 
-static BOOLEAN ReadSetting(const uint8_t *uuid, BOOLEAN trim, ULONG type, PVOID value, ULONG size)
+static NTSTATUS ReadSetting(const uint8_t *uuid, BOOLEAN trim, ULONG type, PVOID value, ULONG size)
 {
     F2_SETTING setting;
     union {
@@ -97,27 +98,34 @@ static BOOLEAN ReadSetting(const uint8_t *uuid, BOOLEAN trim, ULONG type, PVOID 
         UCHAR Bytes[FIELD_OFFSET(KEY_VALUE_PARTIAL_INFORMATION, Data) + sizeof(LONGLONG)];
     } data;
     ULONG bytes;
-    if (!OpenSetting(uuid, trim, KEY_READ, &setting)) return FALSE;
-    NTSTATUS status = ZwQueryValueKey(setting.Key, &setting.Name, KeyValuePartialInformation, &data, sizeof(data), &bytes);
+    NTSTATUS status = OpenSetting(uuid, trim, KEY_READ, &setting);
+    if (!NT_SUCCESS(status)) return status;
+    status = ZwQueryValueKey(setting.Key, &setting.Name, KeyValuePartialInformation, &data, sizeof(data), &bytes);
     ZwClose(setting.Key);
-    if (!NT_SUCCESS(status) || data.Value.Type != type || data.Value.DataLength != size) return FALSE;
+    if (!NT_SUCCESS(status)) return status;
+    if (data.Value.Type != type || data.Value.DataLength != size) return STATUS_OBJECT_TYPE_MISMATCH;
     RtlCopyMemory(value, data.Value.Data, size);
-    return TRUE;
+    return STATUS_SUCCESS;
 }
 
 static BOOLEAN ChangeSetting(const uint8_t *uuid, BOOLEAN trim, ULONG type, PVOID value, ULONG size)
 {
     F2_SETTING setting;
-    if (!OpenSetting(uuid, trim, KEY_WRITE, &setting)) return FALSE;
-    NTSTATUS status = ZwSetValueKey(setting.Key, &setting.Name, 0, type, value, size);
+    NTSTATUS status = OpenSetting(uuid, trim, KEY_WRITE, &setting);
+    if (!NT_SUCCESS(status)) return FALSE;
+    status = ZwSetValueKey(setting.Key, &setting.Name, 0, type, value, size);
     ZwClose(setting.Key);
     return NT_SUCCESS(status);
 }
 
-static ULONG WhatIsAllowed(const uint8_t *uuid)
+static NTSTATUS WhatIsAllowed(const uint8_t *uuid, PULONG allowed)
 {
     ULONG value;
-    return ReadSetting(uuid, FALSE, REG_DWORD, &value, sizeof(value)) && value <= ALLOW_RECOVERY ? value : ALLOW_NOTHING;
+    NTSTATUS status = ReadSetting(uuid, FALSE, REG_DWORD, &value, sizeof(value));
+    *allowed = NT_SUCCESS(status) && value <= ALLOW_RECOVERY ? value : ALLOW_NOTHING;
+    /* Usually there is no such value. That is an answer, too. */
+    return status == STATUS_INSUFFICIENT_RESOURCES || status == STATUS_NO_MEMORY ?
+        STATUS_INSUFFICIENT_RESOURCES : STATUS_SUCCESS;
 }
 
 static BOOLEAN IsTrimDue(const uint8_t *uuid)
@@ -125,7 +133,7 @@ static BOOLEAN IsTrimDue(const uint8_t *uuid)
     LARGE_INTEGER now, last;
     KeQuerySystemTimePrecise(&now);
     /* Somebody can have set the clock back. */
-    return !ReadSetting(uuid, TRUE, REG_QWORD, &last, sizeof(last)) || last.QuadPart > now.QuadPart ||
+    return !NT_SUCCESS(ReadSetting(uuid, TRUE, REG_QWORD, &last, sizeof(last))) || last.QuadPart > now.QuadPart ||
         now.QuadPart - last.QuadPart >= TRIM_INTERVAL;
 }
 
@@ -153,16 +161,12 @@ static int Flush(void *context)
 static void *Allocate(void *context, uint32_t bytes)
 {
     UNREFERENCED_PARAMETER(context);
-    /* The engine cannot go on without it, and Windows may be writing mapped
-     * files right now to get memory back. Give it a second. */
-    for (ULONG i = 0; i < 100; ++i) {
-        void *memory = ExAllocatePool2(POOL_FLAG_PAGED | POOL_FLAG_UNINITIALIZED, bytes, F2_TAG);
-        if (memory) return memory;
-        LARGE_INTEGER delay;
-        delay.QuadPart = -100000; /* 10 ms */
-        KeDelayExecutionThread(KernelMode, FALSE, &delay);
-    }
-    return NULL;
+    /* The engine cannot go on without it. */
+    ULONGLONG since = KeQueryInterruptTime();
+    void *memory;
+    do memory = ExAllocatePool2(POOL_FLAG_PAGED | POOL_FLAG_UNINITIALIZED, bytes, F2_TAG);
+    while (!memory && F2AwaitMemory(since, F2_PATIENCE_FOR_DATA));
+    return memory;
 }
 
 static void Release(void *context, void *memory)
@@ -190,6 +194,8 @@ static VOID CommitWorker(PDEVICE_OBJECT device, PVOID context)
     v->CommitWaits = FALSE;
     BOOLEAN trimmed = !v->Dismounted && !v->Removing && NT_SUCCESS(CheckDisk(v)) && NT_SUCCESS(F2Commit(v)) &&
         WorkQuietly(v);
+    /* If nobody could look at the disk, everything still waits in memory. */
+    if (!v->Dismounted && !v->Removing && v->Writer && f2_is_changed(v->Writer, 0)) Schedule(v, COMMIT_DELAY, FALSE);
     F2PurgeLate(v);
     ExReleaseResourceLite(&v->Gate);
     FsRtlExitFileSystem();
@@ -209,15 +215,16 @@ static VOID CommitDpc(PKDPC dpc, PVOID context, PVOID arg1, PVOID arg2)
 }
 
 /* A volume that needs repair, a write-protected disk or a layout that the
- * engine does not know stays read-only. */
-VOID F2AttachWriter(PDEVICE_OBJECT device)
+ * engine does not know stays read-only. Only a lack of memory is an error. */
+NTSTATUS F2AttachWriter(PDEVICE_OBJECT device)
 {
     F2_VCB *v = device->DeviceExtension;
-    ULONG allowed = Ready ? WhatIsAllowed(v->Fs.uuid) : ALLOW_NOTHING;
-    if (allowed == ALLOW_NOTHING || !v->Fs.read_blocks || !F2IsDiskWritable(v)) return;
+    ULONG allowed = ALLOW_NOTHING;
+    if (Ready && !NT_SUCCESS(WhatIsAllowed(v->Fs.uuid, &allowed))) return STATUS_INSUFFICIENT_RESOURCES;
+    if (allowed == ALLOW_NOTHING || !F2IsDiskWritable(v)) return STATUS_SUCCESS;
     v->CommitWork = IoAllocateWorkItem(device);
     v->Out.Data = ExAllocatePool2(POOL_FLAG_NON_PAGED, F2_WRITE_RUNS * F2_WRITE_BLOCKS * F2_BLOCK, F2_TAG);
-    if (!v->CommitWork || !v->Out.Data) return;
+    if (!v->CommitWork || !v->Out.Data) return STATUS_INSUFFICIENT_RESOURCES;
     KeInitializeTimer(&v->CommitTimer);
     KeInitializeDpc(&v->CommitDpc, CommitDpc, v);
     F2_WRITE_OPS ops = {WriteBlocks, Flush, Allocate, Release, v};
@@ -225,10 +232,14 @@ VOID F2AttachWriter(PDEVICE_OBJECT device)
     BOOLEAN recover = allowed == ALLOW_RECOVERY;
     allowed = ALLOW_WRITING;
     if (recover) recover = ChangeSetting(v->Fs.uuid, FALSE, REG_DWORD, &allowed, sizeof(allowed));
-    if (f2_writer_open(&v->Fs, &ops, recover ? &now : NULL, &v->Writer) != F2_OK) {
+    int code = f2_writer_open(&v->Fs, &ops, recover ? &now : NULL, &v->Writer);
+    if (code != F2_OK) {
         F2DropWrites(v);
         F2DropBlocks(v);
-        return;
+        if (code != F2_NO_MEMORY) return STATUS_SUCCESS;
+        allowed = ALLOW_RECOVERY; /* For the next attempt. */
+        if (recover) (void)ChangeSetting(v->Fs.uuid, FALSE, REG_DWORD, &allowed, sizeof(allowed));
+        return STATUS_INSUFFICIENT_RESOURCES;
     }
     F2FreeRecovery(&v->Fs);
     v->Writable = TRUE;
@@ -239,10 +250,11 @@ VOID F2AttachWriter(PDEVICE_OBJECT device)
     InsertTailList(&Mounts, &v->MountLink);
     ExReleaseResourceAndLeaveCriticalRegion(&MountLock);
     v->Asleep = !KeReadStateEvent(&Awake); /* F2CommitAll may have missed it. */
-    if (!v->Discards || !IsTrimDue(v->Fs.uuid)) return;
+    if (!v->Discards || !IsTrimDue(v->Fs.uuid)) return STATUS_SUCCESS;
     v->TrimDue = TRUE;
     v->LastUse = KeQueryInterruptTime();
     Schedule(v, QUIET_TIME, TRUE);
+    return STATUS_SUCCESS;
 }
 
 /* Everything that was read before a change, except raw blocks. */
@@ -558,11 +570,8 @@ static NTSTATUS PrepareMapping(F2_VCB *v, F2_FCB *f, uint64_t size)
 {
     uint64_t blocks;
     if (!v->Writer || f->Gone || f->CacheDisabled) return STATUS_MEDIA_WRITE_PROTECTED;
-    switch (f2_missing_blocks(v->Writer, f->Node.ino, size, &blocks)) {
-    case F2_OK: break;
-    case F2_UNSUPPORTED: return STATUS_NOT_SUPPORTED;
-    default: return STATUS_IO_DEVICE_ERROR;
-    }
+    int code = f2_missing_blocks(v->Writer, f->Node.ino, size, &blocks);
+    if (code != F2_OK) return F2Status(v, code);
     NTSTATUS status = Reserve(v, f, blocks);
     if (NT_SUCCESS(status)) f->PagesLead = TRUE;
     return status;
@@ -634,11 +643,13 @@ static BOOLEAN WatchPower(VOID)
     return watching;
 }
 
-/* If anything here fails, all volumes stay read-only. */
+/* If anything here fails, all volumes stay read-only until Windows restarts. */
 VOID F2StartWrites(PDRIVER_OBJECT driver, PUNICODE_STRING servicePath)
 {
+    ULONGLONG since = KeQueryInterruptTime();
     InitializeListHead(&Mounts);
-    ServiceKey.Buffer = ExAllocatePool2(POOL_FLAG_PAGED, servicePath->Length + sizeof(WCHAR), F2_TAG);
+    do ServiceKey.Buffer = ExAllocatePool2(POOL_FLAG_PAGED, servicePath->Length + sizeof(WCHAR), F2_TAG);
+    while (!ServiceKey.Buffer && F2AwaitMemory(since, F2_PATIENCE));
     if (!ServiceKey.Buffer) return;
     ServiceKey.MaximumLength = (USHORT)(servicePath->Length + sizeof(WCHAR));
     RtlCopyUnicodeString(&ServiceKey, servicePath);
@@ -828,11 +839,9 @@ static NTSTATUS WriteMapped(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION s
     /* Enough for this request, or less if the whole file needs less. */
     ULONGLONG promised = f->Promised;
     uint64_t missing, pages = length / v->Fs.block_size + 2;
-    switch (f2_missing_blocks(v->Writer, f->Node.ino, max(f->Node.size, offset + length), &missing)) {
-    case F2_OK: status = Reserve(v, f, min(missing, promised + pages + pages / 512 + 4)); break;
-    case F2_UNSUPPORTED: break; /* The engine says why. */
-    default: status = STATUS_IO_DEVICE_ERROR;
-    }
+    int code = f2_missing_blocks(v->Writer, f->Node.ino, max(f->Node.size, offset + length), &missing);
+    if (code == F2_OK) status = Reserve(v, f, min(missing, promised + pages + pages / 512 + 4));
+    else if (code != F2_UNSUPPORTED) status = F2Status(v, code); /* The engine says why, except for this. */
     if (NT_SUCCESS(status) && offset + length > f->Node.size) status = SetSize(v, f, file, offset + length);
     /* When the write of another file fails, all sizes go back to those of the
      * last checkpoint. That can already have happened, as SetSize lets go of
@@ -1262,6 +1271,11 @@ static NTSTATUS Link(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp)
     return status;
 }
 
+static BOOLEAN IsSameName(const F2_CCB *a, const F2_CCB *b)
+{
+    return a->Fcb == b->Fcb && RtlEqualUnicodeString(&a->Name, &b->Name, FALSE);
+}
+
 static NTSTATUS Rename(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp, BOOLEAN flushed)
 {
     PFILE_RENAME_INFORMATION info = irp->AssociatedIrp.SystemBuffer;
@@ -1308,6 +1322,11 @@ static NTSTATUS Rename(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp, BO
             return NT_SUCCESS(status) ? Rename(v, c, irp, sp, TRUE) : status;
         }
     }
+    /* A handle that knew a wrong name would later change another file. */
+    for (PLIST_ENTRY link = v->Handles.Flink; NT_SUCCESS(status) && link != &v->Handles; link = link->Flink) {
+        F2_CCB *other = CONTAINING_RECORD(link, F2_CCB, Link);
+        if (IsSameName(other, c) && !F2ReserveName(other, &path)) status = STATUS_INSUFFICIENT_RESOURCES;
+    }
     if (NT_SUCCESS(status)) status = Begin(v);
     if (!NT_SUCCESS(status)) {
         ExFreePoolWithTag(found.Buffer, F2_TAG);
@@ -1342,13 +1361,9 @@ static NTSTATUS Rename(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp, BO
         BOOLEAN stays = parent == c->ParentIno;
         Report(v, &c->Name, filter, stays ? FILE_ACTION_RENAMED_OLD_NAME : FILE_ACTION_REMOVED);
         Report(v, &path, filter, stays ? FILE_ACTION_RENAMED_NEW_NAME : FILE_ACTION_ADDED);
-        /* The same name in other handles. Without memory they keep the old
-         * one, which only affects what they report. */
-        UNICODE_STRING old = c->Name;
         for (PLIST_ENTRY link = v->Handles.Flink; link != &v->Handles; link = link->Flink) {
             F2_CCB *other = CONTAINING_RECORD(link, F2_CCB, Link);
-            if (other == c || other->Fcb != f || !RtlEqualUnicodeString(&other->Name, &old, FALSE)) continue;
-            F2SetName(other, &path, parent);
+            if (other != c && IsSameName(other, c)) F2SetName(other, &path, parent);
         }
         F2SetName(c, &path, parent);
         status = Finish(v, sp->FileObject, status);

@@ -33,11 +33,21 @@ static LIST_ENTRY Changes;
 static KSPIN_LOCK ChangeLock;
 static PVOID Registration;
 
+/* Windows announces a volume only once. */
+static __drv_allocatesMem(Mem) PVOID Allocate(BOOLEAN paged, SIZE_T bytes)
+{
+    ULONGLONG since = KeQueryInterruptTime();
+    PVOID memory;
+    do memory = paged ? ExAllocatePool2(POOL_FLAG_PAGED, bytes, F2_TAG) : ExAllocatePool2(POOL_FLAG_NON_PAGED, bytes, F2_TAG);
+    while (!memory && F2AwaitMemory(since, F2_PATIENCE));
+    return memory;
+}
+
 /* Look for either superblock without letting a file system mount. */
 static BOOLEAN HasF2fs(PDEVICE_OBJECT device)
 {
     const ULONG bytes = 2 * F2_BLOCK;
-    PUCHAR data = ExAllocatePool2(POOL_FLAG_NON_PAGED, bytes, F2_TAG);
+    PUCHAR data = Allocate(FALSE, bytes);
     if (!data) return FALSE;
     KEVENT event;
     IO_STATUS_BLOCK result;
@@ -64,7 +74,7 @@ static VOID TryMount(PCUNICODE_STRING volume)
 {
     UNICODE_STRING root;
     root.MaximumLength = (USHORT)(volume->Length + sizeof(WCHAR));
-    root.Buffer = ExAllocatePool2(POOL_FLAG_PAGED, root.MaximumLength, F2_TAG);
+    root.Buffer = Allocate(TRUE, root.MaximumLength);
     if (!root.Buffer) return;
     RtlCopyUnicodeString(&root, volume);
     (void)RtlAppendUnicodeToString(&root, L"\\");
@@ -133,7 +143,7 @@ static VOID Apply(_In_ __drv_freesMem(Mem) CHANGE *change)
         if (RtlEqualUnicodeString(&known->Hidden, &change->Name, TRUE)) volume = known;
     }
     if (change->Arrived && !volume) {
-        volume = ExAllocatePool2(POOL_FLAG_PAGED, sizeof(*volume), F2_TAG);
+        volume = Allocate(TRUE, sizeof(*volume));
         if (volume) {
             volume->Hidden = change->Name;
             change->Name.Buffer = NULL;
@@ -178,11 +188,11 @@ static NTSTATUS Notice(PVOID data, PVOID context)
     PDEVICE_INTERFACE_CHANGE_NOTIFICATION notice = data;
     BOOLEAN arrived = IsEqualGUID(&notice->Event, &GUID_DEVICE_INTERFACE_ARRIVAL);
     if (!arrived && !IsEqualGUID(&notice->Event, &GUID_DEVICE_INTERFACE_REMOVAL)) return STATUS_SUCCESS;
-    CHANGE *change = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*change), F2_TAG);
+    CHANGE *change = Allocate(FALSE, sizeof(*change));
     if (!change) return STATUS_SUCCESS;
     USHORT bytes = notice->SymbolicLinkName->Length;
     change->Arrived = arrived;
-    change->Name.Buffer = ExAllocatePool2(POOL_FLAG_PAGED, bytes + sizeof(WCHAR), F2_TAG);
+    change->Name.Buffer = Allocate(TRUE, bytes + sizeof(WCHAR));
     if (!change->Name.Buffer) {
         ExFreePoolWithTag(change, F2_TAG);
         return STATUS_SUCCESS;
@@ -197,11 +207,13 @@ static NTSTATUS Notice(PVOID data, PVOID context)
 /* Optional. Without it, volumes on Linux partitions just stay hidden. */
 VOID F2WatchVolumes(PDEVICE_OBJECT control)
 {
+    ULONGLONG since = KeQueryInterruptTime();
     Control = control;
     InitializeListHead(&Volumes);
     InitializeListHead(&Changes);
     KeInitializeSpinLock(&ChangeLock);
-    Work = IoAllocateWorkItem(control);
+    do Work = IoAllocateWorkItem(control);
+    while (!Work && F2AwaitMemory(since, F2_PATIENCE));
     if (!Work) return;
     (void)IoRegisterPlugPlayNotification(EventCategoryDeviceInterfaceChange,
         PNPNOTIFY_DEVICE_INTERFACE_INCLUDE_EXISTING_INTERFACES, (PVOID)&GUID_DEVINTERFACE_HIDDEN_VOLUME,

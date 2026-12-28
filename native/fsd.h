@@ -96,6 +96,10 @@ typedef struct {
 #define F2_INLINE_PAGE_BYTES 65536u
 typedef struct _F2_VCB {
     PDEVICE_OBJECT Target;
+    /* For every request to the disk that is made with Gate held, or while
+     * nobody else knows the volume. They never have to wait for memory. */
+    PIRP Request;
+    PMDL Mdl;
     FILE_FS_SECTOR_SIZE_INFORMATION Sectors;
     ULONG Sector; /* As the disk itself says it. */
     PVPB Vpb;
@@ -173,6 +177,14 @@ typedef struct _F2_VCB {
 /* Gate owns dispatch state. Private readers drop it only after pinning
  * the mount snapshot, and release their pins before reacquiring Gate. */
 extern volatile LONG F2Sleeps;
+
+/* Windows gets memory back by writing pages, perhaps to this very volume. Wait
+ * for that where a request would fail that nobody repeats. Without memory for a
+ * change that has begun, everything since the last checkpoint is lost, and when
+ * a mount fails, Windows offers to format the volume. Take longer there. */
+#define F2_PATIENCE (1ull * 10 * 1000 * 1000)
+#define F2_PATIENCE_FOR_DATA (10ull * 10 * 1000 * 1000)
+BOOLEAN F2AwaitMemory(ULONGLONG since, ULONGLONG limit); /* FALSE when it has been enough. */
 
 /* While the number is odd, the PC is about to sleep, or it is awake again and
  * nobody has said so yet. */
@@ -301,6 +313,8 @@ F2_FCB *F2FindStream(F2_VCB *v, ULONG ino);
 VOID F2SetNode(F2_VCB *v, F2_FCB *f, const F2_NODE *node);
 VOID F2ForgetStream(F2_VCB *v, F2_FCB *f);
 NTSTATUS F2FlushImage(F2_VCB *v, F2_FCB *f, BOOLEAN deleting);
+/* Make room for a longer name first, before anything has changed. */
+BOOLEAN F2ReserveName(F2_CCB *c, PCUNICODE_STRING path);
 VOID F2SetName(F2_CCB *c, PCUNICODE_STRING path, ULONG parent);
 NTSTATUS F2Lookup(F2_VCB *v, ULONG parent, PCUNICODE_STRING name, BOOLEAN sensitive, F2_NODE *node,
                   UNICODE_STRING *found);
@@ -310,7 +324,7 @@ NTSTATUS F2CheckRequest(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp, N
 /* Changes, for volumes that an administrator made writable. */
 VOID F2StartWrites(PDRIVER_OBJECT driver, PUNICODE_STRING servicePath);
 BOOLEAN F2SupportsWrites(VOID);
-VOID F2AttachWriter(PDEVICE_OBJECT device); /* During the mount. The rest needs Gate. */
+NTSTATUS F2AttachWriter(PDEVICE_OBJECT device); /* During the mount. The rest needs Gate. */
 VOID F2DetachWriter(F2_VCB *v);
 /* Blocks wait in memory until a run is full. Send them before anything reads
  * the disk without Gate, and before a flush. */

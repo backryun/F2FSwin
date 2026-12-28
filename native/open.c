@@ -68,16 +68,22 @@ VOID F2SetNode(F2_VCB *v, F2_FCB *f, const F2_NODE *node)
     f->Header.ValidDataLength = f->Header.FileSize;
 }
 
+BOOLEAN F2ReserveName(F2_CCB *c, PCUNICODE_STRING path)
+{
+    if (path->Length + sizeof(WCHAR) <= c->Name.MaximumLength) return TRUE;
+    PWCHAR buffer = ExAllocatePool2(POOL_FLAG_NON_PAGED, path->Length + sizeof(WCHAR), F2_TAG);
+    if (!buffer) return FALSE;
+    RtlCopyMemory(buffer, c->Name.Buffer, c->Name.Length);
+    ExFreePoolWithTag(c->Name.Buffer, F2_TAG);
+    c->Name.Buffer = buffer;
+    c->Name.MaximumLength = path->Length + sizeof(WCHAR);
+    return TRUE;
+}
+
 VOID F2SetName(F2_CCB *c, PCUNICODE_STRING path, ULONG parent)
 {
+    NT_ASSERT(path->Length + sizeof(WCHAR) <= c->Name.MaximumLength);
     c->ParentIno = parent;
-    if (path->Length + sizeof(WCHAR) > c->Name.MaximumLength) {
-        PWCHAR buffer = ExAllocatePool2(POOL_FLAG_NON_PAGED, path->Length + sizeof(WCHAR), F2_TAG);
-        if (!buffer) return;
-        ExFreePoolWithTag(c->Name.Buffer, F2_TAG);
-        c->Name.Buffer = buffer;
-        c->Name.MaximumLength = path->Length + sizeof(WCHAR);
-    }
     RtlCopyMemory(c->Name.Buffer, path->Buffer, path->Length);
     c->Name.Length = path->Length;
 }
@@ -234,7 +240,34 @@ VOID F2PurgeLate(F2_VCB *v)
     v->Purging = FALSE;
 }
 
-static NTSTATUS GetStream(F2_VCB *v, const F2_NODE *node, F2_FCB **result)
+static F2_FCB *NewStream(BOOLEAN verity)
+{
+    SIZE_T bytes = sizeof(F2_FCB) + (verity ? sizeof(F2_VERITY) : 0);
+    F2_FCB *f = ExAllocatePool2(POOL_FLAG_NON_PAGED, bytes, F2_TAG);
+    if (!f) return NULL;
+    if (!NT_SUCCESS(ExInitializeResourceLite(&f->Resource))) {
+        ExFreePoolWithTag(f, F2_TAG);
+        return NULL;
+    }
+    if (!NT_SUCCESS(ExInitializeResourceLite(&f->Paging))) {
+        ExDeleteResourceLite(&f->Resource);
+        ExFreePoolWithTag(f, F2_TAG);
+        return NULL;
+    }
+    ExInitializeFastMutex(&f->Mutex);
+    FsRtlSetupAdvancedHeader(&f->Header, &f->Mutex);
+    f->Header.NodeTypeCode = (CSHORT)0x4632;
+    f->Header.NodeByteSize = (CSHORT)bytes;
+    f->Header.IsFastIoPossible = FastIoIsNotPossible;
+    f->Header.Resource = &f->Resource;
+    f->Header.PagingIoResource = &f->Paging;
+    InitializeListHead(&f->Kept);
+    if (verity) f->Verity = (F2_VERITY *)(f + 1);
+    return f;
+}
+
+/* A new file brings its stream along in *fresh. */
+static NTSTATUS GetStream(F2_VCB *v, const F2_NODE *node, F2_FCB **fresh, F2_FCB **result)
 {
     F2_FCB **bucket = &v->Streams[node->ino % F2_STREAM_BUCKETS];
     for (F2_FCB *current = *bucket; current; current = current->Next) {
@@ -247,37 +280,15 @@ static NTSTATUS GetStream(F2_VCB *v, const F2_NODE *node, F2_FCB **result)
         }
     }
 
-    SIZE_T bytes = sizeof(F2_FCB) + (node->verity ? sizeof(F2_VERITY) : 0);
-    F2_FCB *f = ExAllocatePool2(POOL_FLAG_NON_PAGED, bytes, F2_TAG);
+    F2_FCB *f = *fresh && !node->verity ? *fresh : NewStream(node->verity);
     if (!f) return STATUS_INSUFFICIENT_RESOURCES;
-    if (node->verity) {
-        f->Verity = (F2_VERITY *)(f + 1);
-        int rc = f2_open_verity(&v->Fs, node, f->Verity);
-        if (rc != F2_OK) {
-            ExFreePoolWithTag(f, F2_TAG);
-            return F2Status(v, rc);
-        }
+    int code = node->verity ? f2_open_verity(&v->Fs, node, f->Verity) : F2_OK;
+    if (code != F2_OK) {
+        DestroyFcb(f);
+        return F2Status(v, code);
     }
-    NTSTATUS status = ExInitializeResourceLite(&f->Resource);
-    if (!NT_SUCCESS(status)) {
-        ExFreePoolWithTag(f, F2_TAG);
-        return status;
-    }
-    status = ExInitializeResourceLite(&f->Paging);
-    if (!NT_SUCCESS(status)) {
-        ExDeleteResourceLite(&f->Resource);
-        ExFreePoolWithTag(f, F2_TAG);
-        return status;
-    }
-    ExInitializeFastMutex(&f->Mutex);
-    FsRtlSetupAdvancedHeader(&f->Header, &f->Mutex);
-    f->Header.NodeTypeCode = (CSHORT)0x4632;
-    f->Header.NodeByteSize = (CSHORT)bytes;
-    f->Header.IsFastIoPossible = FastIoIsNotPossible;
-    f->Header.Resource = &f->Resource;
-    f->Header.PagingIoResource = &f->Paging;
+    if (f == *fresh) *fresh = NULL;
     F2SetNode(v, f, node);
-    InitializeListHead(&f->Kept);
     InsertTailList(&v->Files, &f->Link);
     f->Next = *bucket;
     *bucket = f;
@@ -392,7 +403,7 @@ static NTSTATUS OpenTarget(F2_VCB *v, PFILE_OBJECT file, F2_CCB *c, NTSTATUS sta
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS Open(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp, F2_NEW_EA *ea, PULONG_PTR result)
+static NTSTATUS Open(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp, F2_NEW_EA *ea, F2_FCB **fresh, PULONG_PTR result)
 {
     PFILE_OBJECT file = sp->FileObject;
     ULONG opt = sp->Parameters.Create.Options;
@@ -425,6 +436,8 @@ static NTSTATUS Open(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp, F2_NEW_EA *ea, 
         status = c->Volume ? STATUS_ACCESS_DENIED : STATUS_OBJECT_NAME_COLLISION;
     } else if (status == STATUS_OBJECT_NAME_NOT_FOUND && disposition != FILE_OPEN && disposition != FILE_OVERWRITE) {
         status = v->Writable ? F2NewEa(v, irp, sp, NULL, ea) : STATUS_MEDIA_WRITE_PROTECTED;
+        /* Nothing may be missing once the file exists. */
+        if (NT_SUCCESS(status) && (*fresh = NewStream(FALSE)) == NULL) status = STATUS_INSUFFICIENT_RESOURCES;
         if (NT_SUCCESS(status)) status = F2CreateFile(v, sp, c, directory, ea, &node);
         *result = FILE_CREATED;
     }
@@ -449,7 +462,7 @@ static NTSTATUS Open(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp, F2_NEW_EA *ea, 
         if (change) access |= DELETE | FILE_DELETE_CHILD | (F2IsReadOnly(&node) ? FILE_WRITE_ATTRIBUTES : FILE_GENERIC_WRITE);
     }
     F2_FCB *f = NULL;
-    if (NT_SUCCESS(status)) status = GetStream(v, &node, &f);
+    if (NT_SUCCESS(status)) status = GetStream(v, &node, fresh, &f);
     if (NT_SUCCESS(status) && change &&
         (overwrite || FlagOn(access, FILE_WRITE_DATA) || FlagOn(opt, FILE_DELETE_ON_CLOSE)))
         status = F2FlushImage(v, f, BooleanFlagOn(opt, FILE_DELETE_ON_CLOSE));
@@ -514,7 +527,9 @@ static NTSTATUS Open(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp, F2_NEW_EA *ea, 
 NTSTATUS F2Open(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp, PULONG_PTR result)
 {
     F2_NEW_EA ea = {0};
-    NTSTATUS status = Open(v, irp, sp, &ea, result);
+    F2_FCB *fresh = NULL;
+    NTSTATUS status = Open(v, irp, sp, &ea, &fresh, result);
+    if (fresh) DestroyFcb(fresh);
     if (ea.Entries) ExFreePoolWithTag(ea.Entries, F2_TAG);
     return status;
 }

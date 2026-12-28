@@ -156,16 +156,21 @@ static int flush_nothing(void *context)
     return F2_OK;
 }
 
-/* Memory of the engine. Sometimes one of its requests fails. */
+/* Sometimes one request for memory fails. */
 static long held;
 static uint32_t scarce;
+
+static void *ask(size_t bytes)
+{
+    return scarce && !--scarce ? NULL : get(bytes);
+}
 
 static void *allocate(void *context, uint32_t bytes)
 {
     (void)context;
-    if (scarce && !--scarce) return NULL;
-    ++held;
-    return get(bytes);
+    void *memory = ask(bytes);
+    held += memory != NULL;
+    return memory;
 }
 
 static void release(void *context, void *memory)
@@ -196,8 +201,8 @@ static uint8_t *reserve_work(void *context, unsigned slot, uint32_t bytes)
     if (!bytes || slot >= F2_WORK_COUNT || bytes > F2_WORKSPACE_LIMIT - m->bytes[!slot]) return NULL;
     if (bytes > m->bytes[slot]) {
         free(m->work[slot]);
-        m->work[slot] = get(bytes);
-        m->bytes[slot] = bytes;
+        m->work[slot] = ask(bytes);
+        m->bytes[slot] = m->work[slot] ? bytes : 0;
     }
     return m->work[slot];
 }
@@ -206,7 +211,8 @@ static void *grow(void *context, void *old, uint32_t used, uint32_t bytes)
 {
     (void)context;
     if (used > bytes) return NULL;
-    void *grown = get(bytes);
+    void *grown = ask(bytes);
+    if (!grown) return NULL;
     if (old) memcpy(grown, old, used);
     free(old);
     return grown;
@@ -785,7 +791,14 @@ static void run(void)
     int status;
     start();
     for (uint32_t round = 0; round < 2; ++round) {
+        scarce = round || below(2) ? 0 : 1 + below(below(2) ? 3 : 60);
         MOUNTED *m = mount(&status);
+        if (status == F2_NO_MEMORY) {
+            /* As in the driver, another attempt with enough of it. */
+            unmount(m);
+            m = mount(&status);
+            if (status == F2_NO_MEMORY) fail("it wants memory that nobody has");
+        }
         if (status == F2_OK) {
             mounted += !round;
             known_count = 0;

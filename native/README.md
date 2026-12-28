@@ -127,8 +127,8 @@ into one read. Both the file offsets and the locations on disk must be
 contiguous. The shared path uses up to 128 KiB per read, or 32 blocks of
 4 KiB each. [Private readers](#parallel-reads) can transfer up to 1 MiB
 (256 blocks of 4 KiB or 64 blocks of 16 KiB). Partial pages, holes and
-compression-enabled files keep their existing paths. If the shared
-128 KiB allocation fails, the driver keeps its original 4 KiB buffer.
+compression-enabled files keep their existing paths. Without memory for the
+shared 128 KiB, the volume is not mounted.
 
 [driver.c](driver.c) dispatches I/O requests. Changes go to
 [write.c](write.c) and from there to the [write engine](#write-engine). The
@@ -479,6 +479,22 @@ That first request can come from a thread in which Windows reads ahead or writes
 pages. APCs are off there, and an IRP of `IoBuildDeviceIoControlRequest` would
 end after the function that waits for it. The driver only uses IRPs of its own
 with a completion routine for this.
+
+### Low memory
+
+A request that gets no memory fails with `ERROR_NO_SYSTEM_RESOURCES` or
+`ERROR_NOT_ENOUGH_MEMORY` and has changed nothing. For that, the driver asks for
+all it needs before the change begins, such as room for a longer name in every
+handle of a renamed file. A handle with the old name would later delete whatever
+has that name by then.
+
+Once a change has begun, a failure would cost everything since the last
+checkpoint. Requests to the disk therefore reuse one IRP and one MDL that exist
+since the mount, and the driver waits up to ten seconds for the memory of the
+[write engine](#write-engine). After that it goes back to the last checkpoint
+like after a failed write. A mount is repeated for as long, because Windows
+would take the volume for one without a file system and offer to format it. The
+comparison after a sleep gets one second.
 
 ### Quotas
 
@@ -1422,8 +1438,9 @@ The [damage test](tests/damage.c) changes the metadata and the compressed
 data of a test image at random, corrects the checksums so that the damage gets
 further, and then reads and changes the volume. The driver may refuse anything,
 but it must not touch memory that is not its own, write outside of the volume,
-keep memory, read without an end or commit something that it cannot mount. The
-address sanitizer of MSVC watches the memory. By default, `Run-DamageTests.ps1` tries 500 damaged
+keep memory, read without an end or commit something that it cannot mount.
+Sometimes one of its requests for memory fails. The address sanitizer of MSVC
+watches the memory. By default, `Run-DamageTests.ps1` tries 500 damaged
 versions of 20 images in about a minute. Use `-First` and `-Count` for others.
 A failure names its seed, which repeats it. This covers the parser and the
 write engine but not the code between them and Windows.
@@ -1434,6 +1451,11 @@ and delete files on each, while the disk may go offline. Every request has to
 end, and a volume that the driver changed has to mount again after a dismount.
 `Run-DamageTests.ps1 -Save` writes the volumes for it to a folder. See the
 [Hyper-V guide](tests/HyperV.md) for how to run it.
+
+The [low memory test](tests/Test-GuestMemory.cs) uses a volume while Driver
+Verifier refuses some of the driver's allocations. Each request may only fail
+for that reason and is repeated until it works. In the end, all files have to be
+as if nothing had failed.
 
 The [16 KiB tests](tests/test_wide.py) check each compressed cluster and
 reconstruct the five Merkle trees independently. The [guest test](tests/Test-GuestWide.ps1)

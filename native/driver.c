@@ -160,6 +160,7 @@ static NTSTATUS MapOutput(PIRP irp, PIO_STACK_LOCATION sp, OUTPUT *out)
         PVOID source = irp->AssociatedIrp.SystemBuffer;
         if (!source) source = irp->MdlAddress ?
             MmGetSystemAddressForMdlSafe(irp->MdlAddress, NormalPagePriority | MdlMappingNoExecute) : irp->UserBuffer;
+        if (!source && irp->MdlAddress) return STATUS_INSUFFICIENT_RESOURCES;
         return CaptureEaList(irp, source, sp->Parameters.SetEa.Length, out);
     }
     case IRP_MJ_QUERY_INFORMATION:
@@ -192,8 +193,10 @@ static NTSTATUS MapOutput(PIRP irp, PIO_STACK_LOCATION sp, OUTPUT *out)
                                 sp->MajorFunction == IRP_MJ_WRITE ? IoReadAccess : IoWriteAccess);
         } __except (FsRtlIsNtstatusExpected(GetExceptionCode()) ?
                     EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+            NTSTATUS status = GetExceptionCode();
             IoFreeMdl(mdl);
-            return STATUS_INVALID_USER_BUFFER;
+            return status == STATUS_INSUFFICIENT_RESOURCES || status == STATUS_WORKING_SET_QUOTA ?
+                status : STATUS_INVALID_USER_BUFFER;
         }
         out->Owned = mdl;
     }
@@ -782,7 +785,6 @@ static NTSTATUS Pnp(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp, PULONG_PTR writt
 static NTSTATUS LockControl(F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp, PBOOLEAN transferred)
 {
     F2_FCB *f = c->Fcb;
-    BOOLEAN unlock = (BOOLEAN)(sp->MinorFunction != IRP_MN_LOCK);
     if (c->Volume || f->Node.kind != F2_FILE) return STATUS_INVALID_PARAMETER;
     if (!FlagOn(c->Access, FILE_READ_DATA | FILE_WRITE_DATA)) return STATUS_ACCESS_DENIED;
     switch (sp->MinorFunction) {
@@ -804,7 +806,7 @@ static NTSTATUS LockControl(F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp, PBOOLEAN
     /* FsRtl owns completion, including errors and cancellable waiters.
      * Neither the IRP nor its stack location may be touched on return. */
     NTSTATUS status = FsRtlProcessFileLock(f->Locks, irp, NULL);
-    if (unlock) F2UpdateRangeLocked(f);
+    F2UpdateRangeLocked(f);
     *transferred = TRUE;
     return status;
 }
