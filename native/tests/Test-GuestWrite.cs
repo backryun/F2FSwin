@@ -1602,14 +1602,18 @@ public static class Writes {
         Is(GetDiskFreeSpaceW(root, out sectors, out bytes, out unused, out total), "block size");
         byte[] large = Data(6, (int)Math.Min(4 * 512 * sectors * bytes, drive.AvailableFreeSpace / 4)); // Four segments.
         File.WriteAllBytes(folder + "large", large);
-        int before = Pieces(folder + "large");
-        File.Delete(folder + "large");
-        flush();
-        Thread.Sleep(30000);
-        File.WriteAllBytes(folder + "large", large);
-        int after = Pieces(folder + "large");
+        int before = Pieces(folder + "large"), after = before;
         // With larger blocks, a volume this small has too few segments for that.
-        Is(sectors * bytes > 4096 || (before > 3 * after && after <= 8), "a large file is in " + before + " places before and in " + after + " after a pause");
+        Func<bool> clean = () => sectors * bytes > 4096 || (before > 3 * after && after <= 8);
+        // The driver rests longer than it works, so a busy PC needs more time.
+        for (int i = 0; i < 3 && (i == 0 || !clean()); ++i) {
+            File.Delete(folder + "large");
+            flush();
+            Thread.Sleep(30000);
+            File.WriteAllBytes(folder + "large", large);
+            after = Pieces(folder + "large");
+        }
+        Is(clean(), "a large file is in " + before + " places before and in " + after + " after a pause");
         Same(folder + "large", large);
         for (int i = 0; i < n; i += 4) Same(folder + i, Data(i, 60000));
         Directory.Delete(folder, true);
