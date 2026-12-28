@@ -457,6 +457,21 @@ The driver asks the disk at mount time whether it supports this, and stops
 until the next mount if a request fails. It does not discard single blocks
 between others. Linux does, and `fstrim` there covers those as well.
 
+### Sleep and fast startup
+
+A PC with Linux on it can change the volume while Windows is asleep. That is
+common, because a shutdown with fast startup, the default in Windows, only ends
+the programs and then hibernates. The driver would go on with what it
+remembers, and overwrite what Linux wrote.
+
+So [right before Windows sleeps](https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/using-a-system-defined-callback-object),
+the driver writes a checkpoint and holds back all changes until the PC is awake.
+Linux finds a volume that was unmounted cleanly. The first request after that
+compares the checkpoint with the one in memory. If they are the same, open files
+and waiting writes go on. If not, the driver writes nothing. It lets go of
+the volume, and Windows mounts it again. Files that were open return
+errors, and programs lose what they had not saved.
+
 ### Quotas
 
 A volume from `mkfs.f2fs -O quota` counts the files and the space of each

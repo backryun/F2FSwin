@@ -138,6 +138,9 @@ typedef struct _F2_VCB {
     BOOLEAN TrimDue; /* It may not know those from before the mount. */
     BOOLEAN Trimming; /* It is being told about them. */
     BOOLEAN Stopping; /* Windows shuts down. Commit every change at once. */
+    volatile LONG Sleeps; /* F2Sleeps when somebody last took Gate. */
+    LONG Prepared; /* The number of the next sleep, once its commit has begun. */
+    BOOLEAN Asleep; /* Everything was committed for that, and nothing may change. */
     ULONGLONG Promised; /* The sum over all files. */
     ULONG ReadEpoch; /* Private readers copy the volume again when it differs. */
     struct {
@@ -168,7 +171,18 @@ typedef struct _F2_VCB {
 
 /* Gate owns dispatch state. Private readers drop it only after pinning
  * the mount snapshot, and release their pins before reacquiring Gate. */
+extern volatile LONG F2Sleeps;
+
+/* While the number is odd, the PC is about to sleep, or it is awake again and
+ * nobody has said so yet. */
+static __inline BOOLEAN F2MaySleep(const volatile F2_VCB *v)
+{
+    LONG sleeps = ReadAcquire(&F2Sleeps);
+    return ReadAcquire(&v->Sleeps) != sleeps || (sleeps & 1);
+}
+
 VOID F2AcquireGate(F2_VCB *v);
+VOID F2NoticeSleep(F2_VCB *v);
 NTSTATUS F2Status(F2_VCB *v, int code);
 VOID F2DrainReads(F2_VCB *v);
 BOOLEAN F2TryPrivateRead(F2_VCB *v, const F2_NODE *node, uint64_t offset, PUCHAR out,
@@ -306,7 +320,7 @@ VOID F2FreeRecovery(F2_VOLUME *fs);
 BOOLEAN F2PatchBlocks(const F2_VCB *v, uint64_t block, uint32_t count, uint8_t *out);
 NTSTATUS F2Commit(F2_VCB *v);
 NTSTATUS F2CommitLast(F2_VCB *v); /* Before the disk goes to somebody else. */
-VOID F2CommitAll(VOID); /* Without Gate. */
+VOID F2CommitAll(BOOLEAN sleep); /* Without Gate. */
 BOOLEAN F2IsReadOnly(const F2_NODE *node);
 /* All attributes that a file gets from a create request. The caller frees them. */
 typedef struct {

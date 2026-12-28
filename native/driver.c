@@ -246,6 +246,7 @@ static VOID ReleaseCacheWork(PVOID context)
 static BOOLEAN IsUsable(const volatile F2_VCB *v)
 {
     return !v->Dismounted && !v->DismountPending && !v->Removing && !v->LockOwner &&
+        !F2MaySleep(v) &&
         !FlagOn(*(const volatile ULONG *)&v->Vpb->RealDevice->Flags, DO_VERIFY_VOLUME);
 }
 
@@ -849,11 +850,17 @@ static NTSTATUS VolumeRequest(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp,
     }
     if (op == IRP_MJ_FILE_SYSTEM_CONTROL && sp->MinorFunction == IRP_MN_VERIFY_VOLUME)
         return F2Verify(v, sp->Parameters.VerifyVolume.Vpb);
-    if (v->Dismounted || v->Removing) return STATUS_VOLUME_DISMOUNTED;
-    if (FlagOn(v->Vpb->RealDevice->Flags, DO_VERIFY_VOLUME)) {
+    NTSTATUS usable = v->Dismounted || v->Removing ? STATUS_VOLUME_DISMOUNTED : STATUS_SUCCESS;
+    if (NT_SUCCESS(usable) && FlagOn(v->Vpb->RealDevice->Flags, DO_VERIFY_VOLUME)) {
         if (KeGetCurrentIrql() != PASSIVE_LEVEL) return STATUS_VERIFY_REQUIRED;
-        NTSTATUS verify = F2Verify(v, v->Vpb);
-        if (!NT_SUCCESS(verify)) return verify;
+        usable = F2Verify(v, v->Vpb);
+    }
+    if (!NT_SUCCESS(usable)) {
+        /* The disk can be mounted again. Let Windows do that and repeat the
+         * request, unless it starts at a file of the old volume. */
+        if (op != IRP_MJ_CREATE || !file || file->RelatedFileObject || !v->Dismounted || v->Removing) return usable;
+        *written = IO_REMOUNT;
+        return STATUS_REPARSE;
     }
     if (irp->Cancel) return STATUS_CANCELLED;
     if (op == IRP_MJ_CREATE) {
@@ -959,7 +966,7 @@ static NTSTATUS DispatchVolume(PDEVICE_OBJECT device, PIRP irp, PIO_STACK_LOCATI
              * with Gate held. Lifetime remains acquired throughout. */
             ExReleaseResourceLite(&v->Gate);
             (void)FsRtlNotifyVolumeEvent(sp->FileObject, event);
-            ExAcquireResourceExclusiveLite(&v->Gate, TRUE);
+            F2AcquireGate(v);
         }
         PSECTION_OBJECT_POINTERS sections = NULL;
         F2_CCB *cleanup = NULL;
@@ -1052,7 +1059,7 @@ static NTSTATUS ControlRequest(PDEVICE_OBJECT device, PIRP irp, PIO_STACK_LOCATI
         return STATUS_SUCCESS;
     }
     case IRP_MJ_SHUTDOWN:
-        F2CommitAll();
+        F2CommitAll(FALSE);
         return STATUS_SUCCESS;
     case IRP_MJ_CLEANUP:
     case IRP_MJ_CLOSE:

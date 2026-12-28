@@ -93,6 +93,12 @@ lose more than that. Everyone who uses the PC can change every file on the
 volume, because Linux permissions do not apply. The driver notes list what
 [does not work yet](../native/README.md#writing).
 
+You can use the volume on Linux while Windows is shut down or hibernates. The
+driver [notices that](../native/README.md#sleep-and-fast-startup) and reads the
+volume again. Save and close its files before you leave Windows, though, because
+programs cannot go on with files that Linux may have changed. Versions before
+0.9.0 did not notice it and could damage the volume.
+
 If Linux did not unmount a volume, for example because of a power failure,
 the list says so and offers **Recover...**. The driver then saves everything
 that Linux had not finished, and the volume becomes writable. **Do not do this

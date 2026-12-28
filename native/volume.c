@@ -248,10 +248,27 @@ int F2ReadDevice(F2_VCB *v, uint64_t block, uint32_t count, uint8_t *out)
     return rc;
 }
 
+/* Goes up right before Windows goes to sleep and again when it is awake. With
+ * fast startup, a shutdown does that, too. In between, another system could
+ * have changed any disk, and nothing in memory would show it. */
+volatile LONG F2Sleeps;
+
+/* Whoever takes Gate next compares the volume with the disk before using it. */
+VOID F2NoticeSleep(F2_VCB *v)
+{
+    LONG sleeps = ReadAcquire(&F2Sleeps);
+    if (!F2MaySleep(v)) return;
+    KIRQL saved;
+    IoAcquireVpbSpinLock(&saved);
+    if (!v->Dismounted && !v->Removing) SetFlag(v->Vpb->RealDevice->Flags, DO_VERIFY_VOLUME);
+    IoReleaseVpbSpinLock(saved);
+    WriteRelease(&v->Sleeps, sleeps);
+}
+
 /* Most requests hold Gate for a few microseconds, less than it takes to wake
  * a thread. Once one sleeps, every request after it has to queue as well.
  * Poll first, unless the owner waits for the disk. */
-VOID F2AcquireGate(F2_VCB *v)
+static VOID TakeGate(F2_VCB *v)
 {
     ULONG64 counter;
     if (ExAcquireResourceExclusiveLite(&v->Gate, FALSE)) return;
@@ -261,6 +278,12 @@ VOID F2AcquireGate(F2_VCB *v)
         if (ExAcquireResourceExclusiveLite(&v->Gate, FALSE)) return;
     }
     ExAcquireResourceExclusiveLite(&v->Gate, TRUE);
+}
+
+VOID F2AcquireGate(F2_VCB *v)
+{
+    TakeGate(v);
+    F2NoticeSleep(v);
 }
 
 /* The parser reads its metadata one filesystem block at a time. File data
@@ -794,6 +817,7 @@ static NTSTATUS MountVolume(PDRIVER_OBJECT driver, PIO_STACK_LOCATION stack)
     v->MountId = (ULONG)InterlockedIncrement(&MountSequence);
     v->Vpb = vpb;
     v->Capacity = capacity;
+    v->Sleeps = ReadAcquire(&F2Sleeps);
     v->Verifying = TRUE;
     int rc = f2_mount(&v->Fs, ReadBlock, v, capacity, ReserveWorkspace, v->Scratch, GrowRecovery);
     v->Verifying = FALSE;
@@ -951,6 +975,7 @@ NTSTATUS F2YieldGate(F2_VCB *v, const F2_CCB *c, PIRP irp, ULONGLONG *since, BOO
     *released = TRUE;
     ExReleaseResourceLite(&v->Gate);
     ExAcquireResourceExclusiveLite(&v->Gate, TRUE);
+    F2NoticeSleep(v);
     *since = KeQueryInterruptTimePrecise(&counter);
     if (v->Dismounted || v->DismountPending || v->Removing) return STATUS_VOLUME_DISMOUNTED;
     /* FileObjects does not count a pending CREATE. Never let one finish on

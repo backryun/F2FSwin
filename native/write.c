@@ -26,6 +26,8 @@ static UNICODE_STRING ServiceKey;
 static LIST_ENTRY Mounts; /* Writable volumes. */
 static ERESOURCE MountLock; /* Comes after Gate. */
 static BOOLEAN Ready;
+static KEVENT Awake;
+#define WAKE_LIMIT (30ll * 10 * 1000 * 1000)
 
 static F2_TIME UnixTime(LONGLONG windows)
 {
@@ -171,6 +173,7 @@ static void Release(void *context, void *memory)
 
 static BOOLEAN WorkQuietly(F2_VCB *v);
 static VOID Schedule(F2_VCB *v, LONGLONG delay, BOOLEAN quiet);
+static NTSTATUS CheckDisk(F2_VCB *v);
 static IO_WORKITEM_ROUTINE CommitWorker;
 _Use_decl_annotations_
 static VOID CommitWorker(PDEVICE_OBJECT device, PVOID context)
@@ -185,7 +188,8 @@ static VOID CommitWorker(PDEVICE_OBJECT device, PVOID context)
     F2AcquireGate(v);
     InterlockedExchange(&v->CommitQueued, 0);
     v->CommitWaits = FALSE;
-    BOOLEAN trimmed = !v->Dismounted && !v->Removing && NT_SUCCESS(F2Commit(v)) && WorkQuietly(v);
+    BOOLEAN trimmed = !v->Dismounted && !v->Removing && NT_SUCCESS(CheckDisk(v)) && NT_SUCCESS(F2Commit(v)) &&
+        WorkQuietly(v);
     F2PurgeLate(v);
     ExReleaseResourceLite(&v->Gate);
     FsRtlExitFileSystem();
@@ -229,10 +233,12 @@ VOID F2AttachWriter(PDEVICE_OBJECT device)
     F2FreeRecovery(&v->Fs);
     v->Writable = TRUE;
     v->Discards = F2CanDiscard(v);
+    v->Prepared = ReadAcquire(&F2Sleeps);
     ClearFlag(device->Characteristics, FILE_READ_ONLY_DEVICE);
     ExEnterCriticalRegionAndAcquireResourceExclusive(&MountLock);
     InsertTailList(&Mounts, &v->MountLink);
     ExReleaseResourceAndLeaveCriticalRegion(&MountLock);
+    v->Asleep = !KeReadStateEvent(&Awake); /* F2CommitAll may have missed it. */
     if (!v->Discards || !IsTrimDue(v->Fs.uuid)) return;
     v->TrimDue = TRUE;
     v->LastUse = KeQueryInterruptTime();
@@ -293,10 +299,31 @@ VOID F2DetachWriter(F2_VCB *v)
     ExReleaseResourceAndLeaveCriticalRegion(&MountLock);
 }
 
+/* Whether this is still the volume on the disk. Another system may have used
+ * it while Windows was asleep, and a write that is based on old memory would
+ * damage it. The end of a sleep does not depend on this thread, but do not
+ * wait forever for it. */
+static NTSTATUS CheckDisk(F2_VCB *v)
+{
+    if (v->Asleep) {
+        LARGE_INTEGER limit;
+        limit.QuadPart = -WAKE_LIMIT;
+        if (KeWaitForSingleObject(&Awake, Executive, KernelMode, FALSE, &limit) != STATUS_SUCCESS)
+            return STATUS_DEVICE_NOT_READY;
+        v->Asleep = FALSE;
+        F2NoticeSleep(v);
+    }
+    if (!FlagOn(v->Vpb->RealDevice->Flags, DO_VERIFY_VOLUME)) return STATUS_SUCCESS;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) return STATUS_VERIFY_REQUIRED;
+    return F2Verify(v, v->Vpb);
+}
+
 static NTSTATUS Begin(F2_VCB *v)
 {
     if (!v->Writer) return STATUS_MEDIA_WRITE_PROTECTED;
     if (KeGetCurrentIrql() > APC_LEVEL) return STATUS_INVALID_DEVICE_REQUEST;
+    NTSTATUS status = CheckDisk(v);
+    if (!NT_SUCCESS(status)) return status;
     ExWaitForRundownProtectionRelease(&v->Reads);
     ExReInitializeRundownProtection(&v->Reads);
     ++v->ReadEpoch;
@@ -443,7 +470,8 @@ static BOOLEAN WorkQuietly(F2_VCB *v)
 
 NTSTATUS F2CommitLast(F2_VCB *v)
 {
-    NTSTATUS status = F2Commit(v);
+    NTSTATUS status = v->Writer ? CheckDisk(v) : STATUS_SUCCESS;
+    if (NT_SUCCESS(status)) status = F2Commit(v);
     if (NT_SUCCESS(status)) (void)Discard(v);
     return status;
 }
@@ -462,8 +490,9 @@ static BOOLEAN Reclaim(F2_VCB *v, int code, ULONG *tries)
     return NT_SUCCESS(F2Commit(v)) && cleaned == F2_OK && NT_SUCCESS(Begin(v));
 }
 
-/* Windows is about to stop. Nothing may stay in memory from here on. */
-VOID F2CommitAll(VOID)
+/* Windows is about to stop or to sleep. Nothing may stay in memory from here
+ * on, and in the second case nothing changes before it is awake. */
+VOID F2CommitAll(BOOLEAN sleep)
 {
     if (!Ready) return;
     for (;;) {
@@ -471,14 +500,18 @@ VOID F2CommitAll(VOID)
         ExEnterCriticalRegionAndAcquireResourceExclusive(&MountLock);
         for (PLIST_ENTRY link = Mounts.Flink; !v && link != &Mounts; link = link->Flink) {
             F2_VCB *next = CONTAINING_RECORD(link, F2_VCB, MountLink);
-            if (!next->Stopping && ExAcquireRundownProtection(&next->Lifetime)) v = next;
-            next->Stopping = TRUE;
+            BOOLEAN done = sleep ? next->Prepared == F2Sleeps + 1 : next->Stopping;
+            if (!done && ExAcquireRundownProtection(&next->Lifetime)) v = next;
+            if (sleep) next->Prepared = F2Sleeps + 1;
+            else next->Stopping = TRUE;
         }
         ExReleaseResourceAndLeaveCriticalRegion(&MountLock);
         if (!v) return;
         F2AcquireGate(v);
+        v->Asleep = FALSE; /* An earlier sleep is over. */
         if (!v->Dismounted && !v->Removing) (void)F2WriteAllPages(v, NULL);
         if (!v->Dismounted && !v->Removing) (void)F2CommitLast(v);
+        v->Asleep = sleep;
         ExReleaseResourceLite(&v->Gate);
         ExReleaseRundownProtection(&v->Lifetime);
     }
@@ -567,6 +600,40 @@ static NTSTATUS ReleaseSection(PFS_FILTER_CALLBACK_DATA data, PVOID *context)
     return STATUS_FSFILTER_OP_COMPLETED_SUCCESSFULLY;
 }
 
+/* Windows calls this before it sleeps, and waits. */
+static CALLBACK_FUNCTION PowerChanged;
+_Use_decl_annotations_
+static VOID PowerChanged(PVOID context, PVOID what, PVOID awake)
+{
+    UNREFERENCED_PARAMETER(context);
+    if (what != (PVOID)PO_CB_SYSTEM_STATE_LOCK) return;
+    if (awake) {
+        InterlockedIncrement(&F2Sleeps);
+        KeSetEvent(&Awake, IO_NO_INCREMENT, FALSE);
+        return;
+    }
+    KeClearEvent(&Awake);
+    if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        FsRtlEnterFileSystem();
+        F2CommitAll(TRUE);
+        FsRtlExitFileSystem();
+    }
+    InterlockedIncrement(&F2Sleeps);
+}
+
+static BOOLEAN WatchPower(VOID)
+{
+    UNICODE_STRING name = RTL_CONSTANT_STRING(L"\\Callback\\PowerState");
+    OBJECT_ATTRIBUTES attributes;
+    PCALLBACK_OBJECT callback;
+    KeInitializeEvent(&Awake, NotificationEvent, TRUE);
+    InitializeObjectAttributes(&attributes, &name, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    if (!NT_SUCCESS(ExCreateCallback(&callback, &attributes, FALSE, TRUE))) return FALSE;
+    BOOLEAN watching = ExRegisterCallback(callback, PowerChanged, NULL) != NULL;
+    ObDereferenceObject(callback);
+    return watching;
+}
+
 /* If anything here fails, all volumes stay read-only. */
 VOID F2StartWrites(PDRIVER_OBJECT driver, PUNICODE_STRING servicePath)
 {
@@ -579,7 +646,7 @@ VOID F2StartWrites(PDRIVER_OBJECT driver, PUNICODE_STRING servicePath)
                                      .PreAcquireForSectionSynchronization = AcquireSection,
                                      .PreReleaseForSectionSynchronization = ReleaseSection};
     Ready = NT_SUCCESS(ExInitializeResourceLite(&MountLock)) &&
-        NT_SUCCESS(FsRtlRegisterFileSystemFilterCallbacks(driver, &callbacks));
+        NT_SUCCESS(FsRtlRegisterFileSystemFilterCallbacks(driver, &callbacks)) && WatchPower();
 }
 
 static VOID Report(F2_VCB *v, PCUNICODE_STRING path, ULONG filter, ULONG action)
