@@ -28,8 +28,8 @@ The remaining space includes file data, metadata and reserved blocks.
 The driver rejects impossible counters before exposing the volume.
 
 On an unclean volume these numbers describe the checkpoint, even when
-read-only recovery makes newer files visible. The driver applies no Linux
-per-user quotas or mount-time reservations. Caller and volume free space
+read-only recovery makes newer files visible. The driver applies no limits from
+Linux [quotas](#quotas) or mount-time reservations. Caller and volume free space
 are identical. On a [writable volume](#writing) free space is what the
 driver can still fill. That is a few MiB less than `df` shows on Linux, and
 more on a fragmented volume.
@@ -284,8 +284,8 @@ power failure the next mount finds the same as before.
 Linux stores the number of blocks in each inode. If the result has another
 number, the log hides that something was cut, and the volume stays read-only. Only
 the last fsync may lack some, because the reset can have interrupted it. The
-volume also stays read-only with more than 64 MiB of logged nodes, without
-enough free segments and with quota files.
+volume also stays read-only with more than 64 MiB of logged nodes and without
+enough free segments.
 
 The [tests](tests/test_write.py) interrupt this at many points and check that
 the volume shows the same files each time. They include every reset image from
@@ -407,8 +407,7 @@ Nobody can refuse such a change later. When a program creates a writable
 mapping, the driver therefore reserves blocks for all holes of the file, and
 the free space shrinks by as much. If they do not fit, creating the mapping
 fails with `ERROR_DISK_FULL`. Files that the engine does not change, such as
-encrypted ones, and files with holes on volumes with quotas get
-`ERROR_NOT_SUPPORTED`.
+encrypted ones, get `ERROR_NOT_SUPPORTED`.
 
 From then on until the last handle and view are gone, the pages in memory
 count, not the volume. All buffered reads and writes of the file go through
@@ -456,6 +455,21 @@ of the service. Without that value, the next mount starts another round.
 The driver asks the disk at mount time whether it supports this, and stops
 until the next mount if a request fails. It does not discard single blocks
 between others. Linux does, and `fstrim` there covers those as well.
+
+### Quotas
+
+A volume from `mkfs.f2fs -O quota` counts the files and the space of each
+user, group and project in hidden files. Each commit of the driver
+[updates them](f2quota.inc), and so does a saved recovery. Nobody is stopped at a
+limit, as for root on Linux. What Windows writes counts there, though, so Linux
+can refuse the next file of that user.
+
+If an entry is missing or a quota file is damaged, the driver still writes. It
+marks the checkpoint like Linux does in this case. Linux then mounts the
+volume without quotas until `fsck.f2fs` has counted again, which `fsck.f2fs -a`
+does by itself. This also happens if a recovered file belongs to somebody who
+had no files before. The driver never changes the quotas of a volume with this
+mark.
 
 ## Write engine
 
@@ -536,12 +550,11 @@ A file goes with its last name, together with all its blocks. There is no
 orphan list, so the caller must not remove a file that is still open.
 
 The engine refuses `ro` images and sections of more than one segment. It
-does not write to encrypted, verity, pinned,
-immutable or append-only files. On a volume with quota files it only replaces
-blocks that exist, because it does not update the quota. Folders with a
-default access control list take no new files. New files in a compressed
-folder are not compressed. `f2_set_xattrs` replaces all attributes of a file at
-once. They start in the inode, and a node of their own takes what does not fit.
+does not write to encrypted, verity, pinned, immutable or append-only files.
+Folders with a default access control list take no new files. New files in a
+compressed folder are not compressed. `f2_set_xattrs` replaces all attributes
+of a file at once. They start in the inode, and a node of their own takes what
+does not fit.
 
 The [write tests](tests/test_write.py) compare files and names with a
 separate model after each commit. They also follow every address and every
@@ -551,10 +564,11 @@ points, drop some of the unflushed blocks, tear the last block within its
 sectors and fail each read, write and flush in turn. No write may touch a
 block that the last checkpoint uses. Two
 [images from Linux 7.4](../tests/fixtures/sizes-7.4.txt) have files with
-preallocated blocks and with every kind of address node. The results were
-also checked with `fsck.f2fs` 1.17.0. Linux 7.4 mounted them read-write, read
-all files and changed them again, on fresh volumes and on fragmented, nearly
-full ones.
+preallocated blocks and with every kind of address node, and
+[two more](../tests/fixtures/quota-7.4.txt) count for many users, groups and
+projects. The results were also checked with `fsck.f2fs` 1.17.0. Linux 7.4
+mounted them read-write, read all files and changed them again, on fresh
+volumes and on fragmented, nearly full ones.
 
 Some tests start with a worn volume, on which thousands of files came and
 went. It has free blocks between used ones everywhere, but no free segment

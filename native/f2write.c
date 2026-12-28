@@ -35,7 +35,6 @@
 #define INODE_RELEASED 0x80u /* Linux does not change this compressed file either. */
 #define INODE_SAVED 384u /* What compression saves. These blocks stay counted. */
 #define INODE_EXTENT 348u /* The largest mapping, a hint that Linux reads through. */
-#define FEATURE_QUOTA 0x0080u
 #define CP_RESERVED_SEGMENTS 24u
 #define CP_FREE_SEGMENTS 32u
 #define CP_NODES 144u
@@ -58,7 +57,17 @@ typedef struct {
     uint32_t chain; /* One-based index of the next one in the same bucket. */
     uint8_t version, log;
     uint8_t *page; /* NULL when the node is gone. */
+    uint32_t owner[QUOTA_KINDS]; /* Of an inode in the last checkpoint, and what it counted for. */
+    uint64_t blocks;
 } F2_DIRTY;
+
+/* What one user, group or project has used since the last checkpoint. */
+typedef struct {
+    uint32_t kind, id;
+    uint64_t at; /* Of the entry in the quota file. */
+    int64_t blocks, inodes;
+    int expected; /* The commit has room for a change. */
+} F2_ACCOUNT;
 
 typedef struct {
     uint32_t nid, ino, block;
@@ -75,6 +84,9 @@ struct F2_WRITER {
     uint8_t *sit; /* All records in their on-disk form. */
     uint8_t **old; /* SIT blocks of the last checkpoint, where records changed. */
     uint8_t *state; /* SEGMENT_* of each segment. */
+    uint8_t *quotas; /* A page of a quota file. */
+    F2_ACCOUNT *account;
+    uint32_t account_count, account_capacity;
     F2_DIRTY *dirty;
     uint32_t *bucket; /* Finds a node in dirty by its number. */
     uint32_t dirty_count, dirty_capacity;
@@ -94,6 +106,7 @@ struct F2_WRITER {
     struct { uint32_t pages, end; int counted; int64_t saved; } cut;
     uint32_t nodes, inodes;
     uint32_t taken; /* Node numbers that are not free before the next commit. */
+    int quota_lost; /* The quota files are wrong, and the next checkpoint says so. */
     int failed;
 };
 
@@ -253,12 +266,24 @@ static const uint16_t data_step[LOGS] = { [WARM_DATA] = 1, [WARM_NODE_LOG] = 2, 
 
 static const uint16_t no_step[LOGS] = {0};
 
+/* One page of a quota file, the inode and a node below it. The inode is only
+ * hot as long as Linux has not used the file. */
+static const uint16_t quota_step[LOGS] = { [WARM_DATA] = 1, [HOT_NODE_LOG] = 1, [WARM_NODE_LOG] = 2 };
+
+static int has_quotas(const F2_WRITER *w)
+{
+    return (w->v->features & FEATURE_QUOTA) && !w->quota_lost;
+}
+
 /* Checked before each step, which then does not run out of segments. The
  * commit needs room for all changed nodes. Linux also expects its reserve
  * to be free, to clean the volume later. */
 static int check_room(const F2_WRITER *w, const uint16_t step[LOGS], uint32_t keep)
 {
-    uint32_t needed = new_segments(w, step, 1);
+    uint16_t all[LOGS];
+    /* A request changes up to four inodes, each with its own owners. */
+    for (unsigned i = 0; i < LOGS; ++i) all[i] = step[i] + (has_quotas(w) ? 4 * QUOTA_KINDS * quota_step[i] : 0);
+    uint32_t needed = new_segments(w, all, 1);
     return !needed || w->available >= (uint64_t)keep + needed ? F2_OK : F2_FULL;
 }
 
@@ -458,6 +483,23 @@ static void link_dirty(F2_WRITER *w, uint32_t index)
     *head = index + 1;
 }
 
+static uint32_t project_of(const uint8_t *inode)
+{
+    return (inode[3] & INODE_FLAG_EXTRA) && le16(inode + INODE_ADDR_START) >= 8 ? le32(inode + 364) : 0;
+}
+
+static void read_owners(const uint8_t *inode, uint32_t owner[QUOTA_KINDS])
+{
+    owner[0] = le32(inode + 4);
+    owner[1] = le32(inode + 8);
+    owner[2] = project_of(inode);
+}
+
+static int is_quota_file(const F2_VOLUME *v, uint32_t ino)
+{
+    return ino == v->quota_ino[0] || ino == v->quota_ino[1] || ino == v->quota_ino[2];
+}
+
 /* Remember a node, with a copy of its page unless it is gone. */
 static int add_dirty(F2_WRITER *w, F2_DIRTY node, const uint8_t *page, F2_DIRTY **out)
 {
@@ -484,6 +526,10 @@ static int add_dirty(F2_WRITER *w, F2_DIRTY node, const uint8_t *page, F2_DIRTY 
         memcpy(node.page, page, w->v->block_size);
         node.log = node_log(w->v, page);
         ++w->pending[node.log];
+        if (node.nid == node.ino && node.block) {
+            read_owners(page, node.owner);
+            node.blocks = le64(page + 24) - 1;
+        }
     }
     w->dirty[w->dirty_count] = node;
     link_dirty(w, w->dirty_count);
@@ -517,12 +563,20 @@ static int look_node(F2_WRITER *w, uint32_t nid, uint32_t ino, uint32_t offset, 
     return map_node(w->v, nid, ino, offset, slot, &out->block, &out->version);
 }
 
+static int expect_owners(F2_WRITER *w, const uint32_t owner[QUOTA_KINDS]);
+
 /* The returned pointer expires when another node becomes dirty. Its page
  * stays until the commit or until the node goes. */
 static int change_node(F2_WRITER *w, uint32_t nid, uint32_t ino, uint32_t offset, F2_DIRTY **out)
 {
     F2_DIRTY node;
     int status = look_node(w, nid, ino, offset, NODE_PAGE, &node);
+    if (status == F2_OK && nid == ino && has_quotas(w) && !is_quota_file(w->v, ino)) {
+        uint32_t owner[QUOTA_KINDS];
+        read_owners(node.page, owner);
+        status = expect_owners(w, owner);
+        if (status == F2_OK) status = look_node(w, nid, ino, offset, NODE_PAGE, &node);
+    }
     if (status != F2_OK) return status;
     *out = find_dirty(w, nid);
     return *out ? F2_OK : add_dirty(w, node, node.page, out);
@@ -708,14 +762,14 @@ static int read_page(F2_WRITER *w, const F2_NODE *node, uint64_t page, uint32_t 
 }
 
 /* Replace part of one page. A block that the last checkpoint uses stays as
- * it is on the disk. For names, the caller has checked the room. */
+ * it is on the disk. For names and quotas, the caller has checked the room. */
 static int replace_page(F2_WRITER *w, const F2_NODE *node, uint64_t page, uint32_t within,
                         const uint8_t *data, uint32_t bytes)
 {
     F2_VOLUME *v = w->v;
     F2_PLACE at;
     F2_DIRTY *leaf;
-    int status = node->kind == F2_DIR ? F2_OK : check_room(w, data_step, w->keep);
+    int status = node->kind == F2_DIR || is_quota_file(v, node->ino) ? F2_OK : check_room(w, data_step, w->keep);
     if (status != F2_OK) return status;
     status = find_page(w, node, page, &at);
     if (status == F2_OK && is_written(at.address))
@@ -731,7 +785,6 @@ static int replace_page(F2_WRITER *w, const F2_NODE *node, uint64_t page, uint32
         return write_fs_block(w, at.address, data);
     }
     if (!at.address) {
-        if (v->features & FEATURE_QUOTA) return F2_UNSUPPORTED;
         if (!has_space(w, at.depth - at.found + 1)) return F2_FULL;
         if (node->kind != F2_DIR && check_room(w, data_step, w->reserved) != F2_OK) return F2_FULL;
     }
@@ -802,7 +855,6 @@ static int open_cluster(F2_WRITER *w, const F2_NODE *node, uint64_t page)
     page -= page % count;
     int status = find_page(w, node, page, &at);
     if (status != F2_OK || at.address != COMPRESS_ADDR) return status;
-    if (v->features & FEATURE_QUOTA) return F2_UNSUPPORTED;
     uint64_t bytes = node->size > page * size ? node->size - page * size : 0;
     if (bytes > (uint64_t)count * size) bytes = (uint64_t)count * size;
     uint32_t after = (uint32_t)((bytes + size - 1) / size);
@@ -879,7 +931,6 @@ static int trim(F2_WRITER *w, const F2_NODE *node)
     uint32_t rest = (uint32_t)(node->size % v->block_size);
     uint64_t first = node->size / v->block_size;
     int status = F2_OK;
-    if (v->features & FEATURE_QUOTA) return F2_UNSUPPORTED;
     if (node->cluster_pages && node->size % ((uint64_t)node->cluster_pages * v->block_size))
         status = open_cluster(w, node, first);
     if (status == F2_OK && rest) {
@@ -952,7 +1003,6 @@ static int leave_inode(F2_WRITER *w, F2_NODE *node, uint8_t *p)
 {
     F2_VOLUME *v = w->v;
     uint32_t bytes = (uint32_t)node->size;
-    if (v->features & FEATURE_QUOTA) return F2_UNSUPPORTED;
     if (!has_space(w, 1)) return F2_FULL;
     /* Once the contents are out of the inode, the block has to work out. */
     int status = check_room(w, data_step, w->reserved);
@@ -1420,7 +1470,6 @@ static int replace_xattrs(F2_WRITER *w, uint32_t ino, const uint8_t *entries, ui
     uint32_t inside = 4 * node.xattr_words;
     if (needed > inside + NODE_FOOTER(v)) return F2_UNSUPPORTED;
     int grows = needed > inside && !node.xattr_nid;
-    if ((grows || (node.xattr_nid && needed <= inside)) && (v->features & FEATURE_QUOTA)) return F2_UNSUPPORTED;
     status = check_name_room(w, grows);
     if (status != F2_OK) return status;
 
@@ -1505,7 +1554,9 @@ static int make_inode(F2_WRITER *w, const F2_NODE *parent, const uint8_t *from, 
     set_origin(p, parent->ino, name->name, name->length);
     seal_inode(v, p);
     *ino = node->nid;
-    return F2_OK;
+    uint32_t payer[QUOTA_KINDS];
+    read_owners(p, payer);
+    return expect_owners(w, payer);
 }
 
 /* Take back an inode that has no name yet, and its attributes. */
@@ -1526,8 +1577,7 @@ static int create_name(F2_WRITER *w, uint32_t parent, const uint8_t *text, uint3
     const uint8_t *look = NULL;
     uint8_t *inode = NULL;
     uint8_t type = name_type(owner->mode);
-    if ((type != F2_DENTRY_REGULAR && type != F2_DENTRY_DIRECTORY) || (w->v->features & FEATURE_QUOTA))
-        return F2_UNSUPPORTED;
+    if (type != F2_DENTRY_REGULAR && type != F2_DENTRY_DIRECTORY) return F2_UNSUPPORTED;
     int status = look_directory(w, parent, &dir, &look);
     if (status == F2_OK) status = set_name(w->v, &dir, text, length, &name);
     if (status == F2_OK) status = check_default_acl(w, &dir, look);
@@ -1605,7 +1655,6 @@ static int unlink_name(F2_WRITER *w, uint32_t parent, const uint8_t *text, uint3
     F2_SPOT found = {0}, room;
     const uint8_t *look = NULL;
     uint8_t *inode = NULL;
-    if (w->v->features & FEATURE_QUOTA) return F2_UNSUPPORTED;
     int status = look_directory(w, parent, &dir, &look);
     if (status == F2_OK) status = set_name(w->v, &dir, text, length, &name);
     if (status == F2_OK) status = find_name(w, &dir, look, &name, 0, &found, &room);
@@ -1638,11 +1687,6 @@ static int check_ancestors(F2_WRITER *w, uint32_t dir, uint32_t moved)
     return F2_BAD;
 }
 
-static uint32_t project_of(const uint8_t *inode)
-{
-    return (inode[3] & INODE_FLAG_EXTRA) && le16(inode + INODE_ADDR_START) >= 8 ? le32(inode + 364) : 0;
-}
-
 /* Some directories only take files of their own project. */
 static int is_foreign(const uint8_t *directory, uint32_t project)
 {
@@ -1660,7 +1704,6 @@ static int rename_name(F2_WRITER *w, uint32_t old_parent, const uint8_t *old_tex
     F2_SPOT old = {0}, found = {0}, room = {0};
     const uint8_t *look = NULL;
     uint8_t *source = NULL, *dest = NULL, *inode = NULL;
-    if (v->features & FEATURE_QUOTA) return F2_UNSUPPORTED;
 
     /* First only look, so that a refusal changes nothing. */
     int status = look_directory(w, old_parent, &from, &look);
@@ -1744,7 +1787,6 @@ static int link_name(F2_WRITER *w, uint32_t ino, uint32_t parent, const uint8_t 
     F2_DIRTY target = {0};
     const uint8_t *look = NULL;
     uint8_t *folder = NULL, *inode = NULL;
-    if (v->features & FEATURE_QUOTA) return F2_UNSUPPORTED;
     int status = look_directory(w, parent, &dir, &look);
     if (status == F2_OK) status = look_node(w, ino, ino, 0, NODE_PAGE, &target);
     if (status == F2_OK) status = parse_inode(v, ino, target.block, target.page, 0, &node);
@@ -1803,7 +1845,7 @@ static int turn_into_link(F2_WRITER *w, uint32_t parent, const uint8_t *text, ui
     F2_SPOT found = {0}, room;
     const uint8_t *look = NULL;
     uint8_t *folder = NULL, *inode = NULL;
-    if ((v->features & FEATURE_QUOTA) || !bytes || bytes > F2_SYMLINK_MAX) return F2_UNSUPPORTED;
+    if (!bytes || bytes > F2_SYMLINK_MAX) return F2_UNSUPPORTED;
     for (uint32_t i = 0; i < bytes; ++i)
         if (!target[i]) return F2_UNSUPPORTED;
     int status = look_directory(w, parent, &dir, &look);
@@ -2237,7 +2279,8 @@ static int write_pack(F2_WRITER *w)
     /* Every checkpoint describes a complete volume with nothing to replay.
      * The optional NAT bits would need an update. Without the flag Linux
      * reads the NAT itself. */
-    put32(head + CP_FLAGS, (le32(head + CP_FLAGS) & CP_LARGE_NAT_BITMAP) | CP_UNMOUNT | CP_CRC_RECOVERY);
+    put32(head + CP_FLAGS, (le32(head + CP_FLAGS) & CP_LARGE_NAT_BITMAP) | CP_UNMOUNT | CP_CRC_RECOVERY |
+          (w->quota_lost ? CP_QUOTA_LOST : 0));
     put32(head + CP_SUMMARY, summary);
     put32(head + CP_BLOCKS, tail + 1);
     uint32_t offset = le32(head + CP_CRC);
@@ -2260,6 +2303,8 @@ static int write_pack(F2_WRITER *w)
     status = checkpoint_copy(v, address, CP_FIRST_PAGE);
     return status == F2_OK ? parse_checkpoint(v, address, CP_FIRST_PAGE) : status;
 }
+
+#include "f2quota.inc"
 
 static int commit(F2_WRITER *w, F2_NAT_UPDATE *updates)
 {
@@ -2285,10 +2330,12 @@ int f2_commit(F2_WRITER *w)
 {
     if (w->failed) return F2_IO;
     w->failed = 1;
+    int status = settle_quotas(w);
+    if (status != F2_OK) return status;
     uint32_t count = w->v->journal_count + w->dirty_count;
     F2_NAT_UPDATE *updates = w->ops.allocate(w->ops.context, (count + 1) * (uint32_t)sizeof(*updates));
     if (!updates) return F2_NO_MEMORY;
-    int status = commit(w, updates);
+    status = commit(w, updates);
     w->ops.release(w->ops.context, updates);
     if (status != F2_OK) return status;
     drop_dirty(w);
@@ -2383,7 +2430,7 @@ int f2_missing_blocks(F2_WRITER *w, uint32_t ino, uint64_t size, uint64_t *block
     if (total > used) *blocks = total - used;
     /* Compressed clusters get all their blocks when somebody changes them. */
     if (node.cluster_pages) *blocks += le64(page + INODE_SAVED);
-    return *blocks && (v->features & FEATURE_QUOTA) ? F2_UNSUPPORTED : F2_OK;
+    return F2_OK;
 }
 
 void f2_promise(F2_WRITER *w, uint64_t blocks)
@@ -2516,6 +2563,7 @@ static int load_volume(F2_WRITER *w)
     w->inodes = le32(w->pack + CP_INODES);
     w->next_nid = le32(w->pack + CP_NEXT_NID);
     w->reserved = le32(w->pack + CP_RESERVED_SEGMENTS);
+    w->quota_lost = (v->cp_flags & CP_QUOTA_LOST) != 0;
     /* Reserved blocks have no address yet, so data may be below the total. */
     if (used[1] != w->nodes || used[0] + used[1] > w->blocks) return F2_BAD;
     status = load_logs(w);
@@ -2531,6 +2579,7 @@ static void free_writer(F2_WRITER *w)
     drop_dirty(w);
     forget_old_records(w);
     if (w->dirty) ops.release(ops.context, w->dirty);
+    if (w->account) ops.release(ops.context, w->account);
     if (w->old) ops.release(ops.context, w->old);
     if (w->pack) ops.release(ops.context, w->pack);
     ops.release(ops.context, w);
@@ -2553,7 +2602,7 @@ int f2_writer_open(F2_VOLUME *v, const F2_WRITE_OPS *ops, const F2_TIME *redo, F
 {
     const int dirty = f2_volume_dirty(v);
     *writer = NULL;
-    if ((v->features & FEATURE_RO) || (dirty && (!redo || (v->features & FEATURE_QUOTA)))) return F2_UNSUPPORTED;
+    if ((v->features & FEATURE_RO) || (dirty && !redo)) return F2_UNSUPPORTED;
     F2_WRITER *w = ops->allocate(ops->context, (uint32_t)sizeof(*w));
     if (!w) return F2_NO_MEMORY;
     memset(w, 0, sizeof(*w));
@@ -2561,7 +2610,7 @@ int f2_writer_open(F2_VOLUME *v, const F2_WRITE_OPS *ops, const F2_TIME *redo, F
     w->ops = *ops;
     uint32_t segments = main_segments(v);
     uint64_t pack = (uint64_t)(1 + v->payload) * v->block_size;
-    uint64_t bytes = pack + (uint64_t)(LOGS + 2) * v->block_size + (uint64_t)segments * (SIT_RECORD_SIZE + 1);
+    uint64_t bytes = pack + (uint64_t)(LOGS + 3) * v->block_size + (uint64_t)segments * (SIT_RECORD_SIZE + 1);
     int status = F2_NO_MEMORY;
     uint32_t table = (segments / SIT_PER_BLOCK(v) + 1) * (uint32_t)sizeof(*w->old);
     w->old = ops->allocate(ops->context, table);
@@ -2571,8 +2620,9 @@ int f2_writer_open(F2_VOLUME *v, const F2_WRITE_OPS *ops, const F2_TIME *redo, F
         memset(w->pack, 0, (size_t)bytes);
         w->block = w->pack + pack;
         w->spare = w->block + v->block_size;
-        for (unsigned i = 0; i < LOGS; ++i) w->log[i].summary = w->spare + (i + 1) * v->block_size;
-        w->sit = w->spare + (LOGS + 1) * v->block_size;
+        w->quotas = w->spare + v->block_size;
+        for (unsigned i = 0; i < LOGS; ++i) w->log[i].summary = w->quotas + (i + 1) * v->block_size;
+        w->sit = w->quotas + (LOGS + 1) * v->block_size;
         w->state = w->sit + (size_t)segments * SIT_RECORD_SIZE;
         status = load_volume(w);
     }

@@ -105,7 +105,7 @@ def check_invalid(dll, raw, first):
     duplicate.mutate(orphan + BLOCK_SIZE - 8, struct.pack("<I", 2))
     with opened(dll, duplicate, BAD):
         pass
-    for flag in (8, 16, 0x800, 0x1000, 0x2000, 0x4000, 0x8000):
+    for flag in (8, 16, 0x1000, 0x2000, 0x4000, 0x8000):
         image = Image(raw)
         copy = head.copy()
         struct.pack_into("<I", copy, 132, u32(head, 132) | flag)
@@ -119,6 +119,13 @@ def check_invalid(dll, raw, first):
         rewrite_checkpoint(image, cp, copy)
         with opened(dll, image, BAD):
             pass
+    # Only the quotas are wrong. That does not matter for reading.
+    image = Image(raw)
+    copy = head.copy()
+    struct.pack_into("<I", copy, 132, u32(head, 132) | 0x800)
+    rewrite_checkpoint(image, cp, copy)
+    with opened(dll, image) as vol:
+        compare(vol, CHECKPOINT)  # The log belongs to a checkpoint with another CRC.
     print("PASS orphan identity, duplicate, count, index, error flags and warm cursor checks.")
 
     def reject(index, modify):

@@ -169,7 +169,11 @@ static int redo_node(F2_WRITER *w, const F2_LOG_NODE *r)
         /* These nodes were never written. Others take their place below. */
         for (uint32_t i = 2; i < 5; ++i)
             if (r->new_roots & (1u << i)) put32(node.page + INODE_NIDS(v) + 4 * i, 0);
-    } else if (!r->created) {
+        uint32_t owner[QUOTA_KINDS];
+        read_owners(node.page, owner);
+        return is_quota_file(v, r->ino) ? F2_OK : expect_owners(w, owner);
+    }
+    if (!r->created) {
         memcpy(node.page, w->block, v->block_size);
     }
     return F2_OK;

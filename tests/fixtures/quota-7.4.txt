@@ -1,0 +1,48 @@
+SPDX-License-Identifier: GPL-3.0-only
+
+Volumes with quotas from Linux 7.4
+
+Images for the write engine, with 512 blocks per segment, feature mask 0x9f8
+and no checkpoint payload. Hidden files count the blocks and inodes of each
+user, group and project.
+
+Block size   Image size   Kernel          Label
+4096         128 MiB      7.4.0 x86_64    QUOTA-4096
+16384        256 MiB      7.4.0 arm64     QUOTA-16384
+
+Path                      Owner      Contents
+alice/inline.txt          1000:100   26 bytes
+alice/plain.bin           1000:100   30 blocks, also named bob/second.bin
+bob/deep.bin              1001:100   six blocks below all kinds of nodes
+bob/reserved.bin          1001:100   60 blocks from fallocate, one written
+bob/link                  0:0        symbolic link
+project/                  0:0        project 7, which all in it takes over
+project/below/file.bin    0:0        nine blocks
+project/one.txt           1001:5     4 bytes
+owned/1 to owned/39       own ones   39 users and groups with one file each. Their
+                                     numbers are far apart, so the quota files
+                                     have many blocks.
+
+quota-*.img were unmounted. quota-log-*.img are the same volumes after more
+changes and a reset. The log has files that grew and shrank, new ones, one in
+the place of another, and three that got another owner. The owners and
+contents were the same after the recovery of Linux 7.4.0. Its log shows no
+quota error.
+
+SHA-256 of the uncompressed images
+
+717d881a1c7b1d0488313dabc39878591a7dd96d6826af0ca8e328c8e3d3c693  quota-4096-7.4.img
+f507dfcf7d0154cbf84f37edf927b5b227d3f44d7370aa28a58c54a51b92ccd2  quota-log-4096-7.4.img
+0efc64642e09e52ecb397d9b0a7b86f033bd61084a52e04bc3daf44178c6d73b  quota-16384-7.4.img
+d2b5e2ea141fa9e935f5f17e20b94488ed561185e50065802e3433b0ca62bf6f  quota-log-16384-7.4.img
+
+Reproduction
+
+As in sizes-7.4.txt, with native/tests/make_quota_fixture.py, but add the
+features quota and project_quota. mkfs.f2fs 1.17.0 needs -R 0:0 unless root
+runs it. Otherwise it writes the quotas of another owner to the place of root,
+and Linux cannot create any file. fsck.f2fs -f does not notice that.
+
+The kernels need CONFIG_QUOTA and CONFIG_QFMT_V2. The arm64 kernel of the other
+images did not have the second one. It was built again for these.
+UUIDs and timestamps vary.

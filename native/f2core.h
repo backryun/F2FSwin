@@ -115,6 +115,8 @@ typedef struct {
     uint32_t node_segment[3], run_count, replacements;
 } F2_RECOVERY;
 
+#define QUOTA_KINDS 3u
+
 typedef struct F2_VOLUME F2_VOLUME;
 
 /* Changes that no checkpoint has yet, from the write engine. node returns
@@ -142,6 +144,7 @@ struct F2_VOLUME {
     uint8_t uuid[16];
     /* Parser-private fields. All backing storage belongs to the caller. */
     uint32_t cp, nat, sit, ssa, nat_bytes, sit_bytes, main_blk, seed, payload;
+    uint32_t quota_ino[QUOTA_KINDS]; /* Hidden files that count for users, groups and projects. */
     uint32_t nat_bitmap_start, sit_bitmap_start, sit_journal_count;
     uint32_t summary_start;
     struct { uint32_t segment, first_entry, entry_count; } current_data[3];

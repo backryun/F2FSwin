@@ -14,10 +14,10 @@
 | S02 | 00002 | BLKZONED | 존 순차 쓰기 제약과 용량 차이 | 볼륨 거부. 장치 및 zone 기하 검증 필요 |
 | S03 | 00004 | ATOMIC_WRITE | 파일 단위 원자 갱신 | 볼륨 허용. 확정된 데이터만 읽고 트랜잭션 생성은 제외 |
 | S04 | 00008 | EXTRA_ATTR | inode 주소 영역 앞부분에 추가 필드 | 처리. 4바이트 단위 오프셋을 modern과 journal에서 검증 |
-| S05 | 00010 | PRJQUOTA | 파일별 프로젝트 ID와 할당량 | 허용. ID 및 한도는 Windows로 변환하지 않음 |
+| S05 | 00010 | PRJQUOTA | 파일별 프로젝트 ID와 할당량 | 허용. ID 및 한도는 Windows로 변환하지 않음. 쓸 때는 프로젝트별 사용량도 [기록](../../native/README.md#quotas)한다 |
 | S06 | 00020 | INODE_CHKSUM | UUID, inode 번호 및 세대를 포함한 inode CRC | 처리. 정상 및 CRC 변조 검증 |
 | S07 | 00040 | FLEXIBLE_INLINE_XATTR | inode별 인라인 xattr 공간 | 처리. 파일 데이터의 경계를 계산하고 인라인·외부 노드의 확장 속성 이름과 값을 읽는다. [Windows EA](../../native/README.md#extended-attributes)로는 `user.*`만 조회 가능 |
-| S08 | 00080 | QUOTA_INO | 할당량을 숨은 inode에 저장 | 허용. 할당량 파일 관리 제외 |
+| S08 | 00080 | QUOTA_INO | 할당량을 숨은 inode에 저장 | 처리. 쓸 때 사용자·그룹·프로젝트별 [사용량을 갱신](../../native/README.md#quotas)한다. 한도는 적용하지 않음 |
 | S09 | 00100 | INODE_CRTIME | 생성 시각 확장 | 처리. 생성 시각이 없으면 메타데이터 변경 시각으로 대체. [파일 시각](../../native/README.md#timestamps)은 100 ns 단위로 반환 |
 | S10 | 00200 | LOST_FOUND | 복구용 디렉터리 | 허용. 기존 항목 열거만 가능. 고아 파일 복구 제외 |
 | S11 | 00400 | VERITY | 파일 끝 너머의 Merkle 트리 및 검증 설명자 | 암호화하지 않은 일반 파일의 [서명 없는 v1 형식](../../native/README.md#fs-verity)을 검증한다. [압축 파일](../../tests/fixtures/combined-7.3.8.txt)은 압축을 푼 뒤 검증한다. SHA-256·SHA-512, 선택적 salt, 1 KiB부터 파일시스템 블록 크기까지 2의 거듭제곱 단위의 검증 블록 지원. 루트 해시의 발행자 인증은 미지원 |
@@ -47,7 +47,7 @@ S04·S06·S07·S09·S12 조합은 테스트 이미지의 0x968이다. 모르는 
 | 0100 | TRIMMED | 미사용 공간 정리 완료. 읽기에 영향 없음 |
 | 0200 | NOCRC_RECOVERY | 체크포인트 자체 CRC는 검사한다. 이 모드의 비정상 종료 및 로그 재생은 미지원 |
 | 0400 | LARGE_NAT_BITMAP | CRC는 바이트 192, NAT는 196부터 시작하며 SIT가 뒤따른다. [Linux 7.3.8 표본](../../tests/fixtures/nat-7.3.8.txt)에서 128 MiB 단일 블록과 320 GiB 추가 블록을 검사했다. [Windows 게스트](../../native/tests/HyperV.md)에서 경계 양쪽의 파일을 읽었다. |
-| 0800 | QUOTA_NEED_FSCK | 할당량 검사 필요. 보수적으로 거부 |
+| 0800 | QUOTA_NEED_FSCK | 할당량 검사 필요. 파일에는 영향이 없어 허용한다. 쓸 때는 할당량을 바꾸지 않고 [이 표시를 유지](../../native/README.md#quotas) |
 | 1000 | DISABLED | 체크포인트 비활성. 거부 |
 | 2000 | DISABLED_QUICK | 빠른 비활성화 상태. 거부 |
 | 4000 | RESIZEFS | 크기 조정 중. 거부 |

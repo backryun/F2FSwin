@@ -742,7 +742,7 @@ static NTSTATUS WriteMapped(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION s
     uint64_t missing, pages = length / v->Fs.block_size + 2;
     switch (f2_missing_blocks(v->Writer, f->Node.ino, max(f->Node.size, offset + length), &missing)) {
     case F2_OK: status = Reserve(v, f, min(missing, promised + pages + pages / 512 + 4)); break;
-    case F2_UNSUPPORTED: break; /* The engine says why, or writes holes of a volume with quotas. */
+    case F2_UNSUPPORTED: break; /* The engine says why. */
     default: status = STATUS_IO_DEVICE_ERROR;
     }
     if (NT_SUCCESS(status) && offset + length > f->Node.size) status = SetSize(v, f, file, offset + length);

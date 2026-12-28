@@ -39,7 +39,7 @@ CLEAN = [
     "sample", "modern", "journal", "zero-slots", "linux-7.3.8", "lookup-7.3.8", "names-7.3.8",
     "casefold-7.3.8", "links-7.3.8", "xattr-7.3.8", "verity-7.3.8", "lz4-7.3.8", "lzo-7.3.8",
     "plain-ssa", "packed-ssa", "combined-7.3.8", "combined4k-7.4", "wide-7.3.8", "wide-7.4",
-    "sector-4096-512", "sector-16384-4096", "sizes-4096-7.4", "sizes-16384-7.4",
+    "sector-4096-512", "sector-16384-4096", "sizes-4096-7.4", "sizes-16384-7.4", "quota-4096-7.4", "quota-16384-7.4",
 ]
 # sload.f2fs left few free segments here and every log in slack reuse mode.
 SMALL = ["plain-ssa", "packed-ssa"]
@@ -49,7 +49,7 @@ RESET = [
     "synced recovery-7.3.8", "synced fsync-4096-7.3.8",
     "reuse-4096-7.4", "reuse-16384-7.4", "noic-16384-7.3.8", "ea-16384-7.4", "fsync-16384-7.3.8",
     "orphans-4096-7.3.8", "orphans-16384-7.3.8", "ea-4096-7.3.8", "ea-16384-7.3.8", "claims-4096-7.3.8", "claims-16384-7.3.8", "fold-4096-7.3.8",
-    "fold-16384-7.3.8", "dirs-4096-7.3.8", "dirs-16384-7.3.8",
+    "fold-16384-7.3.8", "dirs-4096-7.3.8", "dirs-16384-7.3.8", "quota-log-4096-7.4", "quota-log-16384-7.4",
 ]
 REFUSED = [
     "readonly-7.3.8", "readonly16-7.3.8", "replay-7.3.8", "recovery-7.3.8", "remount-7.3.8",
@@ -170,6 +170,7 @@ class Disk(Image):
         super().__init__(data, batch=True)
         self.modified = dict(modified)
         self.mixed = mixed  # Whether segments of one kind of node may hold another.
+        self.lost = False  # Whether the checkpoint must say that the quotas are wrong.
         self.log = []
         self.fail_after = None  # Reads, writes and flushes until the first error.
         self.live = set()
@@ -188,7 +189,7 @@ class Disk(Image):
         return IO if self.failing() else super().read_block(context, index, dest)
 
     def read_blocks(self, context, index, count, dest):
-        if self.failing():
+        if self.failing() or not self.failed.isdisjoint(range(index, index + count)):
             return IO
         assert 2 <= count <= 256
         c.memmove(dest, self.bytes_at(index * BLOCK_SIZE, count * BLOCK_SIZE), count * BLOCK_SIZE)
@@ -432,7 +433,9 @@ class Usage:
         self.units, self.pointers = self.size // BLOCK_SIZE, (self.size - 24) // 4
         self.pack, self.head = pack, head = newest_pack(disk, version)
         assert word(1664) == 0 and not u32(head, 132) & 0x400, "fixture with another bitmap layout"
-        assert u32(head, 132) == 0x41, "a commit leaves a clean checkpoint"
+        assert u32(head, 132) == (0x841 if disk.lost else 0x41), ("flags", hex(u32(head, 132)))
+        self.quota_files = [word(2745 + 4 * i) if self.features & 0x80 else 0 for i in range(3)]
+        self.quota_pages, self.quota_places = {ino: {} for ino in self.quota_files if ino}, {}
         self.current = {u32(head, base + 4 * i): 3 * node + i for node, base in enumerate((84, 36)) for i in range(3)}
         assert len(self.current) == 6
         self.summaries = {}
@@ -453,6 +456,7 @@ class Usage:
         self.valid = struct.unpack_from("<Q", head, 16)[0]
         total = len(self.nat) + self.data_blocks + self.reserved + self.marks
         assert total == self.valid, (total, self.valid)
+        self.quotas = [self.read_quotas(kind, ino) if ino else {} for kind, ino in enumerate(self.quota_files)]
         live = {at * self.units + i for at in self.live for i in range(self.units)}
         disk.live = live | set(range(pack * self.units, (pack + u32(head, 136)) * self.units))
 
@@ -563,6 +567,8 @@ class Usage:
                 assert at - start == page + slot - first, ("largest mapping", ino, page + slot, at, self.hint)
             self.unused.remove(at)
             self.data[ino] += 1
+            if ino in self.quota_pages:
+                self.quota_pages[ino][page + slot] = at
             if not self.cold:
                 self.read_folder(ino, page + slot, self.read_block(at))
             segment, bit = divmod(at - self.main, BLOCKS_PER_SEGMENT)
@@ -583,7 +589,8 @@ class Usage:
         raw = self.node(ino, ino, 0)
         place, blocks = Geometry(raw, self.features), 1
         self.place, self.saved = place, 0
-        self.data[ino], self.cold = 0, raw[self.size - 16] & 1
+        # The quota files of mkfs.f2fs and fsck.f2fs are not marked as files.
+        self.data[ino], self.cold = 0, raw[self.size - 16] & 1 or ino in self.quota_pages
         self.hint = struct.unpack_from("<III", raw, 348)
         assert self.cold == (raw[1] & 0xF0 != 0x40), ("inode in the wrong log", ino)
         self.inodes[ino] = raw
@@ -648,6 +655,9 @@ class Usage:
         kinds = {0x1: 5, 0x2: 3, 0x4: 2, 0x6: 4, 0x8: 1, 0xA: 7, 0xC: 6}
         for ino, raw in self.inodes.items():
             links, places = u32(raw, 12), self.names.pop(ino, [])
+            if ino in self.quota_pages:
+                assert links == 1 and not places, ("a hidden file", ino)
+                continue
             for parent, name in places:
                 assert self.folders[parent][name][1] == kinds[raw[1] >> 4], ("type", ino, name)
             assert places or ino == 3, ("no name, and no list of orphans", ino)
@@ -666,6 +676,41 @@ class Usage:
                 assert raw[2] & 2 or raw[92:92 + u32(raw, 88)] == name, ("own name", ino, name)
         assert not self.names, ("names without an inode", list(self.names.items())[:3])
 
+    def read_quotas(self, kind, ino):
+        """All entries by number, with their eight values: a hard and a soft
+        limit and the number of inodes, the same for space, and two times."""
+        length = struct.unpack_from("<Q", self.inodes[ino], 16)[0]
+        raw = b"".join(self.read_block(self.quota_pages[ino][page]) if page in self.quota_pages[ino] else bytes(self.size)
+                       for page in range(-(-length // self.size)))[:length]
+        magic, version, _, _, _, blocks = struct.unpack_from("<6I", raw)
+        entries, below, at = {}, [(1, 0, 0)], lambda place: self.quota_pages[ino][place // self.size] * self.size + place % self.size
+        if self.disk.lost:  # Nobody knows what is in it.
+            return entries
+        assert (magic, version) == ((0xD9C01F11, 0xD9C01927, 0xD9C03F14)[kind], 1) and blocks * 1024 == length
+        while below:
+            block, level, prefix = below.pop()
+            assert 0 < block < blocks, ("quota block", kind, block)
+            if level < 4:
+                below += [(child, level + 1, prefix << 8 | i)
+                          for i, child in enumerate(struct.unpack_from("<256I", raw, block * 1024)) if child]
+                continue
+            places = [block * 1024 + 16 + 72 * i for i in range(14)]
+            place = [p for p in places if any(raw[p:p + 72]) and u32(raw, p) == prefix]
+            assert len(place) == 1, ("quota entry", kind, prefix)
+            entries[prefix] = list(struct.unpack_from("<8Q", raw, place[0] + 8))
+            self.quota_places[kind, prefix] = at(place[0])
+        inodes, space = Counter(), Counter()
+        for number, inode in self.inodes.items():
+            if number not in self.quota_pages:
+                project = u32(inode, 364) if inode[3] & 0x20 and struct.unpack_from("<H", inode, 360)[0] >= 8 else 0
+                owner = (u32(inode, 4), u32(inode, 8), project)[kind]
+                inodes[owner] += 1
+                space[owner] += (struct.unpack_from("<Q", inode, 24)[0] - 1) * self.size
+        used = {number: (inodes[number], space[number]) for number in inodes}
+        stored = {number: (values[2], values[5]) for number, values in entries.items()}
+        assert used.items() <= stored.items(), ("quotas", kind, used.items() - stored.items())
+        assert not any(any(stored[number]) for number in stored.keys() - used.keys()), ("quotas of nobody", kind)
+        return entries
 
     def room(self, log):
         """What a log can still take without another segment."""
@@ -1042,12 +1087,14 @@ class Tree(Model):
         self.creation_times = bool(volume.volume_info()[0][1] & 0x100)
         self.info, self.loose, self.digests = {}, {}, {}
         self.folders, self.targets, self.attributes = {3: {}}, {}, {}
-        paths = {b"": 3}
+        self.projects, paths = {}, {b"": 3}
         for path, (fields, data) in sorted(self.tree.items(), key=lambda item: item[0].count(b"/")):
             info = dict(zip(FIELD_NAMES, fields))
             ino = info["ino"]
             self.info[ino], self.digests[ino] = info, data
             self.loose[ino] = set()
+            raw = volume.image.bytes_at(volume.inode(ino).block * (1 << u32(volume.image.data, 1040)), 384)
+            self.projects[ino] = (u32(raw, 364), bool(u32(raw, 80) & 0x20000000)) if raw[3] & 0x20 else (0, False)
             if path == b"/":
                 continue
             parent, _, name = path.rpartition(b"/")
@@ -1061,6 +1108,11 @@ class Tree(Model):
         if not self.info[parent]["casefold"]:
             return name if name in self.folders[parent] else None
         return next((n for n in self.folders[parent] if fold(n) == fold(name)), None)
+
+    def foreign(self, folder, ino):
+        """Some folders only take what belongs to their project."""
+        project, only = self.projects[folder]
+        return only and self.projects[ino][0] != project
 
     def touch(self, ino, now, fields=("mtime", "ctime")):
         for field in fields:
@@ -1089,6 +1141,8 @@ class Tree(Model):
                               xattr_words=50, atime=now * 10_000_000 + 7, birth=now * 10_000_000 + 7,
                               casefold=above["casefold"] if folder else 0, unsupported=0, verity=0, cluster_pages=0)
         self.loose[ino], self.attributes[ino] = {"xattr_nid"}, entries
+        project, passed_on = self.projects[parent]
+        self.projects[ino] = (project, folder) if passed_on else (0, False)
         self.touch(ino, now)
         self.touch(parent, now)
         self.folders[parent][name] = ino
@@ -1105,7 +1159,7 @@ class Tree(Model):
         if self.names(ino):
             self.touch(ino, now, ("ctime",))
             return
-        for known in (self.info, self.folders, self.files, self.targets, self.attributes):
+        for known in (self.info, self.folders, self.files, self.targets, self.attributes, self.projects):
             known.pop(ino, None)
 
     def remove(self, parent, name, now=NOW):
@@ -1126,7 +1180,7 @@ class Tree(Model):
 
     def link(self, ino, parent, name, now=NOW):
         """Returns the expected status and changes the tree if it is OK."""
-        if ino in self.folders:
+        if ino in self.folders or self.foreign(parent, ino):
             return UNSUPPORTED
         if self.lookup(parent, name) is not None:
             return EXISTS
@@ -1152,7 +1206,7 @@ class Tree(Model):
         if old is None:
             return END
         ino, there = self.folders[parent][old], self.lookup(new_parent, new_name)
-        if ino in self.folders and self.below(new_parent, ino):
+        if ino in self.folders and self.below(new_parent, ino) or self.foreign(new_parent, ino):
             return UNSUPPORTED
         taken = self.folders[new_parent].get(there)
         if there is not None and taken == ino and (parent, old) != (new_parent, there) or \
@@ -1547,7 +1601,9 @@ def test_remove_all(dll, name):
                     model.remove(parent, text)
             usage = commit(dll, disk, writer)
             check_disk(dll, disk, model)
-        assert set(model.info) == {3} and usage.valid == usage.blocks[3] and len(usage.nat) == 1
+        left = {3, *usage.quota_pages}
+        assert set(model.info) == {3} and usage.blocks.keys() == left and usage.valid == sum(usage.blocks.values())
+        assert usage.quota_pages or len(usage.nat) == 1
 
 
 def inode_field(disk, volume, ino, at, form="<I"):
@@ -1732,11 +1788,6 @@ def test_name_rules(dll, name):
     with writing(dll, disk) as (volume, writer):
         remove(dll, writer, 3, b"device")
         assert commit(dll, disk, writer).valid == clean.valid
-    disk = Disk(data)
-    rewrite_super(disk, 2180, u32(data, 1024 + 2180) | 0x80, size)  # Quota files.
-    with writing(dll, disk) as (volume, writer):
-        for action in actions:
-            action(writer, UNSUPPORTED)
 
 
 def test_links(dll, name):
@@ -2051,48 +2102,35 @@ def test_node_numbers(dll, name):
 
 
 def test_limits(dll, name):
-    """Stop at the user's share of the blocks, and do not touch quotas."""
+    """Stop at the user's share of the blocks."""
     data = load(name)
     size = 1 << u32(data, 1040)
     with opened(dll, Disk(data)) as volume:
         node = largest(Model(volume))
-    if size == BLOCK_SIZE:
-        for spare in range(4):
-            disk = Disk(data)
-            address, head = checkpoint(data)
-            struct.pack_into("<Q", head, 8, struct.unpack_from("<Q", head, 16)[0] + spare)
-            rewrite_checkpoint(disk, address, head)
-            with writing(dll, disk) as (volume, writer):
-                model = Model(volume)
-                far = edges(disk, node)[-1]
-                # Three nodes and the data itself need four blocks.
-                write(dll, writer, node.ino, far, b"x", FULL)
-                create(dll, writer, 3, b"new", expected=FULL)
-                write(dll, writer, node.ino, 0, b"y")
-                model.write(node.ino, 0, b"y")
-                end = -(-node.size // size) * size
-                for i in range(spare):
-                    write(dll, writer, node.ino, end + i * size, b"z")
-                    model.write(node.ino, end + i * size, b"z")
-                write(dll, writer, node.ino, end + spare * size, b"z", FULL)
-                resize(dll, writer, node.ino, 0)
-                model.resize(node.ino, 0)
-                write(dll, writer, node.ino, far, b"x")
-                model.write(node.ino, far, b"x")
-                commit(dll, disk, writer)
-                check_disk(dll, disk, model)
-
-    disk = Disk(data)
-    rewrite_super(disk, 2180, u32(data, 1024 + 2180) | 0x80, size)
-    with writing(dll, disk) as (volume, writer):
-        model = Model(volume)
-        write(dll, writer, node.ino, 0, b"no new block")
-        model.write(node.ino, 0, b"no new block")
-        for change in ((write, -(-node.size // size) * size, b"x"), (write, node.size + 1, b"x"),
-                       (resize, 0), (resize, node.size + 1)):
-            change[0](dll, writer, node.ino, *change[1:], UNSUPPORTED)
-        commit(dll, disk, writer)
-        check_disk(dll, disk, model)
+    for spare in range(4):
+        disk = Disk(data)
+        address, head = checkpoint(data)
+        struct.pack_into("<Q", head, 8, struct.unpack_from("<Q", head, 16)[0] + spare)
+        rewrite_checkpoint(disk, address, head)
+        with writing(dll, disk) as (volume, writer):
+            model = Model(volume)
+            far = edges(disk, node)[-1]
+            # Three nodes and the data itself need four blocks.
+            write(dll, writer, node.ino, far, b"x", FULL)
+            create(dll, writer, 3, b"new", expected=FULL)
+            write(dll, writer, node.ino, 0, b"y")
+            model.write(node.ino, 0, b"y")
+            end = -(-node.size // size) * size
+            for i in range(spare):
+                write(dll, writer, node.ino, end + i * size, b"z")
+                model.write(node.ino, end + i * size, b"z")
+            write(dll, writer, node.ino, end + spare * size, b"z", FULL)
+            resize(dll, writer, node.ino, 0)
+            model.resize(node.ino, 0)
+            write(dll, writer, node.ino, far, b"x")
+            model.write(node.ino, far, b"x")
+            commit(dll, disk, writer)
+            check_disk(dll, disk, model)
 
 
 def test_inline_full(dll, name):
@@ -2189,6 +2227,15 @@ def test_slack(dll, name):
         assert most > 1000 and usage.slack(True) > 100, (most, share)
         ino = create(dll, writer, 3, b"filler", now=NOW + 90)
         model.create(3, b"filler", ino, 0o100644, NOW + 90)
+        # This commit changes the quotas of all these files, and those of four
+        # more could follow.
+        owners = {(kind, owner) for i in (3, *model.files) for kind, owner in enumerate(
+            (model.info[i]["uid"], model.info[i]["gid"], model.projects[i][0]))}
+        if usage.quota_pages:
+            for i in sorted(model.files):
+                resize(dll, writer, i, model.files[i][1].size, now=NOW + 90)
+                model.resize(i, model.files[i][1].size, NOW + 90)
+            most -= 12 + len({usage.quota_places[key] // usage.size for key in owners})
         block, done = rng.randbytes(usage.size), c.c_uint32()
         for i in range(most + 1):
             data = struct.pack("<I", i) + block[4:]
@@ -3192,6 +3239,128 @@ def test_refused_files(dll, name):
         assert volume.inode(node.ino).size == node.size
 
 
+def test_quotas(dll, name):
+    """Limits and times, and entries that are not as expected."""
+    base = Disk(load(name))
+    with writing(dll, base) as (volume, writer):
+        model = Tree(volume)
+        usage = commit(dll, base, writer)
+    base, size = base.flat(), usage.size
+    alice, inodes, space = model.folders[3][b"alice"], *(usage.quotas[0][1000][i] for i in (2, 5))
+    plain, inline = (model.folders[alice][text] for text in (b"plain.bin", b"inline.txt"))
+
+    def edit(kind, number, values):
+        data = bytearray(base.data)
+        for i, value in values.items():
+            struct.pack_into("<Q", data, usage.quota_places[kind, number] + 8 + 8 * i, value)
+        return Disk(bytes(data))
+
+    # Nobody stops at a limit here, like root on Linux. The time above a soft
+    # limit is Linux's business until it is over.
+    soft = (space - 2 * size) // 1024
+    disk = edit(0, 1000, {0: 1, 1: inodes - 1, 3: 1, 4: soft, 6: 111, 7: 222})
+    with writing(dll, disk) as (volume, writer):
+        entry = lambda: commit(dll, disk, writer).quotas[0][1000]
+        write(dll, writer, plain, space, b"x")
+        create(dll, writer, alice, b"one more")
+        assert entry() == [1, inodes - 1, inodes + 1, 1, soft, space + size, 111, 222]
+        resize(dll, writer, plain, soft * 1024 + 1)
+        remove(dll, writer, alice, b"one more")
+        assert entry() == [1, inodes - 1, inodes, 1, soft, space - size, 111, 222]
+        resize(dll, writer, plain, soft * 1024)
+        remove(dll, writer, alice, b"inline.txt")
+        assert entry() == [1, inodes - 1, inodes - 1, 1, soft, space - 2 * size, 0, 0]
+
+    # Nothing belongs to user 0 any more. An entry of zeros would be a free one.
+    with opened(dll, base.copy()) as volume:
+        root = volume.inode(3)
+    disk, (_, _, count, _, _, used, _, _) = edit(0, 1000, {2: inodes + 1, 5: space + size}), usage.quotas[0][0]
+    struct.pack_into("<Q", data := bytearray(disk.data), usage.quota_places[0, 0] + 24, count - 1)
+    struct.pack_into("<Q", data, usage.quota_places[0, 0] + 48, used - size)
+    rewrite_inode(disk := Disk(bytes(data)), root, lambda raw: struct.pack_into("<I", raw, 4, 1000), size)
+    with writing(dll, disk) as (volume, writer):
+        names = Tree(volume)
+        commit(dll, disk, writer)
+        while any(info["uid"] == 0 for info in names.info.values()):
+            for parent, text in [(p, t) for p, folder in names.folders.items() for t in folder]:
+                if names.removable(names.folders[parent][text]) == OK:
+                    remove(dll, writer, parent, text)
+                    names.remove(parent, text)
+        assert commit(dll, disk, writer).quotas[0][0] == [0] * 7 + [1]
+        create(dll, writer, 3, b"back", uid=0, gid=0)
+        assert commit(dll, disk, writer).quotas[0][0][:6] == [0, 0, 1, 0, 0, 0]
+
+    # The free places in a block of entries look like number 0 at first.
+    data, at = bytearray(base.data), usage.quota_places[2, 0]
+    assert not any(data[at + 360:at + 432])
+    data[at:at + 432] = bytes(72) + data[at + 72:at + 360] + data[at:at + 72]
+    disk = Disk(bytes(data))
+    with writing(dll, disk) as (volume, writer):
+        create(dll, writer, alice, b"one more")
+        commit(dll, disk, writer)
+
+    # Without an entry, or with a wrong one, the checkpoint asks for fsck. The
+    # files are not affected, and nobody looks at the quotas from then on.
+    def patch(at, value):
+        return Disk(base.data[:at] + struct.pack("<I", value) + base.data[at + 4:])
+
+    def pointer(value):
+        rewrite_super(disk := Disk(base.data), 2745, value, size)
+        return disk
+
+    first = usage.quota_pages[usage.quota_files[0]][0] * size
+    flagged = change_checkpoint(base, lambda head, _: struct.pack_into("<I", head, 132, u32(head, 132) | 0x800))
+    wrong = {
+        "new owner": Disk(base.data), "flag": Disk(flagged), "magic": patch(first, 1), "version": patch(first + 4, 0),
+        "other entry": patch(usage.quota_places[0, 1000], 1001),
+        "no space": edit(0, 1000, {5: size}), "too many inodes": edit(0, 1000, {2: (1 << 64) - 1}),
+        "far away": patch(first + 1024, 1 << 30), "no branch": patch(first + 1024, 0), "loop": patch(first + 1024, 1),
+        **{f"file {ino}": pointer(ino) for ino in (3, inline, plain, 1 << 31, 1000)},
+    }
+    units = size // BLOCK_SIZE
+    page, inode = (at * units for at in (usage.quota_pages[usage.quota_files[0]][0], usage.nat[usage.quota_files[0]][2]))
+    for what, first in (("unreadable", page), ("unreadable inode", inode)):
+        wrong[what] = Disk(base.data)
+        wrong[what].failed |= set(range(first, first + units))
+    for what, disk in wrong.items():
+        with opened(dll, disk) as volume:
+            files = Tree(volume)
+        disk.lost = True
+        for turn in range(2):
+            with writing(dll, disk) as (volume, writer):
+                ino = create(dll, writer, 3, b"new %d" % turn, uid=4242 if what == "new owner" else 1000)
+                files.create(3, b"new %d" % turn, ino, 0o100644, NOW, uid=4242 if what == "new owner" else 1000)
+                for target, at in ((ino, 5000), (inline, 9000)):
+                    write(dll, writer, target, at, b"data" * 1000)
+                    files.write(target, at, b"data" * 1000)
+                resize(dll, writer, plain, 5000)
+                files.resize(plain, 5000)
+                if turn:
+                    remove(dll, writer, 3, b"new 0")
+                    files.remove(3, b"new 0")
+                assert dll.f2_commit(writer) == OK
+                files.check(volume)
+            assert u32(newest_pack(disk)[1], 132) == 0x841, what
+            if not what.startswith("file"):
+                check_disk(dll, disk, files)
+    return len(wrong)
+
+
+def test_quota_redo(dll, name):
+    """A file of a user who had nothing at the last checkpoint."""
+    base = load(name)
+    size = 1 << u32(base, 1040)
+    log = [(at, ino) for at, nid, ino, _ in records(base, size) if nid == ino]
+    last = {ino: at for at, ino in log}[log[0][1]]
+    disk = Disk(base, mixed=True)
+    rewrite_inode(disk, Node(block=last), lambda raw: struct.pack_into("<I", raw, 4, 4242), size)
+    disk.lost = True
+    with writing(dll, disk, redo=NOW) as (volume, _):
+        assert volume.inode(log[0][1]).uid == 4242
+        before = saved(volume)
+    check_redo(dll, disk, before)
+
+
 def test_wrong_owner(dll, name):
     """Two files that share a block: neither may give it back."""
     disk = Disk(load(name))
@@ -3420,15 +3589,15 @@ def run(path, test, name):
 def main():
     large = ["sample", "sector-4096-512", "sector-16384-4096", "plain-ssa", "packed-ssa"]
     sealed = ["sector-4096-512", "sector-16384-4096"]  # Inodes with checksums.
-    sizes = ["sizes-4096-7.4", "sizes-16384-7.4"]
-    used = ["worn linux-7.3.8", "worn casefold-7.3.8", "worn combined-7.3.8", *(f"worn {name}" for name in sizes)]
+    sizes, quotas = ["sizes-4096-7.4", "sizes-16384-7.4"], ["quota-4096-7.4", "quota-16384-7.4"]
+    used = ["worn linux-7.3.8", "worn casefold-7.3.8", "worn combined-7.3.8", *(f"worn {name}" for name in sizes + quotas)]
     groups = [
         ("test_empty_commit", CLEAN, "new checkpoints keep every file"),
         ("test_refused", REFUSED, "volumes without SSA or with a pending replay are refused"),
         ("test_redo", RESET, "what Linux saved before a reset becomes a clean checkpoint"),
-        ("test_redo_cut", RESET[:9], "a power cut while that happens changes nothing"),
-        ("test_redo_refused", ["recovery-7.3.8", "reuse-4096-7.4", "reuse-16384-7.4"], "a log that does not add up is refused"),
-        ("test_redo_errors", [*RESET[:5], "reuse-4096-7.4"], "neither does a failed read, write or flush"),
+        ("test_redo_cut", [*RESET[:9], "quota-log-4096-7.4"], "a power cut while that happens changes nothing"),
+        ("test_redo_refused", ["recovery-7.3.8", "reuse-4096-7.4", "reuse-16384-7.4", "quota-log-4096-7.4"], "a log that does not add up is refused"),
+        ("test_redo_errors", [*RESET[:5], "reuse-4096-7.4", "quota-log-4096-7.4"], "neither does a failed read, write or flush"),
         ("test_changes", CLEAN + used, "random writes and sizes match the model after each commit"),
         ("test_names", [n for n in CLEAN if n != "lookup-7.3.8"] + used,
          "names are created, moved and removed like in the model"),
@@ -3448,8 +3617,9 @@ def main():
         ("test_inline", ["linux-7.3.8", "modern", *sizes], "contents leave the inode when they no longer fit"),
         ("test_past_end", sizes, "old data past the end reads as zero after growing"),
         ("test_node_numbers", [*sizes, "sector-4096-512"], "node numbers are taken, freed and taken again"),
-        ("test_limits", ["sizes-4096-7.4", "sample", "sector-16384-4096"],
-         "the user's blocks run out and quota volumes keep their usage"),
+        ("test_limits", ["sizes-4096-7.4", "sample"], "the user's blocks run out"),
+        ("test_quotas", quotas, "users, groups and projects are counted, or the checkpoint says that they are not"),
+        ("test_quota_redo", ["quota-log-4096-7.4", "quota-log-16384-7.4"], "a recovered file of a new user makes no trouble"),
         ("test_slack", used, "a volume without free segments takes changes between the blocks in use"),
         ("test_slack_for_names", ["worn linux-7.3.8", "worn sizes-4096-7.4", "worn sizes-16384-7.4"],
          "new names stop before the logs of a commit run out of blocks"),
@@ -3470,18 +3640,18 @@ def main():
         ("test_cleaning_without_room", used, "cleaning leaves room for the nodes that move along"),
         ("test_cleaning_when_full", used, "a worn volume takes as much as it promises"),
         ("test_promise", [*sizes, "sector-4096-512", *used], "blocks that a mapping was promised are there later"),
-        ("test_not_movable", [n for n in used if "4096" in n or "linux" in n],
+        ("test_not_movable", ["worn linux-7.3.8", "worn sizes-4096-7.4"],
          "cleaning leaves pinned files and damaged segments alone"),
         ("test_inline_full", ["worn sizes-4096-7.4", "worn combined-7.3.8"],
          "contents stay in the inode if there is no room for a block"),
-        ("test_segments", [*large, *sizes], "a volume fills up to the user's share, can still change and empties again"),
+        ("test_segments", [*large, *sizes, *quotas], "a volume fills up to the user's share, can still change and empties again"),
         ("test_full_log", large + used, "a commit can end on the last block of a segment"),
         ("test_refused_files", sealed, "protected files and sizes out of range are refused"),
         ("test_wrong_owner", ["sample"], "a block of another owner is not replaced or freed"),
         ("test_wrong_summary", ["worn sizes-4096-7.4", "worn sizes-16384-7.4"],
          "a segment with a wrong summary is not used"),
-        ("test_power_cut", [*large, *sizes, *used[2:], "plus lz4-7.3.8", "plus lzo-7.3.8"], "a power cut leaves the old or the new checkpoint"),
-        ("test_io_errors", [*large, *sizes, *used[2:], "plus lz4-7.3.8", "plus lzo-7.3.8"], "each failed read, write or flush leaves the old checkpoint"),
+        ("test_power_cut", [*large, *sizes, *quotas, *used[2:], "plus lz4-7.3.8", "plus lzo-7.3.8"], "a power cut leaves the old or the new checkpoint"),
+        ("test_io_errors", [*large, *sizes, *quotas, *used[2:], "plus lz4-7.3.8", "plus lzo-7.3.8"], "each failed read, write or flush leaves the old checkpoint"),
     ]
     with ProcessPoolExecutor(6) as pool:
         jobs = [(test, name, pool.submit(run, sys.argv[1], test, name)) for test, names, _ in groups for name in names]

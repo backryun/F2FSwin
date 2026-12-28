@@ -35,8 +35,9 @@
 #define CP_NOCRC_RECOVERY 0x0200u
 #define CP_NAT_BITS 0x0080u
 #define CP_UNKNOWN 0xffff8000u
-#define CP_INVALID (0x0008u | 0x0010u | 0x0800u | 0x1000u | 0x2000u | 0x4000u | CP_UNKNOWN)
+#define CP_INVALID (0x0008u | 0x0010u | 0x1000u | 0x2000u | 0x4000u | CP_UNKNOWN)
 #define CP_LARGE_NAT_BITMAP 0x0400u
+#define CP_QUOTA_LOST 0x0800u /* fsck.f2fs has to count again. Files are not affected. */
 #define DATA_SUMMARIES 3u
 #define NODE_SUMMARIES 3u
 #define ALLOC_LFS 0u
@@ -82,6 +83,7 @@
 #define FEATURE_EXTRA_ATTR 0x0008u
 #define FEATURE_INODE_CHECKSUM 0x0020u
 #define FEATURE_INODE_CRTIME 0x0100u
+#define FEATURE_QUOTA 0x0080u
 #define FEATURE_EXTRA_DEPENDENTS (0x0010u | 0x0020u | 0x0040u | 0x0100u | 0x2000u)
 #define FEATURE_FLEX_XATTR 0x0040u
 #define FEATURE_SUPER_CHECKSUM 0x0800u
@@ -558,6 +560,7 @@ static int parse_super(F2_VOLUME *v, const uint8_t *s, uint32_t copy_offset)
     v->sit_bytes = sit_segments * (BLOCKS_PER_SEGMENT / 16u);
     v->main_blk = main_block;
     v->main_end = end;
+    for (unsigned i = 0; i < QUOTA_KINDS; ++i) v->quota_ino[i] = features & FEATURE_QUOTA ? le32(s + 2745 + 4 * i) : 0;
     v->payload = payload;
     v->features = features;
     v->encoding_flags = (features & FEATURE_CASEFOLD) ? le16(s + 2760) : 0;
