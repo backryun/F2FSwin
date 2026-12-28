@@ -27,22 +27,51 @@ NTSTATUS F2Status(F2_VCB *v, int code)
     return ReadStatus(&v->Io, code);
 }
 
-/* Questions about the disk also work while it waits for verification. */
+static IO_COMPLETION_ROUTINE BlockComplete;
+_Use_decl_annotations_
+static NTSTATUS BlockComplete(PDEVICE_OBJECT device, PIRP irp, PVOID context)
+{
+    UNREFERENCED_PARAMETER(device);
+    UNREFERENCED_PARAMETER(irp);
+    NT_ASSERT(context != NULL);
+    if (context) KeSetEvent((PKEVENT)context, IO_NO_INCREMENT, FALSE);
+    return STATUS_MORE_PROCESSING_REQUIRED;
+}
+
+/* Questions about the disk also work while it waits for verification. That can
+ * happen in a thread of Windows that reads ahead or writes pages, where nothing
+ * may depend on an APC. An IRP of the I/O manager would end with one, long
+ * after its event and status block are gone. */
 static NTSTATUS ControlDevice(PDEVICE_OBJECT target, ULONG code, PVOID in, ULONG inBytes, PVOID out, ULONG outBytes,
                               UCHAR flags, PULONG_PTR written)
 {
-    KEVENT event;
-    IO_STATUS_BLOCK iosb = { 0 };
-    KeInitializeEvent(&event, NotificationEvent, FALSE);
-    PIRP request = IoBuildDeviceIoControlRequest(code, target, in, inBytes, out, outBytes, FALSE, &event, &iosb);
-    if (!request) return STATUS_INSUFFICIENT_RESOURCES;
-    IoGetNextIrpStackLocation(request)->Flags |= flags;
-    NTSTATUS status = IoCallDriver(target, request);
-    if (status == STATUS_PENDING) {
+    NTSTATUS status = STATUS_INSUFFICIENT_RESOURCES;
+    if (written) *written = 0;
+    PIRP request = IoAllocateIrp(target->StackSize, FALSE);
+    PVOID data = ExAllocatePool2(POOL_FLAG_NON_PAGED, (SIZE_T)inBytes + outBytes + 1, F2_TAG);
+    if (request && data) {
+        KEVENT event;
+        PIO_STACK_LOCATION next = IoGetNextIrpStackLocation(request);
+        if (inBytes) RtlCopyMemory(data, in, inBytes);
+        request->AssociatedIrp.SystemBuffer = data;
+        request->RequestorMode = KernelMode;
+        request->Tail.Overlay.Thread = PsGetCurrentThread();
+        next->MajorFunction = IRP_MJ_DEVICE_CONTROL;
+        next->Flags = flags;
+        next->Parameters.DeviceIoControl.IoControlCode = code; /* METHOD_BUFFERED, all of them. */
+        next->Parameters.DeviceIoControl.InputBufferLength = inBytes;
+        next->Parameters.DeviceIoControl.OutputBufferLength = outBytes;
+        KeInitializeEvent(&event, NotificationEvent, FALSE);
+        IoSetCompletionRoutine(request, BlockComplete, &event, TRUE, TRUE, TRUE);
+        (void)IoCallDriver(target, request);
         KeWaitForSingleObject(&event, Executive, KernelMode, FALSE, NULL);
-        status = iosb.Status;
+        status = request->IoStatus.Status;
+        ULONG_PTR bytes = min(request->IoStatus.Information, outBytes);
+        if (NT_SUCCESS(status) && bytes) RtlCopyMemory(out, data, bytes);
+        if (NT_SUCCESS(status) && written) *written = bytes;
     }
-    if (written) *written = iosb.Information;
+    if (data) ExFreePoolWithTag(data, F2_TAG);
+    if (request) IoFreeIrp(request);
     return status;
 }
 
@@ -59,15 +88,15 @@ static NTSTATUS LengthOfDevice(PDEVICE_OBJECT target, PULONGLONG capacity)
     return STATUS_SUCCESS;
 }
 
-static IO_COMPLETION_ROUTINE BlockComplete;
-_Use_decl_annotations_
-static NTSTATUS BlockComplete(PDEVICE_OBJECT device, PIRP irp, PVOID context)
+/* To notice another disk. Zero if this one does not say. */
+static NTSTATUS SectorOfDevice(PDEVICE_OBJECT target, PULONG bytes)
 {
-    UNREFERENCED_PARAMETER(device);
-    UNREFERENCED_PARAMETER(irp);
-    NT_ASSERT(context != NULL);
-    if (context) KeSetEvent((PKEVENT)context, IO_NO_INCREMENT, FALSE);
-    return STATUS_MORE_PROCESSING_REQUIRED;
+    DISK_GEOMETRY data = { 0 };
+    NTSTATUS status = ControlDevice(target, IOCTL_DISK_GET_DRIVE_GEOMETRY, NULL, 0, &data, sizeof(data),
+                                    SL_OVERRIDE_VERIFY_VOLUME, NULL);
+    *bytes = data.BytesPerSector;
+    return status == STATUS_INVALID_DEVICE_REQUEST || status == STATUS_NOT_SUPPORTED ||
+        status == STATUS_NOT_IMPLEMENTED ? STATUS_SUCCESS : status;
 }
 
 typedef struct {
@@ -78,7 +107,10 @@ typedef struct {
 } F2_TRANSFER;
 
 /* Each outstanding IRP owns a different slice of the reader's buffer.
- * Target and Capacity are constant for the life of the mount. */
+ * Target and Capacity are constant for the life of the mount. Readers without
+ * Gate pass TRUE for verifying: somebody with Gate can mark the disk for
+ * verification meanwhile, which must not fail their requests. Whoever gets the
+ * data calls F2CheckRequest first. */
 static NTSTATUS PrepareTransfer(const F2_VCB *v, F2_BLOCK_IO *io, UCHAR major, BOOLEAN verifying,
                                 uint64_t block, uint32_t count, ULONG skip, F2_TRANSFER *t)
 {
@@ -329,7 +361,7 @@ typedef struct _F2_READER {
 static int PrivateBlocks(void *context, uint64_t block, uint32_t count, uint8_t *out)
 {
     F2_READER *reader = context;
-    return TransferBlocks(reader->Volume, &reader->Io, FALSE, block, count, out);
+    return TransferBlocks(reader->Volume, &reader->Io, TRUE, block, count, out);
 }
 
 static int PrivateBlock(void *context, uint64_t block, uint8_t *out)
@@ -352,7 +384,7 @@ static int PrivateRuns(void *context, const F2_READ_RUN *runs, uint32_t count,
     const ULONG units = reader->Fs.block_size / F2_BLOCK;
     ULONG skip = 0;
     for (ULONG i = 0; i < count; ++i) {
-        io->Status = PrepareTransfer(reader->Volume, io, IRP_MJ_READ, FALSE, (uint64_t)runs[i].first * units,
+        io->Status = PrepareTransfer(reader->Volume, io, IRP_MJ_READ, TRUE, (uint64_t)runs[i].first * units,
                                      runs[i].count * units, skip, &slots[i]);
         if (!NT_SUCCESS(io->Status)) {
             while (i) ReleaseTransfer(&slots[--i]);
@@ -764,9 +796,11 @@ static NTSTATUS MountVolume(PDRIVER_OBJECT driver, PIO_STACK_LOCATION stack)
         return STATUS_UNRECOGNIZED_VOLUME;
 
     ULONGLONG capacity = 0;
+    ULONG sector = 0;
     NTSTATUS status = LengthOfDevice(target, &capacity);
     FILE_FS_SECTOR_SIZE_INFORMATION sectors = {0};
     if (NT_SUCCESS(status)) status = F2GetSectors(target, &sectors);
+    if (NT_SUCCESS(status)) status = SectorOfDevice(target, &sector);
     if (!NT_SUCCESS(status))
         return status == STATUS_INSUFFICIENT_RESOURCES ? status : STATUS_UNRECOGNIZED_VOLUME;
 
@@ -814,6 +848,7 @@ static NTSTATUS MountVolume(PDRIVER_OBJECT driver, PIO_STACK_LOCATION stack)
     }
     v->Target = target;
     v->Sectors = sectors;
+    v->Sector = sector;
     v->MountId = (ULONG)InterlockedIncrement(&MountSequence);
     v->Vpb = vpb;
     v->Capacity = capacity;
@@ -883,9 +918,11 @@ NTSTATUS F2Verify(F2_VCB *v, PVPB vpb)
     if (v->Dismounted || v->Vpb != vpb) return STATUS_WRONG_VOLUME;
     F2DropKeptStreams(v);
     /* A view can outlive its handle. Never purge a live mapping or
-     * serve future buffered reads from a pre-verify cache map. */
-    for (PLIST_ENTRY entry = v->Files.Flink; entry != &v->Files; entry = entry->Flink)
-        CONTAINING_RECORD(entry, F2_FCB, Link)->CacheDisabled |= !CONTAINING_RECORD(entry, F2_FCB, Link)->PagesLead;
+     * serve future buffered reads from a pre-verify cache map. If this driver
+     * changes the volume, the checkpoint shows whether anybody else did, and
+     * until that is known nobody gets anything from memory. */
+    for (PLIST_ENTRY entry = v->Files.Flink; !v->Writer && entry != &v->Files; entry = entry->Flink)
+        CONTAINING_RECORD(entry, F2_FCB, Link)->CacheDisabled = TRUE;
     F2DrainReads(v);
     F2DropLinkIndex(v);
     F2DropNames(v);
@@ -896,14 +933,10 @@ NTSTATUS F2Verify(F2_VCB *v, PVPB vpb)
     F2_VOLUME *check = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*check), F2_TAG);
     if (!check) return STATUS_INSUFFICIENT_RESOURCES;
     ULONGLONG capacity = 0;
+    ULONG sector = 0;
     NTSTATUS status = LengthOfDevice(v->Target, &capacity);
-    FILE_FS_SECTOR_SIZE_INFORMATION sectors = {0};
-    if (NT_SUCCESS(status)) {
-        status = F2GetSectors(v->Target, &sectors);
-        if (status == STATUS_BAD_DEVICE_TYPE || (NT_SUCCESS(status) &&
-            sectors.LogicalBytesPerSector != v->Sectors.LogicalBytesPerSector))
-            status = STATUS_WRONG_VOLUME;
-    }
+    if (NT_SUCCESS(status)) status = SectorOfDevice(v->Target, &sector);
+    if (NT_SUCCESS(status) && sector != v->Sector) status = STATUS_WRONG_VOLUME;
     if (NT_SUCCESS(status)) {
         v->Verifying = TRUE;
         /* Verify owns Gate. Invalidate the old cache before reusing its
@@ -941,7 +974,6 @@ NTSTATUS F2Verify(F2_VCB *v, PVPB vpb)
             check->hash = HashBytes;
             check->read_blocks = v->Fs.read_blocks;
             check->read_buffer = v->Fs.read_buffer;
-            v->Sectors = sectors;
             F2FreeRecovery(&v->Fs);
             RtlCopyMemory(&v->Fs, check, sizeof(*check));
             check->orphans = NULL; /* Ownership passed to the live volume. */

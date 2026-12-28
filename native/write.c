@@ -313,11 +313,11 @@ static NTSTATUS CheckDisk(F2_VCB *v)
         v->Asleep = FALSE;
         F2NoticeSleep(v);
     }
-    if (!FlagOn(v->Vpb->RealDevice->Flags, DO_VERIFY_VOLUME)) return STATUS_SUCCESS;
-    if (KeGetCurrentIrql() != PASSIVE_LEVEL) return STATUS_VERIFY_REQUIRED;
-    return F2Verify(v, v->Vpb);
+    return FlagOn(v->Vpb->RealDevice->Flags, DO_VERIFY_VOLUME) ? F2Verify(v, v->Vpb) : STATUS_SUCCESS;
 }
 
+/* This can compare the volume with the disk again, which frees all streams
+ * without a handle. Look them up afterwards. */
 static NTSTATUS Begin(F2_VCB *v)
 {
     if (!v->Writer) return STATUS_MEDIA_WRITE_PROTECTED;
@@ -1132,7 +1132,7 @@ NTSTATUS F2CreateFile(F2_VCB *v, PIO_STACK_LOCATION sp, F2_CCB *c, BOOLEAN direc
     while (Reclaim(v, code, &tries));
     status = End(v, code);
     if (!v->Writer) return NT_SUCCESS(status) ? STATUS_IO_DEVICE_ERROR : status;
-    Refresh(v, above);
+    Refresh(v, F2FindStream(v, c->ParentIno));
     /* It may work without them. See F2NewEa. */
     if (status == STATUS_NOT_SUPPORTED && ea->Bytes) return STATUS_EAS_NOT_SUPPORTED;
     if (!NT_SUCCESS(status)) return status;
@@ -1328,7 +1328,8 @@ static NTSTATUS Rename(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp, BO
     } while (Reclaim(v, code, &tries));
     status = End(v, code);
     if (v->Writer) {
-        if (exists && replaced) {
+        replaced = exists ? F2FindStream(v, there.ino) : NULL;
+        if (replaced) {
             if (there.links == 1) F2ForgetStream(v, replaced);
             else Refresh(v, replaced);
         }

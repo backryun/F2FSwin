@@ -213,7 +213,10 @@ NTSTATUS F2CheckRequest(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp, N
         (c->Cleaned && !FlagOn(irp->Flags, IRP_PAGING_IO))) return STATUS_FILE_CLOSED;
     if (irp->Cancel) return STATUS_CANCELLED;
     if ((NT_SUCCESS(status) || status == STATUS_BUFFER_OVERFLOW) &&
-        FlagOn(v->Vpb->RealDevice->Flags, DO_VERIFY_VOLUME)) return STATUS_VERIFY_REQUIRED;
+        FlagOn(v->Vpb->RealDevice->Flags, DO_VERIFY_VOLUME)) {
+        NTSTATUS same = F2Verify(v, v->Vpb);
+        if (!NT_SUCCESS(same)) return same;
+    }
     return status;
 }
 
@@ -851,10 +854,7 @@ static NTSTATUS VolumeRequest(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp,
     if (op == IRP_MJ_FILE_SYSTEM_CONTROL && sp->MinorFunction == IRP_MN_VERIFY_VOLUME)
         return F2Verify(v, sp->Parameters.VerifyVolume.Vpb);
     NTSTATUS usable = v->Dismounted || v->Removing ? STATUS_VOLUME_DISMOUNTED : STATUS_SUCCESS;
-    if (NT_SUCCESS(usable) && FlagOn(v->Vpb->RealDevice->Flags, DO_VERIFY_VOLUME)) {
-        if (KeGetCurrentIrql() != PASSIVE_LEVEL) return STATUS_VERIFY_REQUIRED;
-        usable = F2Verify(v, v->Vpb);
-    }
+    if (NT_SUCCESS(usable) && FlagOn(v->Vpb->RealDevice->Flags, DO_VERIFY_VOLUME)) usable = F2Verify(v, v->Vpb);
     if (!NT_SUCCESS(usable)) {
         /* The disk can be mounted again. Let Windows do that and repeat the
          * request, unless it starts at a file of the old volume. */
@@ -889,7 +889,7 @@ static NTSTATUS VolumeRequest(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp,
         return LockControl(c, irp, sp, transferred);
     case IRP_MJ_READ: {
         NTSTATUS status = ReadFileData(v, c, irp, sp, out, written);
-        if (status != STATUS_VERIFY_REQUIRED || KeGetCurrentIrql() != PASSIVE_LEVEL) return status;
+        if (status != STATUS_VERIFY_REQUIRED) return status;
         /* Recheck identity with this volume's private override reads. Never
          * call back into the mount manager while holding the volume gate. */
         status = F2Verify(v, v->Vpb);
@@ -1094,6 +1094,11 @@ static NTSTATUS Dispatch(PDEVICE_OBJECT device, PIRP irp)
         FsRtlExitFileSystem();
     }
     if (transferred) return status;
+    /* A disk can answer with a warning, for example that it is busy or needs
+     * verification. If a program gives the place in an OVERLAPPED structure,
+     * WriteFile takes that for success, with nothing written. */
+    if ((sp->MajorFunction == IRP_MJ_READ || sp->MajorFunction == IRP_MJ_WRITE) &&
+        !FlagOn(irp->Flags, IRP_PAGING_IO) && NT_WARNING(status)) status = STATUS_DEVICE_NOT_READY;
     irp->IoStatus.Status = status;
     irp->IoStatus.Information = NT_ERROR(status) ? 0 : written;
     IoCompleteRequest(irp, IO_NO_INCREMENT);

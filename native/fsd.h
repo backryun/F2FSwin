@@ -97,6 +97,7 @@ typedef struct {
 typedef struct _F2_VCB {
     PDEVICE_OBJECT Target;
     FILE_FS_SECTOR_SIZE_INFORMATION Sectors;
+    ULONG Sector; /* As the disk itself says it. */
     PVPB Vpb;
     F2_BLOCK_IO Io;
     EX_RUNDOWN_REF Reads;

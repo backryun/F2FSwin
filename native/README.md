@@ -8,8 +8,8 @@ Windows handles partition tables and disk attachment. For VM tests,
 [New-TestDisk.py](tests/New-TestDisk.py) wraps a fixture in a partitioned VHD.
 
 At mount, the driver queries the storage stack for logical and physical
-sector sizes and alignment. A successful volume verification refreshes
-these values. A change in logical sector size requires a new mount.
+sector sizes and alignment. If the logical sector size is different when the
+volume is verified, this is another disk, which needs a new mount.
 If the query is unsupported, the driver uses the device object's sector
 size (512 bytes if unset) and reports unknown alignment offsets.
 
@@ -474,6 +474,11 @@ compares the checkpoint with the one in memory. If they are the same, open files
 and waiting writes go on. If not, the driver writes nothing. It lets go of
 the volume, and Windows mounts it again. Files that were open return
 errors, and programs lose what they had not saved.
+
+That first request can come from a thread in which Windows reads ahead or writes
+pages. APCs are off there, and an IRP of `IoBuildDeviceIoControlRequest` would
+end after the function that waits for it. The driver only uses IRPs of its own
+with a completion routine for this.
 
 ### Quotas
 
@@ -1121,8 +1126,10 @@ The driver checks byte-range locks before each read, including hits. It
 initializes the cache on demand and calls [CcCopyRead](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-cccopyread)
 without holding the volume lock. A cache miss can issue a paging read
 on the same file. Cleanup waits for in-flight copies on its own handle
-before releasing that handle's cache map. Verification disables further
-cached copies on existing streams.
+before releasing that handle's cache map. On a read-only volume,
+verification disables further cached copies on existing streams. If the driver
+changes the volume itself, a new checkpoint would show any change by others,
+and the cache stays.
 
 The Cache Manager detects sequential reads and fetches the next data in
 steps of 64 KiB from its own threads. It does not read ahead on opens
@@ -1183,6 +1190,8 @@ on that snapshot and release it **before** reacquiring the volume lock.
 Verification and removal hold the lock, wait for those readers and discard
 their caches before replacing or freeing the snapshot. On return the
 driver checks the volume and open handle again before publishing a read.
+If the disk gets marked for verification meanwhile, their requests ignore
+that, and this check compares the volume first.
 
 ### Small files
 
