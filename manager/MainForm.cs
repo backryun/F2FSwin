@@ -206,6 +206,13 @@ namespace F2FSwin
                 Offer(main, get("Restart...", "다시 시작..."), () => Restart(Setup.After.Restart, Reason.Update));
                 Offer(other, get("Turn off", "끄기"), () => Work(() => InUse(Driver.TurnOff())));
             }
+            else if (Setup.Installed && !Setup.Current)
+            {
+                Say(get("Another version is installed", "다른 버전이 설치되어 있습니다"),
+                    get("This version has the same driver, so Windows does not have to restart.",
+                        "설치된 프로그램을 이 버전으로 바꿉니다. 드라이버는 같아서 다시 시작하지 않아도 됩니다."));
+                Offer(main, get("Update", "업데이트"), Install);
+            }
             else if (on)
             {
                 Say(get("F2FSwin is on", "F2FSwin이 켜져 있습니다"),

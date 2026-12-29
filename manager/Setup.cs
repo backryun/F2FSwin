@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 using System;
+using System.Diagnostics;
 using System.IO;
 using System.Reflection;
 using System.Security;
@@ -33,6 +34,16 @@ namespace F2FSwin
         }
 
         public static bool Installed { get { return File.Exists(Program); } }
+        // A new version can come with the same driver.
+        public static bool Current
+        {
+            get
+            {
+                Assembly self = Assembly.GetExecutingAssembly();
+                return String.Equals(self.Location, Program, StringComparison.OrdinalIgnoreCase) ||
+                    FileVersionInfo.GetVersionInfo(Program).FileVersion == self.GetName().Version.ToString();
+            }
+        }
         // The user asked for the driver, and a restart is still ahead.
         public static bool Pending { get { return Get("Pending") != 0; } }
         // Setup stopped because a restart did not have the expected effect.
