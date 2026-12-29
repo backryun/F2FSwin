@@ -1624,7 +1624,9 @@ public static class Writes {
     }
 
     // Once nobody has used the volume for ten seconds, the driver empties
-    // segments. After that, a large file needs only a few places.
+    // segments. After that, a large file needs only a few places. Windows
+    // opens the volume itself in the meantime, which does not use it. Without
+    // the right to write attributes, that would not reach the file system.
     static void Quiet(string root, string t) {
         DriveInfo drive = new DriveInfo(root);
         if (drive.AvailableFreeSpace > 200 << 20) return; // Takes too long to fill.
@@ -1650,7 +1652,10 @@ public static class Writes {
         for (int i = 0; i < 3 && (i == 0 || !clean()); ++i) {
             File.Delete(folder + "large");
             flush();
-            Thread.Sleep(30000);
+            for (int s = 0; s < 10; ++s) {
+                using (SafeFileHandle volume = CreateFileW("\\\\.\\" + root.TrimEnd('\\'), 0x180, 3, IntPtr.Zero, 3, 0, IntPtr.Zero)) Is(!volume.IsInvalid, "open the volume");
+                Thread.Sleep(3000);
+            }
             File.WriteAllBytes(folder + "large", large);
             after = Pieces(folder + "large");
         }

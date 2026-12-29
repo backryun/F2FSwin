@@ -435,6 +435,11 @@ moves the blocks of the emptiest segment to other places, writes a checkpoint
 and then rests for at least four times as long as that took. A request in
 between waits for one segment at most.
 
+Reading or changing files, listing folders and opening files end the quiet
+time. Opening the volume itself does not: Windows does that with every volume
+when it prefetches a program that is about to start, and there may be one
+every few seconds.
+
 It goes on until an eighth of the volume is free in whole segments, at most
 512 of them. It only touches segments that are at most half full, so it never
 moves more than it gains, and a volume that nobody changed since it was
