@@ -102,11 +102,7 @@ namespace F2FSwin
                 Finish(true);
                 return After.Nothing;
             }
-            if (Machine.BitLocker)
-            {
-                Machine.SuspendBitLocker(Plan.Restarts(step));
-                Set("Suspended", 1);
-            }
+            if (Machine.SuspendBitLocker(Plan.Restarts(step))) Set("Suspended", 1);
             if (step == Step.SetTestSigning)
             {
                 Machine.SetTestSigning(true);
@@ -195,7 +191,7 @@ namespace F2FSwin
                 bool unsign = Get("SetTestSigning") != 0, firmware = WillRestoreSecureBoot;
                 if (unsign || firmware)
                 {
-                    if (Machine.BitLocker) Machine.SuspendBitLocker(1);
+                    Machine.SuspendBitLocker(1);
                     if (unsign) Machine.SetTestSigning(false);
                 }
                 RemoveTask(BootTask);

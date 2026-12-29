@@ -54,7 +54,8 @@ test signing while Secure Boot is on. Setup therefore takes these steps:
    itself. The window opens after you sign in.
 
 With Secure Boot already off, one restart is enough. If you return with
-Secure Boot still on, nothing happens until you turn it off or cancel.
+Secure Boot still on, nothing happens until you turn it off or cancel. Go
+back with **Open settings...**, because that also suspends BitLocker again.
 
 To update, open the new `F2FSwin.exe` and choose **Update...**. The older
 driver keeps working until Windows restarts.

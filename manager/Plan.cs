@@ -29,10 +29,16 @@ namespace F2FSwin
             return alreadySet ? Step.GiveUp : Step.SetTestSigning;
         }
 
-        // Restarts that BitLocker has to sit out, counted from this step.
+        // Restarts that BitLocker has to sit out, counted from this step, and one
+        // to spare. Windows counts a start only seconds after it began and then
+        // turns protection back on, while setup may already be at work.
         public static int Restarts(Step step)
         {
-            return step == Step.OpenFirmware ? 2 : step == Step.SetTestSigning ? 1 : 0;
+            return step == Step.OpenFirmware ? 3 : step == Step.SetTestSigning ? 2 : 0;
         }
+
+        // left: restarts until protection comes back by itself. It is 0 when
+        // protection is on, was suspended without a limit or does not exist.
+        public static bool Suspend(bool on, int left, int restarts) { return on || (left > 0 && left < restarts); }
     }
 }

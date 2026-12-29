@@ -111,9 +111,35 @@ namespace F2FSwin
             }
         }
 
+        // Restarts until suspended protection comes back by itself.
+        static int Left
+        {
+            get
+            {
+                try
+                {
+                    using (ManagementObject volume = SystemVolume())
+                    using (ManagementBaseObject result = volume == null ? null : volume.InvokeMethod("GetSuspendCount", null, null))
+                        return result == null || Convert.ToUInt32(result["ReturnValue"]) != 0 ? 0 : Convert.ToInt32(result["SuspendCount"]);
+                }
+                catch (ManagementException) { return 0; }
+                catch (COMException) { return 0; }
+            }
+        }
+
         // Boot changes would otherwise make Windows ask for the recovery key.
         // Protection comes back by itself after the given number of restarts.
-        public static void SuspendBitLocker(int restarts) { Protect("DisableKeyProtectors", new object[] { (uint)restarts }); }
+        // Returns false if it is off for long enough already.
+        public static bool SuspendBitLocker(int restarts)
+        {
+            int left = Left; // Read this first, since protection may come back in between.
+            if (!Plan.Suspend(BitLocker, left, restarts)) return false;
+            // While it is suspended, Windows accepts a new number but ignores it.
+            if (left != 0) ResumeBitLocker();
+            Protect("DisableKeyProtectors", new object[] { (uint)restarts });
+            Log.Write("BitLocker suspended for " + restarts);
+            return true;
+        }
         public static void ResumeBitLocker() { Protect("EnableKeyProtectors", null); }
 
         public static void SetTestSigning(bool on)
