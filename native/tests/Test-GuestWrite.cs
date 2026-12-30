@@ -567,6 +567,7 @@ public static class Writes {
         Copies(t, work);
         Threads(t, work);
         Random(t, work);
+        LargeFolders(t, work);
         // A program that asks for it gets its data onto the disk right away.
         Begin("flush");
         using (FileStream f = File.Create(t + "flushed.bin")) {
@@ -1760,6 +1761,56 @@ public static class Writes {
         string[] trees = tops.Select(top => string.Join("\n", Tree(top).Select(p => p.Key + " " + System.Text.RegularExpressions.Regex.Replace(p.Value, " [0-9]+ ", " ")).ToArray())).ToArray();
         Is(trees[0] == trees[1], "different files");
         Directory.Delete(tops[1], true);
+        Done();
+    }
+
+    // The driver remembers all names of a large folder and changes single ones.
+    // Names that differ only in case show whether it still knows the others.
+    static void LargeFolders(string t, string work) {
+        Begin("names in two large folders like on NTFS");
+        const int Files = 1300;
+        string[] tops = {t + "large", work + "\\large"};
+        Random r = new Random(77);
+        Func<int, int, string> name = (i, spelling) => {
+            string s = "\\" + (i % 2 == 0 ? "one" : "two") + "\\Entry " + i + (i % 5 == 0 ? " \u00e9t\u00e9" : " of many");
+            return spelling == 0 ? s : spelling == 1 ? s.ToUpperInvariant() : s.ToLowerInvariant();
+        };
+        foreach (string top in tops) {
+            if (Directory.Exists(top)) Directory.Delete(top, true);
+            foreach (string folder in new[] {"\\one", "\\two"}) Directory.CreateDirectory(top + folder);
+            for (int i = 0; i < 2 * Files; ++i) File.WriteAllBytes(top + name(i, 0), Data(i, i % 7 * 100));
+        }
+        IEnumerator<string>[] lists = new IEnumerator<string>[2];
+        int done = 0, refused = 0;
+        for (int step = 0; step < 6000; ++step) {
+            int kind = r.Next(12), a = r.Next(2 * Files + 300), b = r.Next(2 * Files + 300), from = r.Next(3), to = r.Next(3);
+            string x = name(a, from), y = kind == 5 ? name(a, to) : name(b, to);
+            int[] results = new int[2];
+            for (int k = 0; k < 2; ++k) {
+                string p = tops[k] + x, q = tops[k] + y;
+                try {
+                    if (kind < 2) using (FileStream f = new FileStream(p, FileMode.CreateNew)) f.Write(Data(step, 50), 0, 50);
+                    else if (kind < 4) { if (!File.Exists(p)) throw new FileNotFoundException(); File.Delete(p); }
+                    else if (kind < 7) Move(p, q, step % 2 == 0);
+                    else if (kind == 7) Link(p, q);
+                    else if (kind == 8 && step % 3 == 0) {
+                        // Go on with a listing while the folder changes.
+                        if (lists[k] == null) lists[k] = Directory.EnumerateFiles(tops[k] + "\\one").GetEnumerator();
+                        for (int n = 0; lists[k] != null && n < 400; ++n) if (!lists[k].MoveNext()) { lists[k].Dispose(); lists[k] = null; }
+                    } else results[k] = File.Exists(p) ? (int)new FileInfo(p).Length + 100000 : 1;
+                } catch (Exception e) {
+                    Win32Exception w = e as Win32Exception;
+                    results[k] = w != null ? w.NativeErrorCode : Marshal.GetHRForException(e) & 0xFFFF;
+                }
+            }
+            Is(results[0] == results[1], "step " + step + " kind " + kind + " " + x + " " + y + ": " + results[0] + ", on NTFS " + results[1]);
+            if (results[0] == 0) ++done; else ++refused;
+        }
+        foreach (IEnumerator<string> list in lists) if (list != null) list.Dispose();
+        Is(done > 1500 && refused > 1000, done + " done, " + refused + " refused");
+        string[] trees = tops.Select(top => string.Join("\n", Tree(top).Select(p => p.Key + " " + System.Text.RegularExpressions.Regex.Replace(p.Value, " [0-9]+ ", " ")).ToArray())).ToArray();
+        Is(trees[0] == trees[1], "different files");
+        foreach (string top in tops) Directory.Delete(top, true);
         Done();
     }
 }

@@ -258,11 +258,12 @@ NTSTATUS F2AttachWriter(PDEVICE_OBJECT device)
     return STATUS_SUCCESS;
 }
 
-/* Everything that was read before a change, except raw blocks. */
+/* Everything that was read before a change, except raw blocks and names.
+ * Whoever changes a name says so with F2NameAdded or F2NameRemoved. */
 static VOID DropViews(F2_VCB *v)
 {
     F2DropLinkIndex(v);
-    F2DropNames(v);
+    F2ForgetPaths(v);
     F2DropChildren(v);
     F2DropInodes(v);
     F2DropContents(v);
@@ -286,6 +287,7 @@ static VOID StopWriting(F2_VCB *v)
     F2DropWrites(v);
     F2DropBlocks(v); /* May hold blocks that never reached the disk. */
     (void)f2_writer_close(writer);
+    F2DropNames(v);
     DropViews(v);
     /* The caller may have locked a stream, so the pages go later. Nobody
      * reads them from here on. */
@@ -1108,6 +1110,7 @@ VOID F2FinishDelete(F2_VCB *v, F2_CCB *c)
     int code;
     do code = f2_remove(v->Writer, f->DeleteParent, f->DeleteName, f->DeleteBytes, &now);
     while (Reclaim(v, code, &tries));
+    if (code == F2_OK) F2NameRemoved(v, f->DeleteParent, f->DeleteName, f->DeleteBytes);
     NTSTATUS status = End(v, code);
     if (!v->Writer) return;
     if (NT_SUCCESS(status) && last) F2ForgetStream(v, f);
@@ -1143,6 +1146,7 @@ NTSTATUS F2CreateFile(F2_VCB *v, PIO_STACK_LOCATION sp, F2_CCB *c, BOOLEAN direc
     ULONG tries = 0;
     do code = f2_create(v->Writer, c->ParentIno, raw, bytes, &owner, ea->Entries, ea->Bytes, &now, &ino);
     while (Reclaim(v, code, &tries));
+    if (code == F2_OK) F2NameAdded(v, c->ParentIno, raw, bytes, ino);
     status = End(v, code);
     if (!v->Writer) return NT_SUCCESS(status) ? STATUS_IO_DEVICE_ERROR : status;
     Refresh(v, F2FindStream(v, c->ParentIno));
@@ -1263,6 +1267,7 @@ static NTSTATUS Link(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp)
         int code;
         do code = f2_link(v->Writer, f->Node.ino, to.Parent, to.Raw, to.Bytes, &now);
         while (Reclaim(v, code, &tries));
+        if (code == F2_OK) F2NameAdded(v, to.Parent, to.Raw, to.Bytes, f->Node.ino);
         status = End(v, code);
         if (v->Writer) {
             Refresh(v, f);
@@ -1338,17 +1343,25 @@ static NTSTATUS Rename(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp, BO
     }
     F2_TIME now = Now();
     int code = F2_OK;
+    BOOLEAN replaces = exists; /* The new name takes over the entry of the other file. */
     if (exists && !RtlEqualUnicodeString(&found, &to.Name, FALSE)) {
         /* The other spelling would stay as a second file. */
         UCHAR raw[F2_NAME_MAX];
         ULONG bytes = F2EncodeName(&found, raw);
         code = bytes ? f2_remove(v->Writer, parent, raw, bytes, &now) : F2_UNSUPPORTED;
+        if (code == F2_OK) F2NameRemoved(v, parent, raw, bytes);
+        replaces = FALSE;
     }
     ULONG tries = 0;
     if (code == F2_OK) do {
         code = twin ? f2_remove(v->Writer, c->ParentIno, oldRaw, oldBytes, &now) :
             f2_rename(v->Writer, c->ParentIno, oldRaw, oldBytes, parent, to.Raw, to.Bytes, exists, &now);
     } while (Reclaim(v, code, &tries));
+    if (code == F2_OK) {
+        F2NameRemoved(v, c->ParentIno, oldRaw, oldBytes);
+        if (replaces) F2NameRemoved(v, parent, to.Raw, to.Bytes);
+        if (!twin) F2NameAdded(v, parent, to.Raw, to.Bytes, f->Node.ino);
+    }
     status = End(v, code);
     if (v->Writer) {
         replaced = exists ? F2FindStream(v, there.ino) : NULL;

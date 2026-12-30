@@ -165,6 +165,12 @@ int f2_lookup_exact(F2_VOLUME *v, const F2_NODE *dir, const uint8_t *name, uint3
 #define LADDER 100u
 #define LADDER_BASE 40000000u
 static BOOLEAN ladder;
+
+/* A root whose names come and go. */
+#define MODEL_INO 5000000u
+static struct { UCHAR Raw[12]; ULONG Bytes, Ino; } model[800];
+static ULONG modelCount;
+static BOOLEAN modelled;
 /* Synthetic entries: make every nth an empty directory, or give all of them
  * the longest name and one inode number. */
 static ULONG syntheticDirs, syntheticIno;
@@ -183,6 +189,14 @@ int f2_next(F2_VOLUME *v, const F2_NODE *dir, uint64_t *cursor, F2_ENTRY *out)
         out->length = 1;
         out->name[0] = (UCHAR)('a' + *cursor);
         out->type = F2_DENTRY_DIRECTORY;
+        ++*cursor;
+        return F2_OK;
+    }
+    if (modelled && dir->ino == LINK_ROOT) {
+        if (*cursor >= modelCount) return F2_END;
+        out->ino = model[*cursor].Ino;
+        out->length = (USHORT)model[*cursor].Bytes;
+        memcpy(out->name, model[*cursor].Raw, out->length);
         ++*cursor;
         return F2_OK;
     }
@@ -257,6 +271,11 @@ int f2_inode(F2_VOLUME *v, uint32_t ino, F2_NODE *out)
     if (ladder) {
         out->kind = F2_DIR;
         out->links = 2;
+        return F2_OK;
+    }
+    if (modelled && ino >= MODEL_INO) {
+        out->kind = F2_FILE;
+        out->links = 1;
         return F2_OK;
     }
     if (syntheticCount && ino >= 1000 && ino - 1000 < syntheticCount) {
@@ -1760,6 +1779,171 @@ static void CorruptListing(void)
     puts("PASS listings past a corrupt inode, type hint, open failure and I/O retry.");
 }
 
+static ULONG randomState = 0xF2F52010;
+static ULONG Random(ULONG limit)
+{
+    randomState ^= randomState << 13;
+    randomState ^= randomState >> 17;
+    randomState ^= randomState << 5;
+    return (ULONG)((ULONGLONG)randomState * limit >> 32);
+}
+
+/* Many of these differ only in case. Windows cannot use some as they are. */
+static ULONG RandomName(UCHAR *raw)
+{
+    static const char *const parts[] = {"a", "A", "b", "\xc3\xa9", "\xc3\x89", ":", " ", "\xff"};
+    ULONG bytes = 0;
+    for (ULONG i = 1 + Random(3); i; --i) {
+        const char *part = parts[Random(RTL_NUMBER_OF(parts))];
+        for (; *part; ++part) raw[bytes++] = (UCHAR)*part;
+    }
+    return bytes;
+}
+
+static ULONG ModelIndex(const UCHAR *raw, ULONG bytes)
+{
+    ULONG i = 0;
+    while (i < modelCount && (model[i].Bytes != bytes || memcmp(model[i].Raw, raw, bytes))) ++i;
+    return i;
+}
+
+static void Spell(const UCHAR *raw, ULONG bytes, PUNICODE_STRING name)
+{
+    F2_ENTRY entry = {0};
+    entry.length = (USHORT)bytes;
+    memcpy(entry.name, raw, bytes);
+    Check(F2DecodeName(&entry, name) == STATUS_SUCCESS);
+}
+
+/* Look a name up and compare with the model. */
+static void LookUp(const UCHAR *raw, ULONG bytes, ULONG spelling)
+{
+    WCHAR path[F2_NAME_MAX + 2] = L"\\", other[F2_NAME_MAX + 1];
+    UNICODE_STRING name = {0, F2_NAME_MAX * sizeof(WCHAR), path + 1}, have = {0, sizeof(other), other};
+    Spell(raw, bytes, &name);
+    if (spelling == 1) Check(RtlUpcaseUnicodeString(&name, &name, FALSE) == STATUS_SUCCESS);
+    if (spelling == 2) Check(RtlDowncaseUnicodeString(&name, &name, FALSE) == STATUS_SUCCESS);
+    path[1 + name.Length / sizeof(WCHAR)] = 0;
+    ULONG exact = 0, similar = 0, ino = 0;
+    for (ULONG i = 0; i < modelCount; ++i) {
+        Spell(model[i].Raw, model[i].Bytes, &have);
+        if (!RtlEqualUnicodeString(&name, &have, TRUE)) continue;
+        ++similar;
+        if (!exact) ino = model[i].Ino;
+        if (RtlEqualUnicodeString(&name, &have, FALSE)) ++exact;
+    }
+    Check(exact < 2);
+    F2_CCB resolved;
+    F2_NODE node;
+    NTSTATUS status = ResolvePath(path, NULL, 0, 0, &resolved, &node);
+    if (!similar) Check(status == STATUS_OBJECT_NAME_NOT_FOUND);
+    else if (!exact && similar > 1) Check(status == STATUS_OBJECT_NAME_COLLISION);
+    else Check(status == STATUS_SUCCESS && node.ino == ino);
+    ReleasePath(&resolved);
+}
+
+static void StartListing(void)
+{
+    Handle();
+    RtlInitUnicodeString(&ccb.Name, L"\\");
+    Check(RunQ(FileNamesInformation, SL_RETURN_SINGLE_ENTRY, sizeof(output), NULL) == STATUS_SUCCESS);
+    Check(ccb.Cursor == 1 && volume.Names);
+}
+
+static void ChangedNames(void)
+{
+    static const UCHAR nobody[] = "zzz";
+    UCHAR raw[12], text[200];
+    F2_NODE saved = volume.Fs.root, node;
+    F2_CCB resolved = {0};
+    volume.Fs.root.size = 40960;
+    fcb.Node = volume.Fs.root;
+    modelled = TRUE;
+    modelCount = 0;
+    LookUp(nobody, 3, 0);
+    Check(volume.Names);
+    ULONG calls = nextCalls, found = 0;
+    for (ULONG step = 0; step < 60000; ++step) {
+        ULONG kind = Random(100), bytes = RandomName(raw), at = ModelIndex(raw, bytes);
+        if (kind < 20 && at == modelCount && modelCount < RTL_NUMBER_OF(model)) {
+            memcpy(model[at].Raw, raw, bytes);
+            model[at].Bytes = bytes;
+            model[at].Ino = MODEL_INO + step;
+            ++modelCount;
+            F2NameAdded(&volume, LINK_ROOT, raw, bytes, MODEL_INO + step);
+        } else if (kind < 40 && at < modelCount) {
+            model[at] = model[--modelCount];
+            F2NameRemoved(&volume, LINK_ROOT, raw, bytes);
+        } else if (kind < 50) {
+            F2ForgetPaths(&volume); /* Any other change, also one in another directory. */
+            F2NameAdded(&volume, LINK_SUB, raw, bytes, MODEL_INO - 1);
+            F2NameRemoved(&volume, LINK_SUB, raw, bytes);
+        } else if (kind > 50) {
+            LookUp(raw, bytes, Random(3));
+            ++found;
+        }
+        Check(volume.Names && nextCalls == calls);
+    }
+    Check(found > 20000 && modelCount > 50);
+    SIZE_T kept = allocations;
+
+    /* It must be the same as an index from a new scan. */
+    for (ULONG round = 0; round < 2; ++round) {
+        for (ULONG i = 0; i < modelCount; ++i) LookUp(model[i].Raw, model[i].Bytes, i % 3);
+        Check((nextCalls == calls) == !round);
+        F2DropNames(&volume);
+        LookUp(nobody, 3, 0);
+    }
+    Check(kept > allocations - 2);
+
+    /* If something does not add up, only another scan helps. */
+    F2NameRemoved(&volume, LINK_ROOT, nobody, 3);
+    Check(!volume.Names && !allocations);
+    LookUp(nobody, 3, 0);
+    F2NameAdded(&volume, LINK_SUB, nobody, 3, LINK_ROOT); /* A new directory got the number of this one. */
+    Check(!volume.Names && !allocations);
+    LookUp(nobody, 3, 0);
+    ULONG added = 0;
+    for (; volume.Names && added < 1000000; ++added) {
+        sprintf_s((char *)text, sizeof(text), "%0199lu", added);
+        F2NameAdded(&volume, LINK_ROOT, text, 199, MODEL_INO + added);
+    }
+    Check(added > 15000 && !volume.Names && !allocations);
+    LookUp(nobody, 3, 0);
+    failAllocation = 1;
+    while (failAllocation && volume.Names && added < 1000000) F2NameAdded(&volume, LINK_ROOT, text, 199, MODEL_INO + ++added);
+    Check(!failAllocation && !volume.Names && !allocations);
+    modelled = FALSE;
+
+    /* A listing builds an index, too. It may be past the place of a new name. */
+    syntheticCount = 600;
+    StartListing();
+    F2NameAdded(&volume, LINK_ROOT, nobody, 3, MODEL_INO);
+    Check(!volume.Names);
+    while (RunQ(FileNamesInformation, 0, sizeof(output), NULL) == STATUS_SUCCESS) Check(written);
+    Check(!volume.Names);
+    StartListing();
+    F2NameAdded(&volume, LINK_SUB, nobody, 3, MODEL_INO);
+    F2ForgetPaths(&volume);
+    while (RunQ(FileNamesInformation, 0, sizeof(output), NULL) == STATUS_SUCCESS) Check(written);
+    Check(F2OpenListedId(&volume, 1599, &resolved, &node) == STATUS_SUCCESS);
+    ReleasePath(&resolved);
+    F2NameRemoved(&volume, LINK_ROOT, (const UCHAR *)"n00001598", 9);
+    Check(volume.Names && F2OpenListedId(&volume, 1598, &resolved, &node) == STATUS_NOT_FOUND);
+    Check(F2OpenListedId(&volume, 1597, &resolved, &node) == STATUS_SUCCESS);
+    ReleasePath(&resolved);
+    F2ForgetPaths(&volume); /* The directory may have another path now. */
+    Check(F2OpenListedId(&volume, 1599, &resolved, &node) == STATUS_NOT_FOUND && volume.Names);
+    F2DropNames(&volume);
+    F2DropInodes(&volume);
+    Handle();
+    syntheticCount = 0;
+    volume.Fs.root = saved;
+    fcb.Node = saved;
+    Check(!allocations);
+    puts("PASS names come and go in the index as in a model, and it goes whenever it may be wrong.");
+}
+
 static void LargeListing(void)
 {
     F2_NODE node;
@@ -2064,6 +2248,7 @@ static void Paths(void)
     LargeWalks();
     Indexes();
     CorruptListing();
+    ChangedNames();
     LargeListing();
     SiblingOpens();
     OddNames();

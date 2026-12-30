@@ -38,12 +38,16 @@ typedef struct {
 
 /* A non-casefolded F2FS hash cannot locate other Windows spellings.
  * Keep a single complete large-directory index per volume, built only
- * during an otherwise necessary scan. Small parents do not evict it. */
+ * during an otherwise necessary scan. Small parents do not evict it.
+ * Every new name needs such a scan, so the index stays when a file comes or
+ * goes, and only the row changes. Whenever that is not certain to be right,
+ * drop it. The next scan builds another one. */
 #define NAME_BUCKETS 4096u
 #define NAME_PAGE_BYTES 65536u
+#define NAME_PAGES 128u /* 8 MiB, over 100,000 typical names */
 typedef struct _CHILD_ROW {
     struct _CHILD_ROW *Next, *NextId;
-    ULONG Ino;
+    ULONG Ino, Hash;
     USHORT Bytes;
     WCHAR Name[1];
 } CHILD_ROW;
@@ -86,7 +90,7 @@ static BOOLEAN AddName(NAMES *names, ULONG ino, PCUNICODE_STRING name)
     ULONG bytes = (FIELD_OFFSET(CHILD_ROW, Name) + name->Length + 7u) & ~7u;
     CHILD_PAGE *page = names->Page;
     if (!page || bytes > NAME_PAGE_BYTES - page->Used) {
-        if (names->Pages >= 32) return FALSE;
+        if (names->Pages >= NAME_PAGES) return FALSE;
         page = ExAllocatePool2(POOL_FLAG_PAGED, NAME_PAGE_BYTES, F2_TAG);
         if (!page) return FALSE;
         page->Used = sizeof(*page);
@@ -97,6 +101,7 @@ static BOOLEAN AddName(NAMES *names, ULONG ino, PCUNICODE_STRING name)
     CHILD_ROW *row = (CHILD_ROW *)((PUCHAR)page + page->Used);
     page->Used += bytes;
     row->Ino = ino;
+    row->Hash = hash;
     row->Bytes = name->Length;
     RtlCopyMemory(row->Name, name->Buffer, name->Length);
     row->Next = names->Bucket[hash % NAME_BUCKETS];
@@ -104,6 +109,63 @@ static BOOLEAN AddName(NAMES *names, ULONG ino, PCUNICODE_STRING name)
     row->NextId = names->ById[ino % NAME_BUCKETS];
     names->ById[ino % NAME_BUCKETS] = row;
     return TRUE;
+}
+
+/* After any change, the copy of the directory's inode may be old, and with
+ * another name for a directory above it, the paths as well. */
+VOID F2ForgetPaths(F2_VCB *v)
+{
+    if (v->Names) v->Names->PrefixBytes = v->Names->ParentBytes = 0;
+}
+
+/* The index of this directory, if there is one, and a name on the disk in the
+ * spelling of the index. It does not have names that Windows cannot show. */
+static NAMES *IndexOf(F2_VCB *v, ULONG parent, const UCHAR *raw, ULONG bytes, PUNICODE_STRING name)
+{
+    NAMES *names = v->Names;
+    if (!names) return NULL;
+    if (names->Building == parent) {
+        /* The listing may already be past the place of this name. */
+        F2DropNames(v);
+        return NULL;
+    }
+    if (names->Ino != parent) return NULL;
+    F2_ENTRY entry;
+    entry.length = (uint16_t)bytes;
+    RtlCopyMemory(entry.name, raw, bytes);
+    return NT_SUCCESS(F2DecodeName(&entry, name)) ? names : NULL;
+}
+
+/* Call both right after the engine has done it, with the name on the disk. */
+VOID F2NameAdded(F2_VCB *v, ULONG parent, const UCHAR *raw, ULONG bytes, ULONG ino)
+{
+    WCHAR wide[F2_NAME_MAX];
+    UNICODE_STRING name = { 0, sizeof(wide), wide };
+    /* The number of a deleted directory can come back for a new one. */
+    if (v->Names && (v->Names->Ino == ino || v->Names->Building == ino)) F2DropNames(v);
+    NAMES *names = IndexOf(v, parent, raw, bytes, &name);
+    if (names && !AddName(names, ino, &name)) F2DropNames(v);
+}
+
+VOID F2NameRemoved(F2_VCB *v, ULONG parent, const UCHAR *raw, ULONG bytes)
+{
+    WCHAR wide[F2_NAME_MAX];
+    UNICODE_STRING name = { 0, sizeof(wide), wide };
+    ULONG hash;
+    NAMES *names = IndexOf(v, parent, raw, bytes, &name);
+    if (!names) return;
+    if (NT_SUCCESS(RtlHashUnicodeString(&name, TRUE, HASH_STRING_ALGORITHM_X65599, &hash))) {
+        for (CHILD_ROW **link = &names->Bucket[hash % NAME_BUCKETS]; *link; link = &(*link)->Next) {
+            CHILD_ROW *row = *link;
+            if (row->Hash != hash || row->Bytes != name.Length ||
+                !RtlEqualMemory(row->Name, name.Buffer, name.Length)) continue;
+            *link = row->Next;
+            for (link = &names->ById[row->Ino % NAME_BUCKETS]; *link != row;) link = &(*link)->NextId;
+            *link = row->NextId;
+            return; /* Its memory stays with the page. */
+        }
+    }
+    F2DropNames(v);
 }
 
 /* Keep the listed parent separate from the spelling-sensitive lookup
@@ -211,8 +273,8 @@ static NTSTATUS SearchChild(F2_VCB *v, F2_NODE *node, PCUNICODE_STRING part, BOO
     BOOLEAN large = !node->inline_data && node->size > 2u * v->Fs.block_size;
     BOOLEAN indexed = FALSE, building = FALSE;
     CHILD_ROW *row = NULL;
+    ULONG hash = 0;
     if (large && !node->casefold && v->Names && v->Names->Ino == node->ino) {
-        ULONG hash;
         if (NT_SUCCESS(RtlHashUnicodeString(part, TRUE, HASH_STRING_ALGORITHM_X65599, &hash))) {
             indexed = TRUE;
             row = v->Names->Bucket[hash % NAME_BUCKETS];
@@ -240,6 +302,7 @@ static NTSTATUS SearchChild(F2_VCB *v, F2_NODE *node, PCUNICODE_STRING part, BOO
     }
     for (;;) {
         if (indexed) {
+            while (row && row->Hash != hash) row = row->Next;
             if (!row) break;
             candidate.Buffer = row->Name;
             candidate.Length = candidate.MaximumLength = row->Bytes;

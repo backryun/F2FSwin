@@ -686,8 +686,17 @@ For ordinary directories, a different Windows spelling can select a
 different bucket. During a full scan [the driver](path.c) can index one
 large directory per volume using Windows case-insensitive hashes. It
 publishes the index only after reaching the end. A matching hash still
-requires a name comparison. The index uses at most 2 MiB of name storage
+requires a name comparison. The index uses at most 8 MiB of name storage
 plus its bucket table. If allocation fails the scan continues without it.
+
+A new name needs such a scan, because a file whose name differs only in case
+must not exist. The index therefore outlasts changes to the volume. When a
+file is created, linked, renamed or deleted, [the driver](write.c) adds or
+removes its row right after the engine has changed the directory. Making a
+file takes about the same time in a directory with 100 or 20,000 files. The
+driver drops the whole index if a row is missing or cannot be added, if the
+directory changes during the listing that builds it, if its inode number
+returns for another directory, and after a failed write.
 
 [Directory queries](query.c) can build the same index. They include names
 skipped by a filter and extend only a contiguous scan starting at offset
@@ -699,7 +708,7 @@ directory, up to 512 UTF-16 code units including the final backslash.
 Opening another child with the same path spelling and case-sensitivity
 mode skips the walk from the root. The driver still resolves the child
 name and checks its inode. Relative opens and paths through symbolic links
-do not populate the prefix. Dropping the index discards the prefix too.
+do not populate the prefix. Any change to the volume discards the prefix.
 
 For directories larger than two blocks, enumeration also saves validated
 inode metadata in up to 64 paged pool allocations of 512 entries each
