@@ -5,7 +5,9 @@
  * blocks and allocation tables. Opening a path needs several of each, and
  * the parser itself keeps only a few pages. It checks a block from here
  * exactly like one from the disk. A copy stays right until the media is
- * verified again, since every write changes it too. Gate protects everything. */
+ * verified again, since every write changes it too. Everybody here holds Gate
+ * or a pin on Reads. Changes wait for these pins, and BlocksLock keeps readers
+ * from each other. */
 #define CHUNK_PAGES 16u /* 64 KiB of paged pool, allocated on demand */
 #define MAX_PAGES (CHUNK_PAGES * 256u) /* 16 MiB */
 #define BUCKETS 4096u
@@ -78,46 +80,55 @@ static VOID Keep(BLOCKS *b, uint64_t block, const uint8_t *data, BOOLEAN wanted)
     b->Bucket[block % BUCKETS] = (USHORT)page;
 }
 
-int F2CachedRead(F2_VCB *v, uint64_t block, uint32_t count, uint8_t *out)
+int F2CachedRead(F2_VCB *v, const F2_BLOCK_IO *io, F2_READ_BLOCKS read, void *context,
+                 uint64_t block, uint32_t count, uint8_t *out)
 {
-    BLOCKS *b = v->Blocks;
-    if (!b) {
-        b = v->Blocks = ExAllocatePool2(POOL_FLAG_PAGED, sizeof(*b), F2_TAG);
-        if (!b) return F2ReadDevice(v, block, count, out);
-        b->Limit = MAX_PAGES;
-    }
     uint32_t i = 0;
-    for (ULONG page; i < count && (page = Find(b, block + i)) != 0; ++i) {
-        b->Page[page - 1].Used = TRUE;
+    ExAcquirePushLockShared(&v->BlocksLock);
+    BLOCKS *b = v->Blocks;
+    for (ULONG page; b && i < count && (page = Find(b, block + i)) != 0; ++i) {
+        if (!b->Page[page - 1].Used) b->Page[page - 1].Used = TRUE;
         RtlCopyMemory(out + i * F2_BLOCK, PageData(b, page - 1), F2_BLOCK);
     }
+    ExReleasePushLockShared(&v->BlocksLock);
     if (i == count) return F2_OK;
 
     uint64_t first = block & ~(uint64_t)(AROUND - 1), end = v->Fs.bytes / F2_BLOCK;
     uint32_t total = end - first < AROUND ? (uint32_t)(end - first) : AROUND;
-    if (total < count || total > v->Io.BounceBlocks || block - first + count > total ||
-        F2ReadDevice(v, first, total, v->Io.Bounce) != F2_OK)
-        return F2ReadDevice(v, block, count, out); /* Report only the requested blocks. */
+    if (total < count || total > io->BounceBlocks || block - first + count > total ||
+        read(context, first, total, io->Bounce) != F2_OK)
+        return read(context, block, count, out); /* Report only the requested blocks. */
     /* The parser can pass the transfer buffer itself as the destination.
      * Keep the neighbors before the requested blocks move to its start. */
-    const uint8_t *data = v->Io.Bounce;
-    for (i = 0; i < total; ++i)
+    const uint8_t *data = io->Bounce;
+    ExAcquirePushLockExclusive(&v->BlocksLock);
+    if (!v->Blocks && (v->Blocks = ExAllocatePool2(POOL_FLAG_PAGED, sizeof(*b), F2_TAG)) != NULL)
+        v->Blocks->Limit = MAX_PAGES;
+    b = v->Blocks;
+    for (i = 0; b && i < total; ++i)
         Keep(b, first + i, data + i * F2_BLOCK, (BOOLEAN)(first + i >= block && first + i < block + count));
+    ExReleasePushLockExclusive(&v->BlocksLock);
     RtlMoveMemory(out, data + (block - first) * F2_BLOCK, count * F2_BLOCK);
     return F2_OK;
 }
 
-VOID F2UpdateBlock(F2_VCB *v, uint64_t block, const uint8_t *data)
+VOID F2UpdateBlocks(F2_VCB *v, uint64_t block, uint32_t count, const uint8_t *data)
 {
-    ULONG page = v->Blocks ? Find(v->Blocks, block) : 0;
-    if (page) RtlCopyMemory(PageData(v->Blocks, page - 1), data, F2_BLOCK);
+    ExAcquirePushLockExclusive(&v->BlocksLock);
+    for (uint32_t i = 0; v->Blocks && i < count; ++i) {
+        ULONG page = Find(v->Blocks, block + i);
+        if (page) RtlCopyMemory(PageData(v->Blocks, page - 1), data + i * F2_BLOCK, F2_BLOCK);
+    }
+    ExReleasePushLockExclusive(&v->BlocksLock);
 }
 
 VOID F2DropBlocks(F2_VCB *v)
 {
+    ExAcquirePushLockExclusive(&v->BlocksLock);
     BLOCKS *b = v->Blocks;
-    if (!b) return;
     v->Blocks = NULL;
+    ExReleasePushLockExclusive(&v->BlocksLock);
+    if (!b) return;
     for (ULONG i = 0; i < RTL_NUMBER_OF(b->Chunk) && b->Chunk[i]; ++i) ExFreePoolWithTag(b->Chunk[i], F2_TAG);
     ExFreePoolWithTag(b, F2_TAG);
 }

@@ -559,7 +559,8 @@ public static class Writes {
         Enormous(t);
         Cached(work + "\\", "cached reads of a changing file, on NTFS");
         Cached(t, "cached reads of a changing file");
-        Versions(t);
+        Versions(t, "no reader sees an older version", 512, 4, FileOptions.None);
+        Versions(t, "no unbuffered reader sees an older version", 4096, 8, (FileOptions)0x20000000);
         Space(root, t);
         Fragments(root, t);
         Quiet(root, t);
@@ -1460,19 +1461,21 @@ public static class Writes {
 
     // Each page repeats one number, which grows with every write, and has its
     // own number in front. A read that starts after a write has finished must
-    // not see an older number.
-    static void Versions(string t) {
-        Begin("no reader sees an older version");
-        const int Pages = 512, Page = 4096;
+    // not see an older number. Unbuffered reads of single pages run beside each
+    // other, every write moves the pages to other blocks, and frequent commits
+    // replace the tables that lead there.
+    static void Versions(string t, string name, int pages, int readers, FileOptions options) {
+        Begin(name);
+        const int Page = 4096;
         string path = t + "versions.bin";
-        File.WriteAllBytes(path, new byte[Pages * Page]);
-        int[] started = new int[Pages], finished = new int[Pages];
+        File.WriteAllBytes(path, new byte[pages * Page]);
+        int[] started = new int[pages], finished = new int[pages];
         List<Exception> errors = new List<Exception>();
         int writing = 2;
         long reads = 0;
-        Func<FileAccess, FileStream> open = access => new FileStream(path, FileMode.Open, access, FileShare.ReadWrite, 1);
+        Func<FileAccess, FileStream> open = access => new FileStream(path, FileMode.Open, access, FileShare.ReadWrite, 1, access == FileAccess.Read ? options : FileOptions.None);
         List<Thread> threads = new List<Thread>();
-        for (int n = 0; n < 6; ++n) {
+        for (int n = 0; n < 2 + readers; ++n) {
             int id = n;
             threads.Add(new Thread(() => {
                 try {
@@ -1481,7 +1484,7 @@ public static class Writes {
                     if (id < 2) {
                         using (FileStream f = open(FileAccess.ReadWrite))
                         for (int i = 0; i < 4000; ++i) {
-                            int count = r.Next(8) == 0 ? 1 + r.Next(40) : 1, first = id * Pages / 2 + r.Next(r.Next(2) == 0 ? 8 : Pages / 2 - count);
+                            int count = r.Next(8) == 0 ? 1 + r.Next(40) : 1, first = id * pages / 2 + r.Next(r.Next(2) == 0 ? 8 : pages / 2 - count);
                             for (int p = 0; p < count; ++p) {
                                 int value = ++started[first + p];
                                 for (int j = 4; j < Page; j += 4) Buffer.BlockCopy(BitConverter.GetBytes(value), 0, buffer, p * Page + j, 4);
@@ -1490,6 +1493,7 @@ public static class Writes {
                             f.Position = (long)first * Page;
                             f.Write(buffer, 0, count * Page);
                             for (int p = 0; p < count; ++p) Volatile.Write(ref finished[first + p], started[first + p]);
+                            if (options != FileOptions.None && i % 20 == 0) f.Flush(true);
                         }
                     } else {
                         int[] least = new int[100];
@@ -1497,7 +1501,7 @@ public static class Writes {
                         try {
                             for (int i = 0; Volatile.Read(ref writing) != 0; ++i) {
                                 int count = r.Next(10) == 0 ? 1 + r.Next(100) : r.Next(4) == 0 ? 16 : 1;
-                                int first = r.Next(2) * Pages / 2 + r.Next(r.Next(2) == 0 ? 8 : Pages / 2 - count);
+                                int first = r.Next(2) * pages / 2 + r.Next(r.Next(2) == 0 ? 8 : pages / 2 - count);
                                 for (int p = 0; p < count; ++p) least[p] = Volatile.Read(ref finished[first + p]);
                                 f.Position = (long)first * Page;
                                 Is(f.Read(buffer, 0, count * Page) == count * Page, "short read");

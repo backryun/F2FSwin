@@ -2322,8 +2322,10 @@ static int read_fragments(F2_VOLUME *v, const F2_NODE *node, uint8_t version,
         uint8_t *dest = scatter ? v->read_buffer : out + order[i] * v->block_size;
         if (!filled) {
             uint32_t units = v->block_size / F2_BLOCK;
+            v->reading_data = 1;
             int rc = run * units == 1 ? v->read_block(v->context, start, dest) :
                 v->read_blocks(v->context, (uint64_t)start * units, run * units, dest);
+            v->reading_data = 0;
             if (rc != F2_OK) return F2_IO;
         }
         if (scatter) {

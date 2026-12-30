@@ -2573,8 +2573,10 @@ static void ExtendedAttributes(void)
 static uint64_t deviceFault;
 static ULONG deviceCalls, deviceUnits;
 
-int F2ReadDevice(F2_VCB *v, uint64_t block, uint32_t count, uint8_t *out)
+static int ReadDevice(void *context, uint64_t block, uint32_t count, uint8_t *out)
 {
+    const F2_VCB *v = context;
+    Check(!pushLock); /* Others must not wait for the disk. */
     Check(count && block + count <= v->Fs.bytes / F2_BLOCK && (count == 1 || count <= v->Io.BounceBlocks));
     ++deviceCalls;
     deviceUnits += count;
@@ -2584,10 +2586,17 @@ int F2ReadDevice(F2_VCB *v, uint64_t block, uint32_t count, uint8_t *out)
     return F2_OK;
 }
 
+static int CachedRead(uint64_t block, uint32_t count, uint8_t *out)
+{
+    int code = F2CachedRead(&volume, &volume.Io, ReadDevice, &volume, block, count, out);
+    Check(!pushLock);
+    return code;
+}
+
 static void CachedBlock(uint64_t block, uint32_t count, uint8_t *out, ULONG calls)
 {
     ULONG before = deviceCalls;
-    Check(F2CachedRead(&volume, block, count, out) == F2_OK && deviceCalls - before == calls);
+    Check(CachedRead(block, count, out) == F2_OK && deviceCalls - before == calls);
     for (uint32_t i = 0; i < count * (F2_BLOCK / 8); ++i)
         Check(((uint64_t *)out)[i] == (block + i / (F2_BLOCK / 8)) * 1000 + i % (F2_BLOCK / 8));
 }
@@ -2617,8 +2626,8 @@ static void CachedBlocks(void)
     deviceFault = 58;
     CachedBlock(57, 1, out, 2);
     CachedBlock(57, 1, out, 2);
-    Check(F2CachedRead(&volume, 58, 1, out) == F2_IO);
-    Check(F2CachedRead(&volume, 56, 4, out) == F2_BATCH_IO);
+    Check(CachedRead(58, 1, out) == F2_IO);
+    Check(CachedRead(56, 4, out) == F2_BATCH_IO);
     deviceFault = MAXULONGLONG;
     CachedBlock(56, 4, out, 1);
     CachedBlock(60, 4, bounce, 0);
@@ -2639,14 +2648,27 @@ static void CachedBlocks(void)
     }
     CachedBlock(((uint64_t)1 << 28) - 1, 1, out, 1);
     Check(allocations == 257);
+    /* A change also reaches the copies, and only those. Another reader brings
+     * its own transfer buffer. */
+    memset(out, 0xa5, sizeof(out));
+    F2UpdateBlocks(&volume, 4, 2, out);
+    F2UpdateBlocks(&volume, 20000, 1, out);
+    ULONG calls = deviceCalls;
+    static DECLSPEC_ALIGN(8) uint8_t own[32 * F2_BLOCK], page[F2_BLOCK];
+    F2_BLOCK_IO other = {own, 32};
+    Check(F2CachedRead(&volume, &other, ReadDevice, &volume, 5, 1, page) == F2_OK && deviceCalls == calls);
+    Check(RtlEqualMemory(page, out, F2_BLOCK));
+    memset(bounce, 0x77, sizeof(bounce));
+    Check(F2CachedRead(&volume, &other, ReadDevice, &volume, 20000, 1, page) == F2_OK && deviceCalls == calls + 1);
+    Check(*(uint64_t *)page == 20000 * 1000 && bounce[0] == 0x77 && bounce[sizeof(bounce) - 1] == 0x77);
     F2DropBlocks(&volume);
     F2DropBlocks(&volume);
-    Check(!allocations && !volume.Blocks);
+    Check(!allocations && !volume.Blocks && !pushLock);
 
     /* Without memory for the index, a chunk or more chunks, reads still work. */
     for (ULONG i = 1; i <= 4; ++i) {
         failAllocation = i;
-        for (uint64_t n = 0; n < 512; ++n) Check(F2CachedRead(&volume, n * 5 % 512, 1, out) == F2_OK && *(uint64_t *)out == n * 5 % 512 * 1000);
+        for (uint64_t n = 0; n < 512; ++n) Check(CachedRead(n * 5 % 512, 1, out) == F2_OK && *(uint64_t *)out == n * 5 % 512 * 1000);
         Check(!failAllocation);
         F2DropBlocks(&volume);
         Check(!allocations);
@@ -2917,7 +2939,7 @@ static int Queue(ULONG block, ULONG count, ULONG64 value)
     return code;
 }
 
-/* As F2ReadDevice does it. */
+/* As the driver's F2ReadDevice does it. */
 static void Shows(ULONG block, ULONG count)
 {
     memset(page, 0xEE, sizeof(page));

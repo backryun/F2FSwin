@@ -35,6 +35,13 @@ int F2SendWrites(F2_VCB *v)
     return code;
 }
 
+BOOLEAN F2HasWrites(const F2_VCB *v)
+{
+    for (ULONG run = 0; run < F2_WRITE_RUNS; ++run)
+        if (v->Out.Run[run].Count) return TRUE;
+    return FALSE;
+}
+
 VOID F2DropWrites(F2_VCB *v)
 {
     for (ULONG run = 0; run < F2_WRITE_RUNS; ++run) v->Out.Run[run].Count = 0;

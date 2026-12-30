@@ -149,7 +149,7 @@ static int WriteBlocks(void *context, uint64_t block, uint32_t count, const uint
 {
     F2_VCB *v = context;
     if (F2QueueWrites(v, block, count, data) != F2_OK) return F2_IO;
-    for (uint32_t i = 0; i < count; ++i) F2UpdateBlock(v, block + i, data + i * F2_BLOCK);
+    F2UpdateBlocks(v, block, count, data);
     return F2_OK;
 }
 

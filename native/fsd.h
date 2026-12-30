@@ -106,6 +106,8 @@ typedef struct _F2_VCB {
     F2_BLOCK_IO Io;
     EX_RUNDOWN_REF Reads;
     struct _F2_READER *Readers[F2_MAX_READERS];
+    KEVENT ReaderFree; /* Set after a read while the owner of Gate waits for one of them. */
+    volatile LONG ReaderWanted;
     struct { PUCHAR Data; ULONG Bytes; } Workspace[F2_WORK_COUNT];
     ERESOURCE Gate;
     volatile BOOLEAN GateReads; /* The owner of Gate waits for the disk. */
@@ -166,6 +168,7 @@ typedef struct _F2_VCB {
     struct _F2_NAMES *Names;
     struct _F2_CHILDREN *Children;
     struct _F2_BLOCKS *Blocks;
+    EX_PUSH_LOCK BlocksLock;
     struct _F2_CONTENTS *Contents;
     EX_PUSH_LOCK ContentsLock; /* Changes need Gate as well. */
     struct _F2_INODE_ROW *Inodes[F2_INODE_BUCKETS];
@@ -264,8 +267,10 @@ VOID F2DropNames(F2_VCB *v);
 BOOLEAN F2FindChild(const F2_VCB *v, ULONG parent, BOOLEAN sensitive, PCUNICODE_STRING name, F2_NODE *node);
 VOID F2KeepChild(F2_VCB *v, ULONG parent, BOOLEAN sensitive, PCUNICODE_STRING name, const F2_NODE *node);
 VOID F2DropChildren(F2_VCB *v);
-/* Both take 4 KiB units and return parser codes. F2CachedRead needs PASSIVE_LEVEL. */
-int F2CachedRead(F2_VCB *v, uint64_t block, uint32_t count, uint8_t *out);
+/* Both take 4 KiB units and return parser codes. F2CachedRead needs PASSIVE_LEVEL
+ * and reads what is missing through the buffer of io. */
+int F2CachedRead(F2_VCB *v, const F2_BLOCK_IO *io, F2_READ_BLOCKS read, void *context,
+                 uint64_t block, uint32_t count, uint8_t *out);
 int F2ReadDevice(F2_VCB *v, uint64_t block, uint32_t count, uint8_t *out);
 NTSTATUS F2WriteDevice(F2_VCB *v, uint64_t block, uint32_t count, PVOID data);
 NTSTATUS F2FlushDevice(F2_VCB *v);
@@ -277,7 +282,7 @@ typedef struct {
 BOOLEAN F2CanDiscard(F2_VCB *v);
 NTSTATUS F2DiscardBlocks(F2_VCB *v, F2_DISCARD *request, ULONG count);
 VOID F2CopyLabel(const F2_VCB *v, PVPB vpb);
-VOID F2UpdateBlock(F2_VCB *v, uint64_t block, const uint8_t *data);
+VOID F2UpdateBlocks(F2_VCB *v, uint64_t block, uint32_t count, const uint8_t *data);
 VOID F2DropBlocks(F2_VCB *v);
 /* FALSE leaves the request to the normal read path. Both can release Gate. */
 BOOLEAN F2TrySmallRead(F2_VCB *v, const F2_NODE *node, const F2_VERITY *proof, uint64_t offset,
@@ -330,6 +335,7 @@ VOID F2DetachWriter(F2_VCB *v);
  * the disk without Gate, and before a flush. */
 int F2QueueWrites(F2_VCB *v, uint64_t block, uint32_t count, const uint8_t *data);
 int F2SendWrites(F2_VCB *v);
+BOOLEAN F2HasWrites(const F2_VCB *v);
 VOID F2DropWrites(F2_VCB *v);
 VOID F2FreeRecovery(F2_VOLUME *fs);
 BOOLEAN F2PatchBlocks(const F2_VCB *v, uint64_t block, uint32_t count, uint8_t *out);

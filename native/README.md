@@ -1103,9 +1103,8 @@ to the caller, even when disk order differs from file order.
 Compressed files, fs-verity, replay and orphan records use their existing
 read paths.
 
-On volumes without replay or orphan records, an ordinary read
-of at least one block in length that spans a block boundary in a
-file at least 128 KiB long can run while
+On volumes without replay or orphan records, an ordinary read of any
+length in a file at least 128 KiB long can run while
 another thread lists a directory or reads another file on the same
 volume. Other volumes use a 64 KiB request threshold for these files.
 For shorter files the request threshold is 128 KiB. At
@@ -1113,6 +1112,20 @@ For shorter files the request threshold is 128 KiB. At
 the volume lock and releases the lock for the block reads. Each reader
 has its own inode snapshot, parser cache, I/O status and transfer buffer.
 The driver allocates each reader on demand with a 128 KiB buffer.
+
+The caches of a reader hold only a few pages. At `PASSIVE_LEVEL` it therefore
+takes other metadata from the [raw blocks in memory](#file-name-lookup) that
+all requests share, and adds what it had to read. These blocks have a lock of
+their own, which nobody holds while waiting for the disk. A random read of a
+large file then usually takes a single disk request.
+
+Readers only see the disk. If blocks still wait to be written, a request of up
+to one block takes a reader only when at least two others wait for the volume
+lock. Sending those blocks for every small read would break up the writes.
+
+If all readers are busy and at least one of them only has a request of up to
+128 KiB, the next request waits for a free one. With the volume lock held, that
+takes less time than reading the disk itself.
 
 The first two readers can grow their buffers to 256 KiB, 512 KiB or
 1 MiB when both the request and the remaining file data are that large.
@@ -1193,10 +1206,10 @@ that fails on a compressed or fs-verity file, the driver repeats only the
 request itself without the cache. Damage elsewhere does not fail a read.
 
 Unbuffered I/O, larger requests and mounts with replay or orphan records
-bypass the cache. Small uncached requests,
+bypass the cache. Files below 128 KiB,
 inline data and all decoding and verification still use the locked
-parser. It also handles requests when all private readers are busy or
-unavailable.
+parser. It also handles requests when all private readers are busy with
+larger ones or unavailable.
 
 Allocation queries use the same pool for address walks covering at least
 4 MiB of a file. This includes sparse and compressed storage sizes and

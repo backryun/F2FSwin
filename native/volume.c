@@ -345,6 +345,11 @@ VOID F2AcquireGate(F2_VCB *v)
     F2NoticeSleep(v);
 }
 
+static int SharedBlocks(void *context, uint64_t block, uint32_t count, uint8_t *out)
+{
+    return F2ReadDevice(context, block, count, out);
+}
+
 /* The parser reads its metadata one filesystem block at a time. File data
  * would only push it out, since Windows caches that itself. Mounting and
  * verification must see the disk. */
@@ -352,7 +357,7 @@ static int ReadMetadata(F2_VCB *v, uint64_t block, uint32_t count, uint8_t *out)
 {
     if (v->Verifying || v->Fs.reading_data || KeGetCurrentIrql() != PASSIVE_LEVEL)
         return F2ReadDevice(v, block, count, out);
-    return F2CachedRead(v, block, count, out);
+    return F2CachedRead(v, &v->Io, SharedBlocks, v, block, count, out);
 }
 
 static int ReadBlocks(void *context, uint64_t block, uint32_t count, uint8_t *out)
@@ -379,13 +384,14 @@ typedef struct _F2_READER {
     F2_BLOCK_IO Io;
     F2_TRANSFER Transfers[F2_MAX_READ_RUNS];
     F2_NODE Node;
-    const F2_VCB *Volume;
+    F2_VCB *Volume;
     volatile LONG Busy;
     BOOLEAN CanGrow;
+    BOOLEAN Brief; /* It only does a small read. */
     ULONG Epoch;
 } F2_READER;
 
-static int PrivateBlocks(void *context, uint64_t block, uint32_t count, uint8_t *out)
+static int PrivateDevice(void *context, uint64_t block, uint32_t count, uint8_t *out)
 {
     F2_READER *reader = context;
     F2_TRANSFER transfer;
@@ -396,9 +402,24 @@ static int PrivateBlocks(void *context, uint64_t block, uint32_t count, uint8_t 
     return FinishRead(&reader->Io, FinishTransfer(&transfer), count, out);
 }
 
+/* As ReadMetadata. The pin of this reader keeps the shared copies right. */
+static int PrivateMetadata(F2_READER *reader, uint64_t block, uint32_t count, uint8_t *out)
+{
+    if (reader->Fs.reading_data || KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return PrivateDevice(reader, block, count, out);
+    return F2CachedRead(reader->Volume, &reader->Io, PrivateDevice, reader, block, count, out);
+}
+
+static int PrivateBlocks(void *context, uint64_t block, uint32_t count, uint8_t *out)
+{
+    F2_READER *reader = context;
+    if (count > 1 && count == reader->Fs.block_size / F2_BLOCK) return PrivateMetadata(reader, block, count, out);
+    return PrivateDevice(reader, block, count, out);
+}
+
 static int PrivateBlock(void *context, uint64_t block, uint8_t *out)
 {
-    return PrivateBlocks(context, block, 1, out);
+    return PrivateMetadata(context, block, 1, out);
 }
 
 /* All allocations precede the first submission. On a resource shortage
@@ -473,13 +494,18 @@ static VOID GrowReadBuffer(F2_READER *reader, uint64_t bytes)
 static VOID CopyVolume(const F2_VCB *v, F2_READER *reader);
 
 /* Gate protects insertion and removal. Busy lets a reader hand its slot
- * back before taking Gate, even when a verifier is waiting for the pin. */
-static F2_READER *ClaimReader(F2_VCB *v)
+ * back before taking Gate, even when a verifier is waiting for the pin.
+ * Without a free one, say whether one will be soon. */
+static F2_READER *FindReader(F2_VCB *v, BOOLEAN *soon)
 {
+    *soon = FALSE;
     for (ULONG i = 0; i < F2_MAX_READERS; ++i) {
         F2_READER *reader = v->Readers[i];
         if (reader) {
-            if (InterlockedCompareExchange(&reader->Busy, 1, 0) != 0) continue;
+            if (InterlockedCompareExchange(&reader->Busy, 1, 0) != 0) {
+                if (reader->Brief) *soon = TRUE;
+                continue;
+            }
             if (reader->Epoch != v->ReadEpoch) CopyVolume(v, reader);
             return reader;
         }
@@ -501,6 +527,23 @@ static F2_READER *ClaimReader(F2_VCB *v)
     return NULL;
 }
 
+/* When all are busy with small reads, one of them is free long before this
+ * request could read the disk itself, with Gate held and everybody waiting.
+ * Handing back a slot takes neither Gate nor memory. */
+static F2_READER *ClaimReader(F2_VCB *v)
+{
+    BOOLEAN soon;
+    F2_READER *reader = FindReader(v, &soon);
+    if (reader || !soon) return reader;
+    InterlockedExchange(&v->ReaderWanted, 1);
+    v->GateReads = TRUE;
+    while ((reader = FindReader(v, &soon)) == NULL && soon)
+        KeWaitForSingleObject(&v->ReaderFree, Executive, KernelMode, FALSE, NULL);
+    v->GateReads = FALSE;
+    InterlockedExchange(&v->ReaderWanted, 0);
+    return reader;
+}
+
 /* Gate prevents new claims. Do not release or replace the recovery arrays
  * while a reader can still reference them. Invalidate even on failed verify. */
 VOID F2DrainReads(F2_VCB *v)
@@ -517,11 +560,11 @@ VOID F2DrainReads(F2_VCB *v)
     ExReInitializeRundownProtection(&v->Reads);
 }
 
-static F2_READER *BeginPrivateRead(F2_VCB *v, const F2_NODE *node)
+static F2_READER *BeginPrivateRead(F2_VCB *v, const F2_NODE *node, uint64_t length)
 {
     /* Plain paging reads can enter at APC_LEVEL. The reader, parser
      * snapshot and transfer storage are nonpaged. Neither the shared
-     * decoder nor the paged directory cache can be used here. */
+     * decoder nor a paged cache can be used there. */
     if (KeGetCurrentIrql() > APC_LEVEL || !v->Fs.read_blocks) return NULL;
     /* These readers only see the disk. Changes wait for them to finish. */
     if (v->Writer && F2SendWrites(v) != F2_OK) return NULL;
@@ -532,6 +575,7 @@ static F2_READER *BeginPrivateRead(F2_VCB *v, const F2_NODE *node)
         return NULL;
     }
     reader->Node = *node;
+    reader->Brief = (BOOLEAN)(length <= F2_DEFAULT_READ_BLOCKS * F2_BLOCK);
     ExReleaseResourceLite(&v->Gate);
     return reader;
 }
@@ -539,6 +583,7 @@ static F2_READER *BeginPrivateRead(F2_VCB *v, const F2_NODE *node)
 static VOID EndPrivateRead(F2_VCB *v, F2_READER *reader)
 {
     InterlockedExchange(&reader->Busy, 0);
+    if (ReadAcquire(&v->ReaderWanted)) KeSetEvent(&v->ReaderFree, IO_NO_INCREMENT, FALSE);
     ExReleaseRundownProtection(&v->Reads);
     F2AcquireGate(v);
 }
@@ -553,7 +598,7 @@ NTSTATUS F2ScanAllocation(F2_VCB *v, const F2_NODE *node, uint64_t offset, uint6
     F2_READER *reader = NULL;
     if (offset < node->size && min(length, node->size - offset) >= 4u * 1024 * 1024 &&
         (storage || (!node->inline_data && !node->cluster_pages && !node->verity)))
-        reader = BeginPrivateRead(v, node);
+        reader = BeginPrivateRead(v, node, length);
     NTSTATUS status;
     __try {
         F2_VOLUME *fs = reader ? &reader->Fs : &v->Fs;
@@ -578,7 +623,7 @@ BOOLEAN F2ReadWhole(F2_VCB *v, const F2_NODE *node, const F2_VERITY *proof, PUCH
     /* With Gate held, the parser can use the cached metadata. Let others in
      * only when they are waiting. */
     if (!proof && !node->compression && !node->cluster_pages && node->size > v->Fs.block_size &&
-        ExGetExclusiveWaiterCount(&v->Gate)) reader = BeginPrivateRead(v, node);
+        ExGetExclusiveWaiterCount(&v->Gate)) reader = BeginPrivateRead(v, node, node->size);
     __try {
         if (F2TryInlineRead(v, node, 0, out, size, &done, 0, 0)) rc = F2_OK;
         else if (proof) rc = f2_read_verified(&v->Fs, node, proof, 0, out, size, &done, &irp->Cancel);
@@ -593,21 +638,19 @@ BOOLEAN F2ReadWhole(F2_VCB *v, const F2_NODE *node, const F2_VERITY *proof, PUCH
 BOOLEAN F2TryPrivateRead(F2_VCB *v, const F2_NODE *node, uint64_t offset, PUCHAR out,
                          uint32_t length, uint32_t *done, PIRP irp, NTSTATUS *status)
 {
-    /* A request spanning two blocks can overlap their transfers even
-     * when only the first or last few bytes of a block are needed. */
     ULONG minimum = F2_DEFAULT_READ_BLOCKS * F2_BLOCK;
-    if (node->size >= minimum) {
-        minimum = 64u * 1024u;
-        if (!v->Fs.recovery.count && !v->Fs.recovery.orphan_count)
-            minimum = v->Fs.block_size + ((offset & (v->Fs.block_size - 1)) == 0);
-    }
+    if (node->size >= minimum)
+        minimum = v->Fs.recovery.count || v->Fs.recovery.orphan_count ? 64u * 1024u : 1;
     BOOLEAN paging = BooleanFlagOn(irp->Flags, IRP_PAGING_IO);
     if (node->inline_data || node->verity || node->compression || node->cluster_pages ||
         node->unsupported || length < minimum) return FALSE;
     if (paging) {
         if (!irp->MdlAddress || v->Fs.recovery.count || v->Fs.recovery.orphan_count) return FALSE;
     } else if (KeGetCurrentIrql() != PASSIVE_LEVEL) return FALSE;
-    F2_READER *reader = BeginPrivateRead(v, node);
+    /* A reader needs all waiting blocks on the disk. Do not send them for a
+     * small request, unless several others wait for Gate. */
+    if (length <= v->Fs.block_size && F2HasWrites(v) && ExGetExclusiveWaiterCount(&v->Gate) < 2) return FALSE;
+    F2_READER *reader = BeginPrivateRead(v, node, length);
     if (!reader) return FALSE;
     __try {
         if (!paging && reader->CanGrow && offset < reader->Node.size && !irp->Cancel)
@@ -859,6 +902,8 @@ static NTSTATUS MountVolume(PDRIVER_OBJECT driver, PIO_STACK_LOCATION stack)
     InitializeListHead(&v->Kept);
     InitializeListHead(&v->Notify);
     ExInitializePushLock(&v->ContentsLock);
+    ExInitializePushLock(&v->BlocksLock);
+    KeInitializeEvent(&v->ReaderFree, SynchronizationEvent, FALSE);
     ExInitializeRundownProtection(&v->Lifetime);
     ExInitializeRundownProtection(&v->Reads);
     __try {
