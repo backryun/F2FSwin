@@ -175,10 +175,9 @@ namespace F2FSwin
             });
             Log.Write("driver installed, replaced=" + !same + " loaded=" + loaded);
             if (loaded && !same)
-            {
                 Registry.LocalMachine.CreateSubKey(Replaced, RegistryKeyPermissionCheck.Default, RegistryOptions.Volatile).Dispose();
-                return false;
-            }
+            // Also when setup already replaced the file and runs again.
+            if (loaded && Outdated) return false;
             TurnOn();
             return true;
         }
