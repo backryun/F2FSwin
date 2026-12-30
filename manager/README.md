@@ -58,8 +58,11 @@ Secure Boot still on, nothing happens until you turn it off or cancel. Go
 back with **Open settings...**, because that also suspends BitLocker again.
 
 To update, open the new `F2FSwin.exe` and choose **Update...**. The older
-driver keeps working until Windows restarts. If the new version has the same
-driver, no restart is needed.
+driver keeps working until Windows restarts. **Shut down** is not enough if
+fast startup is on, because Windows then keeps the driver in memory. If you
+come from 0.8.0 or older, do not start Linux before that restart. Those
+drivers overwrite what Linux changed in between. If the new version has the
+same driver, no restart is needed.
 
 ## On and off
 

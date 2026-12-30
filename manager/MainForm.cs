@@ -202,7 +202,8 @@ namespace F2FSwin
             else if (on && (Driver.Outdated || !control.Writes))
             {
                 Say(get("The update is not finished", "업데이트가 아직 끝나지 않았습니다"),
-                    get("The older driver keeps working until Windows restarts.", "Windows를 다시 시작할 때까지는 이전 드라이버가 동작합니다."));
+                    get("The older driver keeps working until Windows restarts. Shutting down may not be enough.",
+                        "Windows를 다시 시작할 때까지는 이전 드라이버가 동작합니다. PC를 종료했다가 켜는 것으로는 부족할 수 있습니다."));
                 Offer(main, get("Restart...", "다시 시작..."), () => Restart(Setup.After.Restart, Reason.Update));
                 Offer(other, get("Turn off", "끄기"), () => Work(() => InUse(Driver.TurnOff())));
             }
@@ -352,7 +353,8 @@ namespace F2FSwin
             text += "\n\n" + (removing ?
                 get("The driver, the program and the test signing setting are removed.", "드라이버와 프로그램을 제거하고 테스트 서명 설정을 되돌립니다.") :
                 firmware ? get("The rest is automatic. Windows restarts once more on its own.", "나머지는 자동입니다. Windows가 스스로 한 번 더 다시 시작한 뒤 설치가 끝납니다.") :
-                reason == Reason.Update ? get("The new driver starts with Windows. Until then the old one keeps working.", "새 드라이버는 다시 시작한 뒤 적용됩니다. 그때까지는 이전 드라이버가 계속 동작합니다.") :
+                reason == Reason.Update ? get("The new driver takes over after a restart. Until then the old one keeps working. Shutting down may not be enough.",
+                    "새 드라이버는 다시 시작한 뒤 적용됩니다. 그때까지는 이전 드라이버가 계속 동작합니다. PC를 종료했다가 켜는 것으로는 부족할 수 있습니다.") :
                 get("Setup finishes by itself.", "설치는 자동으로 끝납니다."));
             if (reason == Reason.Install)
                 text += "\n\n" + get("With test signing on, Windows also accepts other drivers with test signatures, and some games refuse to start.",
