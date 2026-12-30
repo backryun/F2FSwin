@@ -107,7 +107,7 @@ static int recover_orphans(F2_VOLUME *v, const uint8_t *head, F2_GROW grow)
         int status = map_node(v, ino, ino, 0, INODE_PAGE, &block, NULL);
         if (status != F2_OK) return status;
         F2_NODE node;
-        status = parse_inode(v, ino, block, v->scratch[INODE_PAGE], 1, &node);
+        status = parse_inode(v, ino, block, v->scratch[INODE_PAGE], INODE_ORPHAN, &node);
         if (status != F2_OK) return status;
     }
     v->recovery.orphan_count = total;

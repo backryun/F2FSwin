@@ -562,6 +562,13 @@ static int look_node(F2_WRITER *w, uint32_t nid, uint32_t ino, uint32_t offset, 
     return map_node(w->v, nid, ino, offset, slot, &out->block, &out->version);
 }
 
+/* For an inode from look_node. */
+static int parse_node(const F2_WRITER *w, const F2_DIRTY *inode, F2_NODE *out)
+{
+    return parse_inode(w->v, inode->ino, inode->block, inode->page,
+                       find_dirty(w, inode->ino) ? INODE_CHANGED : 0, out);
+}
+
 static int expect_owners(F2_WRITER *w, const uint32_t owner[QUOTA_KINDS]);
 
 /* The returned pointer expires when another node becomes dirty. Its page
@@ -663,6 +670,8 @@ static int drop_data(F2_WRITER *w, uint32_t address, const F2_DIRTY *node, uint3
     return count_block(w, node->ino, 0);
 }
 
+/* Only on the way to the disk. Nobody checks the inodes that are still in
+ * memory, and this would take a good part of the time of every small write. */
 static void seal_inode(const F2_VOLUME *v, uint8_t *p)
 {
     if (!(v->features & FEATURE_INODE_CHECKSUM) || !(p[3] & INODE_FLAG_EXTRA) ||
@@ -982,7 +991,7 @@ static int open_file(F2_WRITER *w, uint32_t ino, F2_NODE *node, uint8_t **page)
 {
     F2_DIRTY inode, *changed;
     int status = look_node(w, ino, ino, 0, INODE_PAGE, &inode);
-    if (status == F2_OK) status = parse_inode(w->v, ino, inode.block, inode.page, 0, node);
+    if (status == F2_OK) status = parse_node(w, &inode, node);
     if (status != F2_OK) return status;
     if (is_fixed_file(node, inode.page)) return F2_UNSUPPORTED;
     status = check_room(w, data_step, w->keep);
@@ -1010,19 +1019,17 @@ static int leave_inode(F2_WRITER *w, F2_NODE *node, uint8_t *p)
     /* The addresses start one word earlier than inline contents. */
     memset(p + node->data_start - 4, 0, 4 + (size_t)inline_capacity(node));
     p[3] = (uint8_t)(p[3] & ~(INODE_INLINE_DATA | INODE_DATA_EXIST));
-    seal_inode(v, p);
-    status = parse_inode(v, node->ino, node->block, p, 0, node);
+    status = parse_inode(v, node->ino, node->block, p, INODE_CHANGED, node);
     return status == F2_OK && bytes ? replace_page(w, node, 0, 0, w->spare, bytes) : status;
 }
 
-static void finish_inode(const F2_VOLUME *v, uint8_t *p, uint64_t size, const F2_TIME *now)
+static void finish_inode(uint8_t *p, uint64_t size, const F2_TIME *now)
 {
     put64(p + 16, size);
     put64(p + 40, (uint64_t)now->seconds);
     put64(p + 48, (uint64_t)now->seconds);
     put32(p + 60, now->nanoseconds);
     put32(p + 64, now->nanoseconds);
-    seal_inode(v, p);
 }
 
 static int write_file(F2_WRITER *w, uint32_t ino, uint64_t offset, const uint8_t *data,
@@ -1052,8 +1059,7 @@ static int write_file(F2_WRITER *w, uint32_t ino, uint64_t offset, const uint8_t
         if (status == F2_OK) status = replace_page(w, &node, (offset + *done) / v->block_size, within, data + *done, bytes);
         if (status == F2_OK) *done += bytes;
     }
-    if (*done) finish_inode(v, p, offset + *done > node.size ? offset + *done : node.size, now);
-    else seal_inode(v, p);
+    if (*done) finish_inode(p, offset + *done > node.size ? offset + *done : node.size, now);
     return status;
 }
 
@@ -1073,8 +1079,7 @@ static int resize_file(F2_WRITER *w, uint32_t ino, uint64_t size, const F2_TIME 
     } else if (status == F2_OK) {
         status = trim(w, &node);
     }
-    if (status == F2_OK) finish_inode(v, p, size, now);
-    else seal_inode(v, p);
+    if (status == F2_OK) finish_inode(p, size, now);
     return status;
 }
 
@@ -1240,11 +1245,9 @@ static void put_name(uint8_t *p, uint32_t bytes, uint32_t slot, const F2_NAME *n
 }
 
 /* Store the page of names in the transfer buffer, or just the inode. */
-static int store_names(F2_WRITER *w, const F2_NODE *dir, uint8_t *inode, uint64_t page)
+static int store_names(F2_WRITER *w, const F2_NODE *dir, uint64_t page)
 {
-    int status = dir->inline_data ? F2_OK : replace_page(w, dir, page, 0, w->block, w->v->block_size);
-    seal_inode(w->v, inode);
-    return status;
+    return dir->inline_data ? F2_OK : replace_page(w, dir, page, 0, w->block, w->v->block_size);
 }
 
 /* The names of a directory that no longer fit into its inode keep their
@@ -1267,9 +1270,8 @@ static int expand_directory(F2_WRITER *w, F2_NODE *dir, uint8_t *inode)
     inode[3] = (uint8_t)(inode[3] & ~INODE_INLINE_NAMES);
     put64(inode + 16, v->block_size);
     put32(inode + 72, 1);
-    seal_inode(v, inode);
-    int status = parse_inode(v, dir->ino, dir->block, inode, 0, dir);
-    return status == F2_OK ? store_names(w, dir, inode, 0) : status;
+    int status = parse_inode(v, dir->ino, dir->block, inode, INODE_CHANGED, dir);
+    return status == F2_OK ? store_names(w, dir, 0) : status;
 }
 
 /* room comes from find_name, for a name that is not there yet. */
@@ -1295,7 +1297,7 @@ static int add_name(F2_WRITER *w, F2_NODE *dir, uint8_t *inode, const F2_NAME *n
         put64(inode + 16, dir->size);
         if (le32(inode + 72) <= room.level) put32(inode + 72, room.level + 1);
     }
-    return store_names(w, dir, inode, room.page);
+    return store_names(w, dir, room.page);
 }
 
 /* Give back a page in the middle. Its node stays, even if it is empty. */
@@ -1323,10 +1325,8 @@ static int remove_name(F2_WRITER *w, const F2_NODE *dir, uint8_t *inode, const F
     for (uint32_t i = spot->slot; i < spot->slot + name_slots(length); ++i)
         p[i / 8] &= (uint8_t)~(1u << (i % 8));
     for (uint32_t i = 0; i < at.slots; ++i) used += (uint32_t)entry_bit(p, i);
-    if (used || dir->inline_data) return store_names(w, dir, inode, spot->page);
-    status = drop_page(w, dir, spot->page);
-    seal_inode(w->v, inode);
-    return status;
+    if (used || dir->inline_data) return store_names(w, dir, spot->page);
+    return drop_page(w, dir, spot->page);
 }
 
 /* Which directory and name an inode belongs to, for Linux's own recovery. */
@@ -1351,7 +1351,7 @@ static int redirect_name(F2_WRITER *w, const F2_NODE *dir, uint8_t *inode, const
     put32(record + 4, ino);
     record[10] = type;
     if (origin) set_origin(origin, dir->ino, p + at.names + spot->slot * NAME_SLOT, le16(record + 8));
-    return store_names(w, dir, inode, spot->page);
+    return store_names(w, dir, spot->page);
 }
 
 /* F2_END if there is nothing but the directory itself and its parent. */
@@ -1386,7 +1386,7 @@ static int look_inode(F2_WRITER *w, uint32_t ino, F2_NODE *node, const uint8_t *
 {
     F2_DIRTY inode;
     int status = look_node(w, ino, ino, 0, INODE_PAGE, &inode);
-    if (status == F2_OK) status = parse_inode(w->v, ino, inode.block, inode.page, 0, node);
+    if (status == F2_OK) status = parse_node(w, &inode, node);
     *page = inode.page;
     return status;
 }
@@ -1475,7 +1475,6 @@ static int replace_xattrs(F2_WRITER *w, uint32_t ino, const uint8_t *entries, ui
     w->ops.release(w->ops.context, area);
     if (status != F2_OK) return status;
     touch(p, 1, now);
-    seal_inode(v, p);
     return F2_OK;
 }
 
@@ -1532,7 +1531,6 @@ static int make_inode(F2_WRITER *w, const F2_NODE *parent, const uint8_t *from, 
     }
     put32(p + 80, flags);
     set_origin(p, parent->ino, name->name, name->length);
-    seal_inode(v, p);
     *ino = node->nid;
     uint32_t payer[QUOTA_KINDS];
     read_owners(p, payer);
@@ -1576,7 +1574,6 @@ static int create_inode(F2_WRITER *w, uint32_t parent, const uint8_t *text, uint
     if (type == F2_DENTRY_DIRECTORY) add_links(inode, 1);
     touch(inode, 1, now);
     touch(inode, 2, now);
-    seal_inode(w->v, inode);
     return F2_OK;
 }
 
@@ -1632,7 +1629,6 @@ static int drop_link(F2_WRITER *w, uint32_t ino, const F2_TIME *now)
     if (node.kind != F2_DIR && node.links > 1) {
         add_links(inode, UINT32_MAX);
         touch(inode, 1, now);
-        seal_inode(w->v, inode);
         return F2_OK;
     }
     return drop_inode(w, &node);
@@ -1657,7 +1653,6 @@ static int unlink_name(F2_WRITER *w, uint32_t parent, const uint8_t *text, uint3
     if (node.kind == F2_DIR) add_links(inode, UINT32_MAX);
     touch(inode, 1, now);
     touch(inode, 2, now);
-    seal_inode(w->v, inode);
     return drop_link(w, found.ino, now);
 }
 
@@ -1761,9 +1756,6 @@ static int rename_name(F2_WRITER *w, uint32_t old_parent, const uint8_t *old_tex
         touch(source, i, now);
         touch(dest, i, now);
     }
-    seal_inode(v, inode);
-    seal_inode(v, source);
-    seal_inode(v, dest);
     return F2_OK;
 }
 
@@ -1779,7 +1771,7 @@ static int link_name(F2_WRITER *w, uint32_t ino, uint32_t parent, const uint8_t 
     uint8_t *folder = NULL, *inode = NULL;
     int status = look_directory(w, parent, &dir, &look);
     if (status == F2_OK) status = look_node(w, ino, ino, 0, NODE_PAGE, &target);
-    if (status == F2_OK) status = parse_inode(v, ino, target.block, target.page, 0, &node);
+    if (status == F2_OK) status = parse_node(w, &target, &node);
     if (status != F2_OK) return status;
     if (node.kind == F2_DIR || !node.links || node.links == UINT32_MAX || (le32(target.page + 80) & INODE_FIXED) ||
         (target.page[2] & INODE_ADVICE_ENCRYPTED) || is_foreign(look, project_of(target.page))) return F2_UNSUPPORTED;
@@ -1797,8 +1789,6 @@ static int link_name(F2_WRITER *w, uint32_t ino, uint32_t parent, const uint8_t 
     touch(inode, 1, now);
     touch(folder, 1, now);
     touch(folder, 2, now);
-    seal_inode(v, inode);
-    seal_inode(v, folder);
     return F2_OK;
 }
 
@@ -1863,8 +1853,7 @@ static int turn_into_link(F2_WRITER *w, uint32_t parent, const uint8_t *text, ui
         add_links(folder, UINT32_MAX);
     }
     put16(inode, 0x81ffu); /* Contents go to files only. */
-    seal_inode(v, inode);
-    status = parse_inode(v, node.ino, node.block, inode, 0, &node);
+    status = parse_inode(v, node.ino, node.block, inode, INODE_CHANGED, &node);
     if (status == F2_OK && bytes <= inline_capacity(&node)) {
         memcpy(inode + node.data_start, target, bytes);
         inode[3] |= INODE_DATA_EXIST;
@@ -1875,10 +1864,9 @@ static int turn_into_link(F2_WRITER *w, uint32_t parent, const uint8_t *text, ui
     if (status == F2_OK) status = redirect_name(w, &dir, folder, &found, node.ino, F2_DENTRY_SYMLINK, NULL);
     if (status != F2_OK) return status == F2_FULL ? F2_BAD : status;
     put16(inode, 0xa1ffu);
-    finish_inode(v, inode, bytes, now);
+    finish_inode(inode, bytes, now);
     touch(folder, 1, now);
     touch(folder, 2, now);
-    seal_inode(v, folder);
     return F2_OK;
 }
 
@@ -1886,7 +1874,7 @@ static int turn_into_link(F2_WRITER *w, uint32_t parent, const uint8_t *text, ui
 static int refresh_root(F2_WRITER *w)
 {
     const F2_DIRTY *root = find_dirty(w, 3);
-    return root ? parse_inode(w->v, 3, root->block, root->page, 0, &w->v->root) : F2_OK;
+    return root ? parse_inode(w->v, 3, root->block, root->page, INODE_CHANGED, &w->v->root) : F2_OK;
 }
 
 static int finish_request(F2_WRITER *w, int status)
@@ -1940,7 +1928,6 @@ static int set_status(F2_WRITER *w, uint32_t ino, const F2_STATUS *new)
         put32(p + 380, new->created->nanoseconds);
     }
     if (new->permissions) put16(p, (node.mode & 0xf000u) | (*new->permissions & 0xfffu));
-    seal_inode(w->v, p);
     return F2_OK;
 }
 
@@ -2060,9 +2047,7 @@ static int move_data(F2_WRITER *w, unsigned index, uint32_t address, const uint8
     if (status == F2_OK && hinted) {
         status = change_node(w, node.ino, node.ino, 0, &changed);
         if (status == F2_OK) memset(changed->page + INODE_EXTENT, 0, 12);
-        if (status == F2_OK) seal_inode(v, changed->page);
     }
-    if (status == F2_OK && nid == node.ino) seal_inode(v, page);
     return status == F2_OK ? F2_OK : F2_IO;
 }
 

@@ -234,7 +234,6 @@ static int redo_name(F2_WRITER *w, const F2_LOG_NODE *r, const F2_TIME *now)
     if (status != F2_OK) return status;
     touch(folder, 1, now);
     touch(folder, 2, now);
-    seal_inode(w->v, folder);
     return r->replaced ? drop_link(w, r->replaced, now) : F2_OK;
 }
 
@@ -244,7 +243,8 @@ static int drop_orphan(F2_WRITER *w, uint32_t ino)
     F2_NODE node;
     uint8_t *inode;
     int status = change_inode(w, ino, &inode);
-    if (status == F2_OK) status = parse_inode(w->v, ino, find_dirty(w, ino)->block, inode, 1, &node);
+    if (status == F2_OK) status = parse_inode(w->v, ino, find_dirty(w, ino)->block, inode,
+                                               INODE_ORPHAN | INODE_CHANGED, &node);
     if (status == F2_OK && (le32(inode + 80) & INODE_ALIAS)) status = F2_UNSUPPORTED;
     return status == F2_OK ? drop_inode(w, &node) : status;
 }
@@ -273,7 +273,6 @@ static int redo_view(F2_WRITER *w, const F2_RECOVERY *view, const F2_TIME *now)
         const F2_LOG_NODE *r = &v->log[v->by_nid[i]];
         uint8_t *inode = find_dirty(w, r->ino)->page;
         memset(inode + INODE_EXTENT, 0, 12);
-        seal_inode(v, inode);
         if (r->nid != r->ino) continue;
         /* Linux counted the blocks as well. If something went away that the
          * log does not show, the file would get old contents back. Only the

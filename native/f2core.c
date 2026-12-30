@@ -1068,8 +1068,12 @@ static uint64_t dense_blocks(const F2_VOLUME *v, const F2_NODE *node, uint64_t p
     return blocks;
 }
 
+/* What only the caller knows about an inode: it has no name any more, or the
+ * write engine has changed it and leaves its checksum to the commit. */
+enum { INODE_ORPHAN = 1, INODE_CHANGED = 2 };
+
 static int parse_inode(F2_VOLUME *v, uint32_t ino, uint32_t address, const uint8_t *p,
-                       int orphan, F2_NODE *out)
+                       unsigned state, F2_NODE *out)
 {
     F2_NODE node = {0};
     node.block = address;
@@ -1087,7 +1091,7 @@ static int parse_inode(F2_VOLUME *v, uint32_t ino, uint32_t address, const uint8
     }
     if ((v->features & FEATURE_FLEX_XATTR) != 0 && extra == 0)
         return F2_BAD;
-    if ((v->features & FEATURE_INODE_CHECKSUM) != 0 && extra >= 12) {
+    if (!(state & INODE_CHANGED) && (v->features & FEATURE_INODE_CHECKSUM) != 0 && extra >= 12) {
         static const uint8_t zero[4] = {0};
         uint32_t crc = crc32(v->seed, p + NODE_FOOTER(v) + 4, 4);
         crc = crc32(crc, p + 68, 4);
@@ -1108,7 +1112,7 @@ static int parse_inode(F2_VOLUME *v, uint32_t ino, uint32_t address, const uint8
     default: node.kind = F2_SPECIAL; break;
     }
     node.links = le32(p + 12);
-    if ((node.links == 0) != orphan || (node.kind == F2_DIR && node.links == 1))
+    if ((node.links == 0) != ((state & INODE_ORPHAN) != 0) || (node.kind == F2_DIR && node.links == 1))
         return F2_BAD;
     node.unsupported = (p[2] & INODE_ADVICE_ENCRYPTED) != 0 ||
         node.kind == F2_SPECIAL;
@@ -1217,12 +1221,20 @@ static int parse_inode(F2_VOLUME *v, uint32_t ino, uint32_t address, const uint8
     return F2_OK;
 }
 
+static int is_changed_node(const F2_VOLUME *v, uint32_t nid)
+{
+    uint32_t owner, block;
+    const uint8_t *page;
+    uint8_t version;
+    return v->pending && v->pending->node(v->pending->writer, nid, &owner, &page, &block, &version) == F2_OK;
+}
+
 int f2_inode(F2_VOLUME *v, uint32_t ino, F2_NODE *out)
 {
     uint32_t address;
     int status = map_node(v, ino, ino, 0, INODE_PAGE, &address, NULL);
     if (status != F2_OK) return status;
-    return parse_inode(v, ino, address, v->scratch[INODE_PAGE], 0, out);
+    return parse_inode(v, ino, address, v->scratch[INODE_PAGE], is_changed_node(v, ino) ? INODE_CHANGED : 0, out);
 }
 
 /* Only follow consecutive inode mappings on the requested NAT page and

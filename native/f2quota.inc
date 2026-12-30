@@ -172,7 +172,6 @@ static int store_accounts(F2_WRITER *w, uint32_t first)
     }
     if (status == F2_OK) status = change_inode(w, node.ino, &inode);
     if (status == F2_OK) status = replace_page(w, &node, page, 0, w->quotas, size);
-    if (status == F2_OK) seal_inode(w->v, inode);
     return status;
 }
 

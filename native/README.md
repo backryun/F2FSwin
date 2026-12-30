@@ -534,7 +534,8 @@ renames the volume, which is the only change outside of a checkpoint.
 
 1. Data and names go to free blocks as they arrive. A block that is new
    since the last commit can still change in place. Changed nodes stay in
-   memory and are written once, at the commit.
+   memory and are written once, at the commit. Only then do inodes get their
+   checksum.
 2. The NAT and SIT blocks that change are written to their unused copies,
    with the journals of the old checkpoint merged in.
 3. The new checkpoint goes over the older pack, without its last block.
