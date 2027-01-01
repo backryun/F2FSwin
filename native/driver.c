@@ -59,6 +59,7 @@ static VOID TraceInline(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp,
  * before taking the volume resource: a fault can itself cause file I/O. */
 typedef struct {
     PMDL Owned;
+    PMDL Mdl; /* Of Data, if the request has one. */
     PVOID Data;
     ULONG Length;
     PFILE_GET_EA_INFORMATION EaList;
@@ -126,6 +127,35 @@ static NTSTATUS CaptureEaList(PIRP irp, PVOID source, ULONG length, OUTPUT *out)
     return STATUS_SUCCESS;
 }
 
+/* Keep the buffer of a neither-I/O request in memory. The caller frees it. */
+static NTSTATUS LockBuffer(PIRP irp, ULONG length, LOCK_OPERATION access, PMDL *locked)
+{
+    *locked = NULL;
+    if (!irp->UserBuffer || KeGetCurrentIrql() != PASSIVE_LEVEL ||
+        (irp->RequestorMode == UserMode && IoGetRequestorProcess(irp) != PsGetCurrentProcess()) ||
+        length > 64u * 1024 * 1024) return STATUS_INVALID_USER_BUFFER;
+    PMDL mdl = IoAllocateMdl(irp->UserBuffer, length, FALSE, FALSE, NULL);
+    if (!mdl) return STATUS_INSUFFICIENT_RESOURCES;
+    __try {
+        MmProbeAndLockPages(mdl, irp->RequestorMode, access);
+    } __except (FsRtlIsNtstatusExpected(GetExceptionCode()) ?
+                EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+        NTSTATUS status = GetExceptionCode();
+        IoFreeMdl(mdl);
+        return status == STATUS_INSUFFICIENT_RESOURCES || status == STATUS_WORKING_SET_QUOTA ?
+            status : STATUS_INVALID_USER_BUFFER;
+    }
+    *locked = mdl;
+    return STATUS_SUCCESS;
+}
+
+static VOID FreeBuffer(PMDL locked)
+{
+    if (!locked) return;
+    MmUnlockPages(locked);
+    IoFreeMdl(locked);
+}
+
 static NTSTATUS MapOutput(PIRP irp, PIO_STACK_LOCATION sp, OUTPUT *out)
 {
     switch (sp->MajorFunction) {
@@ -181,25 +211,13 @@ static NTSTATUS MapOutput(PIRP irp, PIO_STACK_LOCATION sp, OUTPUT *out)
         out->Data = irp->AssociatedIrp.SystemBuffer;
         return out->Data ? STATUS_SUCCESS : STATUS_INVALID_USER_BUFFER;
     }
-    PMDL mdl = irp->MdlAddress;
+    PMDL mdl = irp->MdlAddress ? irp->MdlAddress : out->Owned;
     if (!mdl) {
-        if (!irp->UserBuffer || KeGetCurrentIrql() != PASSIVE_LEVEL ||
-            (irp->RequestorMode == UserMode && IoGetRequestorProcess(irp) != PsGetCurrentProcess()) ||
-            out->Length > 64u * 1024 * 1024) return STATUS_INVALID_USER_BUFFER;
-        mdl = IoAllocateMdl(irp->UserBuffer, out->Length, FALSE, FALSE, NULL);
-        if (!mdl) return STATUS_INSUFFICIENT_RESOURCES;
-        __try {
-            MmProbeAndLockPages(mdl, irp->RequestorMode,
-                                sp->MajorFunction == IRP_MJ_WRITE ? IoReadAccess : IoWriteAccess);
-        } __except (FsRtlIsNtstatusExpected(GetExceptionCode()) ?
-                    EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
-            NTSTATUS status = GetExceptionCode();
-            IoFreeMdl(mdl);
-            return status == STATUS_INSUFFICIENT_RESOURCES || status == STATUS_WORKING_SET_QUOTA ?
-                status : STATUS_INVALID_USER_BUFFER;
-        }
+        NTSTATUS status = LockBuffer(irp, out->Length, sp->MajorFunction == IRP_MJ_WRITE ? IoReadAccess : IoWriteAccess, &mdl);
+        if (!NT_SUCCESS(status)) return status;
         out->Owned = mdl;
     }
+    out->Mdl = mdl;
     if (MmGetMdlByteCount(mdl) < out->Length) return STATUS_INVALID_USER_BUFFER;
     out->Data = MmGetSystemAddressForMdlSafe(mdl, NormalPagePriority | MdlMappingNoExecute);
     return out->Data ? STATUS_SUCCESS : STATUS_INSUFFICIENT_RESOURCES;
@@ -515,7 +533,7 @@ static BOOLEAN ReadBeside(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp, const OUTP
     uint32_t received = 0;
     if (paging || FlagOn(irp->Flags, IRP_NOCACHE) || FlagOn(file->Flags, FO_NO_INTERMEDIATE_BUFFERING)) {
         /* Unbuffered requests and those of the cache itself. */
-        if (!F2ReadShared(v, c->Fcb, (uint64_t)offset, out->Data, out->Length, &received, irp)) return FALSE;
+        if (!F2ReadShared(v, c->Fcb, (uint64_t)offset, out->Data, out->Mdl, out->Length, &received, irp)) return FALSE;
     } else {
         IO_STATUS_BLOCK result;
         if (!file->PrivateCacheMap || KeGetCurrentIrql() != PASSIVE_LEVEL) return FALSE;
@@ -568,7 +586,7 @@ static NTSTATUS ReadFileData(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION 
         if (!NT_SUCCESS(status)) return status;
     } else if (TrySmallRead(v, c, irp, sp, offset, out, &received, &status)) {
         if (!NT_SUCCESS(status)) return status;
-    } else if (F2TryPrivateRead(v, &c->Fcb->Node, (uint64_t)offset, out->Data, out->Length,
+    } else if (F2TryPrivateRead(v, &c->Fcb->Node, (uint64_t)offset, out->Data, out->Mdl, out->Length,
                                 &received, irp, &status)) {
         status = F2CheckRequest(v, c, irp, sp, status);
         if (!NT_SUCCESS(status)) return status;
@@ -1033,12 +1051,17 @@ static NTSTATUS VolumeRequest(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp,
     }
 }
 
-static NTSTATUS DispatchVolume(PDEVICE_OBJECT device, PIRP irp, PIO_STACK_LOCATION sp,
+/* Takes over the locked buffer, if there is one. */
+static NTSTATUS DispatchVolume(PDEVICE_OBJECT device, PIRP irp, PIO_STACK_LOCATION sp, PMDL locked,
                                PULONG_PTR written, PBOOLEAN transferred)
 {
     F2_VCB *v = device->DeviceExtension;
-    if (!ExAcquireRundownProtection(&v->Lifetime)) return STATUS_DELETE_PENDING;
-    OUTPUT out = { 0 };
+    OUTPUT out = { .Owned = locked };
+    /* The file object of every request but CREATE keeps the volume. */
+    if (!ExAcquireRundownProtection(&v->Lifetime)) {
+        NT_ASSERT(!locked);
+        return STATUS_DELETE_PENDING;
+    }
     NTSTATUS status = MapOutput(irp, sp, &out);
     if (NT_SUCCESS(status) && !AnswerFast(v, irp, sp, &out, written, &status) &&
         !ReadBeside(v, irp, sp, &out, written)) {
@@ -1110,10 +1133,7 @@ static NTSTATUS DispatchVolume(PDEVICE_OBJECT device, PIRP irp, PIO_STACK_LOCATI
             (void)FsRtlNotifyVolumeEvent(sp->FileObject, FSRTL_VOLUME_DISMOUNT_FAILED);
     }
     if (out.EaList) ExFreePoolWithTag(out.EaList, F2_TAG);
-    if (out.Owned) {
-        MmUnlockPages(out.Owned);
-        IoFreeMdl(out.Owned);
-    }
+    FreeBuffer(out.Owned);
     ExReleaseRundownProtection(&v->Lifetime);
     return status;
 }
@@ -1159,6 +1179,104 @@ static NTSTATUS ControlRequest(PDEVICE_OBJECT device, PIRP irp, PIO_STACK_LOCATI
     }
 }
 
+static NTSTATUS Complete(PIRP irp, PIO_STACK_LOCATION sp, NTSTATUS status, ULONG_PTR written, CCHAR boost)
+{
+    /* A disk can answer with a warning, for example that it is busy or needs
+     * verification. If a program gives the place in an OVERLAPPED structure,
+     * WriteFile takes that for success, with nothing written. */
+    if ((sp->MajorFunction == IRP_MJ_READ || sp->MajorFunction == IRP_MJ_WRITE) &&
+        !FlagOn(irp->Flags, IRP_PAGING_IO) && NT_WARNING(status)) status = STATUS_DEVICE_NOT_READY;
+    irp->IoStatus.Status = status;
+    irp->IoStatus.Information = NT_ERROR(status) ? 0 : written;
+    IoCompleteRequest(irp, boost);
+    return status;
+}
+
+/* A read on a handle whose owner does not wait for it. Everything that needs no
+ * disk gets its answer at once: errors, the end of the file and what is in
+ * memory. FALSE sends the request down the normal path, for example while
+ * nobody may use the volume. */
+static BOOLEAN BeginRead(PDEVICE_OBJECT device, PIRP irp, PIO_STACK_LOCATION sp, NTSTATUS *status)
+{
+    F2_VCB *v = device->DeviceExtension;
+    PFILE_OBJECT file = sp->FileObject;
+    F2_CCB *c = file ? file->FsContext2 : NULL;
+    if (sp->MajorFunction != IRP_MJ_READ || sp->MinorFunction != IRP_MN_NORMAL || FlagOn(irp->Flags, IRP_PAGING_IO) ||
+        IoIsOperationSynchronous(irp) || KeGetCurrentIrql() != PASSIVE_LEVEL || IoGetTopLevelIrp() ||
+        !c || c->Volume || c->Fcb->Node.kind != F2_FILE) return FALSE;
+    LARGE_INTEGER offset = sp->Parameters.Read.ByteOffset;
+    const ULONG length = sp->Parameters.Read.Length;
+    if (!length || offset.QuadPart < 0 || offset.QuadPart >= F2CacheSizes(c->Fcb).FileSize.QuadPart || irp->Cancel ||
+        !F2IsUsable(v)) return FALSE;
+    const BOOLEAN direct = FlagOn(irp->Flags, IRP_NOCACHE) || FlagOn(file->Flags, FO_NO_INTERMEDIATE_BUFFERING);
+    PMDL locked = NULL, mdl = FlagOn(irp->Flags, IRP_BUFFERED_IO) ? NULL : irp->MdlAddress;
+    PVOID data = irp->AssociatedIrp.SystemBuffer;
+    if (mdl) {
+        /* Filters often lock the buffer of a request that can become pending. */
+        data = MmGetMdlByteCount(mdl) < length ? NULL : MmGetSystemAddressForMdlSafe(mdl, NormalPagePriority | MdlMappingNoExecute);
+    } else if (!FlagOn(irp->Flags, IRP_BUFFERED_IO)) {
+        data = irp->RequestorMode == KernelMode || IoGetRequestorProcess(irp) == PsGetCurrentProcess() ? irp->UserBuffer : NULL;
+    }
+    if (!data) return FALSE;
+    /* Windows does not ask FastRead for these handles. Like there, the pages
+     * can go straight to the program. */
+    if (!direct && FastRead(file, &offset, length, FALSE, 0, data, &irp->IoStatus, device)) {
+        *status = Complete(irp, sp, STATUS_SUCCESS, irp->IoStatus.Information, IO_NO_INCREMENT);
+        return TRUE;
+    }
+    if (!mdl && !FlagOn(irp->Flags, IRP_BUFFERED_IO)) {
+        /* Only this thread can do that. */
+        if (!NT_SUCCESS(LockBuffer(irp, length, IoWriteAccess, &locked)) || !locked) return FALSE;
+        mdl = locked;
+        data = MmGetSystemAddressForMdlSafe(mdl, NormalPagePriority | MdlMappingNoExecute);
+        if (!data) {
+            FreeBuffer(locked);
+            return FALSE;
+        }
+    }
+    uint32_t done = 0;
+    irp->Tail.Overlay.DriverContext[0] = locked;
+    *status = direct ?
+        F2StartRead(v, c->Fcb, (uint64_t)offset.QuadPart, data, mdl, length, &done, irp) :
+        F2ReadKept(v, c->Fcb, (uint64_t)offset.QuadPart, data, length, &done) ? STATUS_SUCCESS : STATUS_RETRY;
+    if (*status == STATUS_RETRY) {
+        IoMarkIrpPending(irp);
+        F2PostRequest(&v->Threads, irp);
+        *status = STATUS_PENDING;
+    } else if (*status != STATUS_PENDING) {
+        FreeBuffer(locked);
+        *status = Complete(irp, sp, STATUS_SUCCESS, done, IO_NO_INCREMENT);
+    }
+    return TRUE;
+}
+
+/* The disk has read everything. If something is wrong, or the volume may not be
+ * used right now, do it again the normal way, which knows what to do. */
+VOID F2EndRead(F2_VCB *v, PIRP irp, BOOLEAN good, uint32_t done)
+{
+    if (!good || irp->Cancel || !F2IsUsable(v)) {
+        F2PostRequest(&v->Threads, irp);
+        return;
+    }
+    FreeBuffer(irp->Tail.Overlay.DriverContext[0]);
+    (void)Complete(irp, IoGetCurrentIrpStackLocation(irp), STATUS_SUCCESS, done, IO_DISK_INCREMENT);
+}
+
+/* In a thread of the volume. The file object keeps it until the request is complete. */
+VOID F2FinishPosted(PIRP irp)
+{
+    PIO_STACK_LOCATION sp = IoGetCurrentIrpStackLocation(irp);
+    ULONG_PTR written = 0;
+    BOOLEAN transferred = FALSE;
+    FsRtlEnterFileSystem();
+    IoSetTopLevelIrp(irp);
+    NTSTATUS status = DispatchVolume(sp->DeviceObject, irp, sp, irp->Tail.Overlay.DriverContext[0], &written, &transferred);
+    IoSetTopLevelIrp(NULL);
+    FsRtlExitFileSystem();
+    NT_ASSERT(!transferred);
+    (void)Complete(irp, sp, status, written, IO_DISK_INCREMENT);
+}
+
 _Use_decl_annotations_
 static NTSTATUS Dispatch(PDEVICE_OBJECT device, PIRP irp)
 {
@@ -1171,26 +1289,21 @@ static NTSTATUS Dispatch(PDEVICE_OBJECT device, PIRP irp)
         (sp->MajorFunction == IRP_MJ_READ || sp->MajorFunction == IRP_MJ_WRITE ||
          sp->MajorFunction == IRP_MJ_CLEANUP || sp->MajorFunction == IRP_MJ_CLOSE))) {
         FsRtlEnterFileSystem();
+        if (device != Control && BeginRead(device, irp, sp, &status)) {
+            FsRtlExitFileSystem();
+            return status;
+        }
         BOOLEAN top = (IoGetTopLevelIrp() == NULL);
         if (top) IoSetTopLevelIrp(irp);
         if (device == Control) {
             status = ControlRequest(device, irp, sp, &written);
         } else {
-            status = DispatchVolume(device, irp, sp, &written, &transferred);
+            status = DispatchVolume(device, irp, sp, NULL, &written, &transferred);
         }
         if (top) IoSetTopLevelIrp(NULL);
         FsRtlExitFileSystem();
     }
-    if (transferred) return status;
-    /* A disk can answer with a warning, for example that it is busy or needs
-     * verification. If a program gives the place in an OVERLAPPED structure,
-     * WriteFile takes that for success, with nothing written. */
-    if ((sp->MajorFunction == IRP_MJ_READ || sp->MajorFunction == IRP_MJ_WRITE) &&
-        !FlagOn(irp->Flags, IRP_PAGING_IO) && NT_WARNING(status)) status = STATUS_DEVICE_NOT_READY;
-    irp->IoStatus.Status = status;
-    irp->IoStatus.Information = NT_ERROR(status) ? 0 : written;
-    IoCompleteRequest(irp, IO_NO_INCREMENT);
-    return status;
+    return transferred ? status : Complete(irp, sp, status, written, IO_NO_INCREMENT);
 }
 
 _Use_decl_annotations_

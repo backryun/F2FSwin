@@ -1169,7 +1169,7 @@ need these buffers for whole blocks in a row. The disk gets a partial MDL and
 writes to the pages of the request itself, up to 1 MiB at a time. Without that,
 each run ends after 128 KiB and is copied once more, and reading a large file
 in order takes about twice as long. Blocks that still wait to be written are
-copied over the result. Everything else, such as metadata, single blocks and
+copied over the result. Everything else, such as metadata, parts of a block and
 reordered pieces, still uses the buffer of the reader.
 
 Every reader can submit up to eight disjoint runs before waiting. Each run has a separate IRP, completion event and slice
@@ -1184,6 +1184,35 @@ Multi-block paging reads on plain files can use the same readers through
 replay or orphan records. They use nonpaged memory and never grow a
 transfer buffer. A mapped view may fault after the last handle closes.
 The file object stays referenced by the section until final close.
+
+### Asynchronous reads
+
+A program can open a file for asynchronous I/O, have many requests open at once
+and do something else meanwhile. If the driver finished each read before it
+returns, they would run one after the other, and one thread with 32 open requests
+would not read faster than with one. So these requests go the first way that fits:
+
+1. What is in memory gets its answer at once. Windows does not call `FastIoRead`
+   for these handles, so the driver does it itself.
+2. An unbuffered read of whole blocks in a row needs a single request to the
+   disk. The parser only looks up where they are, and the request of the program
+   ends in the completion routine of that one. This happens in the thread of the
+   program and never waits, neither for a lock nor for a reader nor for metadata.
+3. Everything else is done by [threads of the volume](async.c): what the Windows
+   cache does not have yet, fragmented pieces, the last part of a file, and
+   requests whose metadata is not in memory. They also repeat what the disk could
+   not read, or what ended while nobody may use the volume, for example around a
+   [sleep](#sleep-and-fast-startup). From there on, it is a read like any other.
+
+There are at most 32 threads per volume, as many as readers. They are made when
+requests wait and end after ten seconds without work. If there is no memory for
+the first one, a worker of Windows does the requests. Volumes do not share their
+threads, because the disk of one can be a file on another, and a read of the
+inner one would wait for a thread that it keeps busy itself.
+
+Requests can be cancelled at any time. A request that the disk already has ends
+with the disk. As on NTFS, a read can fail if the program closes the handle
+before it has ended. Writes still finish before the call returns.
 
 ### Windows file cache
 

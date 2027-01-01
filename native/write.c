@@ -332,9 +332,13 @@ BOOLEAN F2IsAsleep(F2_VCB *v)
  * files can mean to delete one or to save what it changed in a mapping. */
 static LONG Patience(VOID)
 {
-    if (!PsIsThreadTerminating(PsGetCurrentThread())) return WAKE_STEPS;
     PIRP top = IoGetTopLevelIrp();
-    if ((ULONG_PTR)top <= FSRTL_MAX_TOP_LEVEL_IRP_FLAG || FlagOn(top->Flags, IRP_PAGING_IO)) return WAKE_ENDING;
+    /* Other file systems can keep something else there. */
+    BOOLEAN request = (ULONG_PTR)top > FSRTL_MAX_TOP_LEVEL_IRP_FLAG && top->Type == IO_TYPE_IRP;
+    /* A thread of the volume does not end with the program, but what it does
+     * for it is cancelled. */
+    if (!PsIsThreadTerminating(PsGetCurrentThread()) && !(request && top->Cancel)) return WAKE_STEPS;
+    if (!request || FlagOn(top->Flags, IRP_PAGING_IO)) return WAKE_ENDING;
     UCHAR op = IoGetCurrentIrpStackLocation(top)->MajorFunction;
     return op == IRP_MJ_CLEANUP || op == IRP_MJ_CLOSE ? WAKE_ENDING : 0;
 }

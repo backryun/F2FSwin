@@ -43,6 +43,15 @@ public static class Writes {
     [DllImport("kernel32.dll")]
     static extern bool FindClose(IntPtr find);
 
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool ReadFile(SafeFileHandle file, IntPtr buffer, int size, IntPtr read, IntPtr overlapped);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool CancelIoEx(SafeFileHandle file, IntPtr overlapped);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern IntPtr VirtualAlloc(IntPtr address, IntPtr size, uint type, uint protect);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool VirtualFree(IntPtr address, IntPtr size, uint type);
+
     [DllImport("ntdll.dll")]
     static extern int NtSetEaFile(SafeFileHandle file, long[] status, byte[] data, int size);
     [DllImport("ntdll.dll")]
@@ -562,6 +571,10 @@ public static class Writes {
         Versions(t, "no reader sees an older version", 512, 4, FileOptions.None);
         // More threads than the driver has readers.
         Versions(t, "no unbuffered reader sees an older version", 4096, 40, (FileOptions)0x20000000);
+        Overlapping(work + "\\", "reads that nobody waits for, on NTFS");
+        Overlapping(t, "reads that nobody waits for");
+        Versions(t, "no asynchronous reader sees an older version", 512, 8, FileOptions.Asynchronous);
+        Versions(t, "no asynchronous unbuffered reader sees an older version", 4096, 40, (FileOptions)0x20000000 | FileOptions.Asynchronous);
         Space(root, t);
         Fragments(root, t);
         Quiet(root, t);
@@ -1465,7 +1478,8 @@ public static class Writes {
     // own number in front. A read that starts after a write has finished must
     // not see an older number. Unbuffered reads of single pages run beside each
     // other, every write moves the pages to other blocks, and frequent commits
-    // replace the tables that lead there.
+    // replace the tables that lead there. If these reads are asynchronous, the
+    // disk can write to their buffers, which begin on a page then.
     static void Versions(string t, string name, int pages, int readers, FileOptions options) {
         Begin(name);
         const int Page = 4096;
@@ -1499,14 +1513,25 @@ public static class Writes {
                         }
                     } else {
                         int[] least = new int[100];
-                        FileStream f = open(FileAccess.Read);
+                        // .NET would take the ends of these requests for those of its own, so not with its handles.
+                        Request own = options == ((FileOptions)0x20000000 | FileOptions.Asynchronous) ? new Request() : null;
+                        Func<SafeFileHandle> plain = () => { SafeFileHandle h = CreateFileW(path, 0x80000000, 3, IntPtr.Zero, 3, 0x60000000, IntPtr.Zero); Is(!h.IsInvalid, "open " + Marshal.GetLastWin32Error()); return h; };
+                        FileStream f = own == null ? open(FileAccess.Read) : null;
+                        SafeFileHandle handle = own == null ? null : plain();
                         try {
                             for (int i = 0; Volatile.Read(ref writing) != 0; ++i) {
                                 int count = r.Next(10) == 0 ? 1 + r.Next(100) : r.Next(4) == 0 ? 16 : 1;
                                 int first = r.Next(2) * pages / 2 + r.Next(r.Next(2) == 0 ? 8 : pages / 2 - count);
                                 for (int p = 0; p < count; ++p) least[p] = Volatile.Read(ref finished[first + p]);
-                                f.Position = (long)first * Page;
-                                Is(f.Read(buffer, 0, count * Page) == count * Page, "short read");
+                                if (own != null) {
+                                    own.Start(handle, (long)first * Page, count * Page, 0);
+                                    int status = own.End();
+                                    Is(status == 0, "status " + status.ToString("X8"));
+                                    own.Copy(buffer, count * Page);
+                                } else {
+                                    f.Position = (long)first * Page;
+                                    Is(f.Read(buffer, 0, count * Page) == count * Page, "short read");
+                                }
                                 for (int p = 0; p < count; ++p) {
                                     int value = BitConverter.ToInt32(buffer, p * Page + 4), page = BitConverter.ToInt32(buffer, p * Page);
                                     if (value != 0 && page != first + p) throw new Exception("page " + (first + p) + " shows page " + page + " in a read of " + count + " from " + first);
@@ -1515,9 +1540,11 @@ public static class Writes {
                                     for (int j = 8; j < Page; j += 4) if (BitConverter.ToInt32(buffer, p * Page + j) != value) throw new Exception("page " + (first + p) + " is torn");
                                 }
                                 Interlocked.Increment(ref reads);
-                                if (i % 500 == 499) { f.Dispose(); f = open(FileAccess.Read); }
+                                if (i % 500 != 499) continue;
+                                if (own == null) { f.Dispose(); f = open(FileAccess.Read); }
+                                else { handle.Dispose(); handle = plain(); }
                             }
-                        } finally { f.Dispose(); }
+                        } finally { if (f != null) f.Dispose(); if (handle != null) handle.Dispose(); if (own != null) own.Dispose(); }
                     }
                 } catch (Exception e) { lock (errors) errors.Add(e); }
                 finally { if (id < 2) Interlocked.Decrement(ref writing); }
@@ -1528,6 +1555,148 @@ public static class Writes {
         if (errors.Count != 0) throw new Exception(step + ": " + errors[0]);
         Is(reads > 1000, "only " + reads + " reads");
         File.Delete(path);
+        Done();
+    }
+
+    // One request on a handle for asynchronous I/O, with a buffer that Windows can write to at any time.
+    sealed class Request : IDisposable {
+        public const int Room = 1 << 20, Ended = unchecked((int)0xC0000011), Cancelled = unchecked((int)0xC0000120), Locked = unchecked((int)0xC0000054), Closed = unchecked((int)0xC0000128);
+        readonly ManualResetEvent done = new ManualResetEvent(false);
+        readonly IntPtr memory = VirtualAlloc(IntPtr.Zero, (IntPtr)(Room + 8192), 0x3000, 4);
+        public long At;
+        public int Length, Error, Skip;
+        public void Start(SafeFileHandle file, long at, int length, int skip) {
+            At = at; Length = length; Skip = skip;
+            done.Reset();
+            IntPtr where = memory + Room + 4096;
+            for (int i = 0; i < 32; i += 8) Marshal.WriteInt64(where, i, i == 0 ? 0x103 : i == 16 ? at : i == 24 ? done.SafeWaitHandle.DangerousGetHandle().ToInt64() : 0);
+            Error = ReadFile(file, memory + skip, length, IntPtr.Zero, where) ? 0 : Marshal.GetLastWin32Error();
+        }
+        public bool IsDone { get { return (Error != 0 && Error != 997) || done.WaitOne(0); } }
+        public int End() {
+            if (Error != 0 && Error != 997) return Error == 38 ? Ended : Error == 33 ? Locked : Error == 995 ? Cancelled : unchecked((int)0xC0070000) | Error;
+            Is(done.WaitOne(60000), "a request at " + At + " does not end");
+            return Marshal.ReadInt32(memory, Room + 4096);
+        }
+        public void Copy(byte[] to, int count) {
+            Is(Marshal.ReadInt64(memory, Room + 4096 + 8) == count, "short read");
+            Marshal.Copy(memory + Skip, to, 0, count);
+        }
+        // As End, and compares what it has read.
+        public int Finish(byte[] data) {
+            int status = End(), count = (int)Marshal.ReadInt64(memory, Room + 4096 + 8);
+            if (status < 0) return status;
+            Is(count == Math.Min(Length, data.Length - At), "read " + count + " of " + Length + " bytes at " + At + " of " + data.Length);
+            byte[] part = new byte[count];
+            Marshal.Copy(memory + Skip, part, 0, count);
+            for (int i = 0; i < count; ++i) if (part[i] != data[At + i]) Is(false, "differs at " + (At + i) + " in a read of " + Length + " from " + At);
+            return 0;
+        }
+        public void Dispose() { done.Dispose(); VirtualFree(memory, IntPtr.Zero, 0x8000); }
+    }
+
+    static void Overlapping(string t, string name) {
+        Begin(name);
+        const uint Direct = 0x20000000, Async = 0x40000000;
+        string path = t + "overlapping.bin";
+        byte[] data = Data(31, 9000001);
+        Random r = new Random(5);
+        File.WriteAllBytes(path, data);
+        Func<uint, SafeFileHandle> open = flags => {
+            SafeFileHandle file = CreateFileW(path, 0x80000000, 7, IntPtr.Zero, 3, Async | flags, IntPtr.Zero);
+            Is(!file.IsInvalid, "open " + Marshal.GetLastWin32Error());
+            return file;
+        };
+        // Whole sectors without the cache. Not every buffer begins on a page.
+        Action<Request, SafeFileHandle, bool> start = (q, file, direct) => {
+            int length = r.Next(6) == 0 ? 1 + r.Next(Request.Room) : r.Next(3) == 0 ? 65536 : 4096, at = r.Next(20) == 0 ? data.Length - r.Next(9000) : r.Next(data.Length);
+            if (direct) { length = (length + 4095) & ~4095; at &= ~4095; }
+            q.Start(file, at, length, r.Next(4) == 0 ? direct ? 512 : 1 + r.Next(4095) : 0);
+        };
+        Request[] all = Enumerable.Range(0, 64).Select(x => new Request()).ToArray();
+        int pending = 0, ready = 0, still = 0, cancelled = 0;
+        try {
+            using (SafeFileHandle cached = open(0), direct = open(Direct))
+            using (FileStream writer = new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete, 1))
+            for (int i = 0; i < 150; ++i) {
+                // Some blocks move, and some of them still wait in memory.
+                for (int k = 0; k < 6; ++k) {
+                    byte[] part = Data(1000 + i * 6 + k, 1 + r.Next(9000));
+                    int at = r.Next(data.Length - part.Length);
+                    writer.Position = at;
+                    writer.Write(part, 0, part.Length);
+                    Buffer.BlockCopy(part, 0, data, at, part.Length);
+                }
+                int count = i % 3 == 0 ? 64 : 1 + r.Next(64), fresh = 0;
+                bool whole = i % 2 == 0;
+                // The first 256 of these blocks go to the disk, and the rest waits. Single reads need both.
+                if (whole) {
+                    byte[] part = Data(5000 + i, 300 * 4096);
+                    fresh = r.Next((data.Length - part.Length) / 4096) * 4096;
+                    writer.Position = fresh;
+                    writer.Write(part, 0, part.Length);
+                    Buffer.BlockCopy(part, 0, data, fresh, part.Length);
+                }
+                for (int k = 0; k < count; ++k) {
+                    if (whole && k < 16) all[k].Start(direct, fresh + 4096 * r.Next(300 - 64), 4096 * (1 + r.Next(64)), 0);
+                    else start(all[k], whole ? direct : cached, whole);
+                    if (!whole) continue;
+                    // What still waits to be written is in memory, and its reader gets it at once.
+                    Is(all[k].Error == 997 || all[k].Error == 0, "a request at " + all[k].At + " returned " + all[k].Error);
+                    if (all[k].Error == 0) ++ready; else ++pending;
+                }
+                still += all.Take(count).Count(q => !q.IsDone);
+                for (int k = 0; k < count; ++k) Is(all[k].Finish(data) == 0, "status " + all[k].Finish(data).ToString("X8"));
+                all[0].Start(whole ? direct : cached, (data.Length + 4096L * r.Next(3) + 4095) & ~4095, 4096, 0);
+                Is(all[0].Finish(data) == Request.Ended, "a read behind the end returned " + all[0].Finish(data).ToString("X8"));
+            }
+            Is(pending > ready && still > pending / 20, pending + " requests were pending, " + ready + " were not, and only " + still + " were still open after the last one was made");
+            // Cancelled requests end soon, and the handle still works.
+            using (SafeFileHandle file = open(Direct)) for (int i = 0; i < 60; ++i) {
+                foreach (Request q in all) start(q, file, true);
+                if (i % 2 == 0) CancelIoEx(file, IntPtr.Zero); else for (int k = 0; k < 64; k += 2) Is(CancelIoEx(file, IntPtr.Zero) || Marshal.GetLastWin32Error() == 1168, "cancel");
+                foreach (Request q in all) { int status = q.Finish(data); Is(status == 0 || status == Request.Cancelled, "status " + status.ToString("X8") + " after a cancel"); if (status != 0) ++cancelled; }
+            }
+            // A handle that is closed meanwhile, where NTFS does not finish all of them either, and a thread that ends.
+            for (int i = 0; i < 60; ++i) {
+                SafeFileHandle file = open(i % 2 == 0 ? Direct : 0);
+                foreach (Request q in all) start(q, file, i % 2 == 0);
+                file.Dispose();
+                foreach (Request q in all) { int status = q.Finish(data); Is(status == 0 || status == Request.Closed, "status " + status.ToString("X8") + " after the handle was closed"); }
+            }
+            for (int i = 0; i < 30; ++i) using (SafeFileHandle file = open(Direct)) {
+                Exception error = null;
+                Thread thread = new Thread(() => { try { foreach (Request q in all) start(q, file, true); } catch (Exception e) { error = e; } });
+                thread.Start(); thread.Join();
+                if (error != null) throw error;
+                foreach (Request q in all) { int status = q.Finish(data); Is(status == 0 || status == Request.Cancelled, "status " + status.ToString("X8") + " after the thread ended"); }
+            }
+            // A range that somebody else has locked.
+            using (SafeFileHandle cached = open(0), direct = open(Direct))
+            using (FileStream owner = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete, 1)) {
+                owner.Lock(1048576, 8192);
+                for (int i = 0; i < 64; ++i) all[i].Start(i % 2 == 0 ? cached : direct, 1048576 - 65536 + 4096 * i, 4096, 0);
+                for (int i = 0; i < 64; ++i) Is(all[i].Finish(data) == (i == 16 || i == 17 ? Request.Locked : 0), "status " + all[i].Finish(data).ToString("X8") + " at block " + i + " around a lock");
+                owner.Unlock(1048576, 8192);
+            }
+            // The file gets shorter meanwhile. Each read ends with data or behind the end.
+            using (SafeFileHandle cached = open(0), direct = open(Direct))
+            using (FileStream writer = new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete, 1))
+            for (int i = 0; i < 60; ++i) {
+                long size = data.Length / 64 * (64 - i);
+                for (int k = 0; k < 64; ++k) all[k].Start(k % 2 == 0 ? cached : direct, Math.Max(0, size / 4096 - 1 - k) * 4096, 4096, 0);
+                writer.SetLength(data.Length / 64 * (63 - i));
+                foreach (Request q in all) {
+                    int status = q.End();
+                    Is(status >= 0 || status == Request.Ended, "status " + status.ToString("X8") + " while the file gets shorter");
+                }
+            }
+            // All of that did not keep the file.
+            new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None).Dispose();
+            File.Delete(path);
+            Is(!File.Exists(path), "the file is still there");
+        } finally { foreach (Request q in all) q.Dispose(); }
+        Console.WriteLine("       {0} pending, {1} at once, {2} still open after the last, {3} cancelled", pending, ready, still, cancelled);
         Done();
     }
 

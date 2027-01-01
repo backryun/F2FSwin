@@ -120,6 +120,7 @@ class Image:
         self.capacity = len(data) if capacity is None else capacity
         self.modified = {}
         self.failed = set()
+        self.least = 2
         self.outside = None
         self.invalid_batch = None
         self.callback = READ_BLOCK(self.read_block)
@@ -139,7 +140,7 @@ class Image:
         return OK
 
     def read_blocks(self, _context, index, count, dest):
-        if not 2 <= count <= MAX_READ_BLOCKS:
+        if not self.least <= count <= MAX_READ_BLOCKS:
             self.invalid_batch = (index, count)
             return IO
         start, end = index * BLOCK_SIZE, (index + count) * BLOCK_SIZE
@@ -742,11 +743,13 @@ def test_batched_reads(dll, data, node, first_pointer):
         def __init__(self):
             super().__init__(data, batch=True)
             self.payload = []
+            self.copied = 0
             self.cancel = False
 
         def read_block(self, context, index, dest):
             if index in pages:
                 self.payload.append((index, 1))
+                self.copied += 1
             return super().read_block(context, index, dest)
 
         def read_blocks(self, context, index, count, dest):
@@ -773,12 +776,15 @@ def test_batched_reads(dll, data, node, first_pointer):
             (0, 40 * BLOCK_SIZE + 7, [(0, 40), (40, 1)]),
             (1, 40 * BLOCK_SIZE, [(0, DEFAULT_READ_BLOCKS), (DEFAULT_READ_BLOCKS, 9)]),
             (0, 9 * BLOCK_SIZE + 7, [(0, 10)]),
-            (0, 7 * BLOCK_SIZE, [(0, 7)])):
+            (0, 7 * BLOCK_SIZE, [(0, 7)]),
+            (0, BLOCK_SIZE, [(0, 1)])):
         source = RecordingImage()
         with opened(dll, source) as volume:
             dll.set_straight_limit(volume.handle, 0xffffffff)
+            source.least = 1 # A single block goes through read_blocks only on its way to the output.
             assert volume.read(node, start, length) == (OK, contents[start:start + length])
             assert source.payload == [(first + at, count) for at, count in runs], (start, length, source.payload)
+            assert source.copied == (length % BLOCK_SIZE != 0 and runs[-1][1] == 1), (start, length, source.copied)
 
     def guarded_read(volume, start, end, expected, status=OK):
         guard = bytes([0xd9]) * 17

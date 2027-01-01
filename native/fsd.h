@@ -87,6 +87,21 @@ typedef struct {
     ULONG Requests; /* Lower reads submitted by this I/O context, modulo 2^32. */
 } F2_BLOCK_IO;
 
+/* See async.c. */
+typedef struct {
+    KSPIN_LOCK Lock;
+    LIST_ENTRY Requests; /* For which no thread is free. */
+    LIST_ENTRY Idle; /* The last one comes first. */
+    ULONG Count;
+    BOOLEAN Stopping;
+    KEVENT Stopped;
+    PIO_WORKITEM Work; /* For when there is no thread. */
+} F2_THREADS;
+NTSTATUS F2InitializeThreads(F2_THREADS *t, PDEVICE_OBJECT device);
+VOID F2PostRequest(F2_THREADS *t, PIRP irp); /* Marked as pending, at up to DISPATCH_LEVEL. */
+VOID F2StopThreads(F2_THREADS *t);
+VOID F2FinishPosted(PIRP irp); /* Called by a thread. */
+
 #define F2_WRITE_BLOCKS 256u
 #define F2_WRITE_RUNS 2u
 #define F2_MAX_READERS 32u
@@ -114,6 +129,7 @@ typedef struct _F2_VCB {
     volatile LONG ReaderWanted;
     KEVENT SlotFree; /* The same for requests that wait without Gate. */
     volatile LONG SlotWaiters;
+    F2_THREADS Threads;
     struct { PUCHAR Data; ULONG Bytes; } Workspace[F2_WORK_COUNT];
     ERESOURCE Gate;
     volatile BOOLEAN GateReads; /* The owner of Gate waits for the disk. */
@@ -218,8 +234,15 @@ VOID F2NoticeSleep(F2_VCB *v);
 NTSTATUS F2Status(F2_VCB *v, int code);
 VOID F2DrainReads(F2_VCB *v);
 BOOLEAN F2TryPrivateRead(F2_VCB *v, const F2_NODE *node, uint64_t offset, PUCHAR out,
-                         uint32_t length, uint32_t *done, PIRP irp, NTSTATUS *status);
-BOOLEAN F2ReadShared(F2_VCB *v, F2_FCB *f, uint64_t offset, PUCHAR out, uint32_t length, uint32_t *done, PIRP irp);
+                         PMDL mdl, uint32_t length, uint32_t *done, PIRP irp, NTSTATUS *status);
+/* The optional MDL describes the same memory as out. */
+BOOLEAN F2ReadShared(F2_VCB *v, F2_FCB *f, uint64_t offset, PUCHAR out, PMDL mdl, uint32_t length, uint32_t *done, PIRP irp);
+/* Both never wait for anything. F2StartRead returns STATUS_PENDING when the
+ * disk has the request and calls F2EndRead, at up to DISPATCH_LEVEL. With
+ * STATUS_RETRY, somebody who can wait has to do all of it. */
+BOOLEAN F2ReadKept(F2_VCB *v, F2_FCB *f, uint64_t offset, PUCHAR out, uint32_t length, uint32_t *done);
+NTSTATUS F2StartRead(F2_VCB *v, F2_FCB *f, uint64_t offset, PUCHAR out, PMDL mdl, uint32_t length, uint32_t *done, PIRP irp);
+VOID F2EndRead(F2_VCB *v, PIRP irp, BOOLEAN good, uint32_t done);
 /* A non-NULL storage or VCN pointer selects a size or extent scan.
  * Offset and length bound the byte range used for private reader selection. */
 NTSTATUS F2ScanAllocation(F2_VCB *v, const F2_NODE *node, uint64_t offset, uint64_t length,

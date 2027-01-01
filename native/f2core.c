@@ -2494,13 +2494,16 @@ int f2_read_listed(F2_VOLUME *v, const F2_NODE *node, uint64_t offset, uint8_t *
         }
         if (cancel && *cancel)
             return F2_CANCELLED;
-        if (count > 1) {
+        if (count > 1 || (block && ordinary && !skip && take == v->block_size && v->read_blocks && v->straight_limit)) {
             take = count * v->block_size - skip;
             int clipped = skip || take > left;
             if (take > left) take = left;
             uint8_t *dest = clipped ? v->read_buffer : out + copied;
             if (!dest) return F2_BAD;
-            if (v->read_blocks(v->context, (uint64_t)block * units, count * units, dest) != F2_OK)
+            v->reading_data = 1;
+            status = v->read_blocks(v->context, (uint64_t)block * units, count * units, dest);
+            v->reading_data = 0;
+            if (status != F2_OK)
                 return F2_IO;
             if (cancel && *cancel) return F2_CANCELLED;
             if (clipped) memcpy(out + copied, dest + skip, take);

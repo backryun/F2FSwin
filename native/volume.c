@@ -406,6 +406,12 @@ typedef struct _F2_READER {
     ULONG Epoch;
     PMDL Output; /* If the disk can write to the pages of the request itself. */
     PUCHAR Data;
+    /* For F2StartRead. The parser finds the only run that the disk has to
+     * read, which then happens without it. */
+    BOOLEAN Planning;
+    struct { uint64_t Block; uint32_t Count; PUCHAR Data; } Later;
+    PIRP Request;
+    uint32_t Done;
 } F2_READER;
 
 static int PrivateDevice(void *context, uint64_t block, uint32_t count, uint8_t *out)
@@ -418,6 +424,13 @@ static int PrivateDevice(void *context, uint64_t block, uint32_t count, uint8_t 
     SIZE_T skip = output ? (SIZE_T)(out - reader->Data) : 0;
     if (output && (out < reader->Data || skip % F2_BLOCK || skip >= MmGetMdlByteCount(output) ||
                    (SIZE_T)count * F2_BLOCK > MmGetMdlByteCount(output) - skip)) output = NULL;
+    if (reader->Planning) {
+        if (!output || reader->Later.Count) return F2_CANCELLED;
+        reader->Later.Block = block;
+        reader->Later.Count = count;
+        reader->Later.Data = out;
+        return F2_OK;
+    }
     reader->Io.Status = PrepareTransfer(reader->Volume, &reader->Io, block, count,
                                         output ? (ULONG)(skip / F2_BLOCK) : 0, output, &transfer);
     if (!NT_SUCCESS(reader->Io.Status)) return F2_IO;
@@ -592,6 +605,7 @@ static F2_READER *PrepareReader(F2_VCB *v, ULONG i, const F2_NODE *node, uint64_
     reader->Node = *node;
     reader->Output = NULL;
     reader->Fs.straight_limit = 0;
+    reader->Later.Count = 0;
     if (length <= F2_DEFAULT_READ_BLOCKS * F2_BLOCK) InterlockedOr(&v->ReadersBrief, (LONG)(1u << i));
     if (i >= F2_KEPT_READERS) WriteRelease64(&v->Crowded, (LONG64)KeQueryInterruptTime());
     return reader;
@@ -727,11 +741,11 @@ static BOOLEAN FitsPrivateRead(const F2_VCB *v, const F2_NODE *node, uint32_t le
     return TRUE;
 }
 
-static int ReadPrivately(F2_READER *reader, uint64_t offset, PUCHAR out, uint32_t length, uint32_t *done, PIRP irp)
+static int ReadPrivately(F2_READER *reader, uint64_t offset, PUCHAR out, PMDL mdl, uint32_t length, uint32_t *done, PIRP irp)
 {
-    PMDL mdl = FlagOn(irp->Flags, IRP_BUFFERED_IO) ? NULL : irp->MdlAddress;
-    /* Requests of the cache and unbuffered ones have whole pages. */
-    if (mdl && FlagOn(reader->Volume->Target->Flags, DO_DIRECT_IO) && !MmGetMdlByteOffset(mdl)) {
+    /* Requests of the cache and unbuffered ones have whole pages. In others, the
+     * blocks can be anywhere in the output, where the disk cannot write them. */
+    if (mdl && FlagOn(reader->Volume->Target->Flags, DO_DIRECT_IO) && !MmGetMdlByteOffset(mdl) && offset % F2_BLOCK == 0) {
         reader->Output = mdl;
         reader->Data = out;
         reader->Fs.straight_limit = F2_MAX_READ_BLOCKS;
@@ -741,19 +755,11 @@ static int ReadPrivately(F2_READER *reader, uint64_t offset, PUCHAR out, uint32_
     return f2_read_cancellable(&reader->Fs, &reader->Node, offset, out, length, done, &irp->Cancel);
 }
 
-/* For a request that does not hold Gate. Any number of them can hold it at the
- * same time while they take over the state of the volume, and nobody needs it
- * again afterwards. With a turn at Gate at both ends, many threads spend their
- * time waking each other. FALSE sends the request down the normal path, also
- * when anything goes wrong. */
-BOOLEAN F2ReadShared(F2_VCB *v, F2_FCB *f, uint64_t offset, PUCHAR out, uint32_t length, uint32_t *done, PIRP irp)
+/* With Gate held shared, which this gives back. The slot goes back, too, if there is no reader. */
+static F2_READER *BeginShared(F2_VCB *v, F2_FCB *f, ULONG slot, uint64_t offset, uint32_t length, PIRP irp)
 {
     BOOLEAN paging = BooleanFlagOn(irp->Flags, IRP_PAGING_IO), pinned = FALSE;
     F2_READER *reader = NULL;
-    /* A writer can change the node meanwhile. Only the second look counts. */
-    if (!FitsPrivateRead(v, &f->Node, length, irp)) return FALSE;
-    const ULONG slot = WaitForSlot(v);
-    TakeGate(v, TRUE);
     if (F2IsUsable(v) && !f->Gone && offset < f->Node.size && (paging || (!f->RangeLocked && !f->PagesLead)) &&
         FitsPrivateRead(v, &f->Node, length, irp) && (pinned = ExAcquireRundownProtection(&v->Reads)) != FALSE) {
         if (paging) InterlockedIncrement(&f->PageReads);
@@ -763,27 +769,105 @@ BOOLEAN F2ReadShared(F2_VCB *v, F2_FCB *f, uint64_t offset, PUCHAR out, uint32_t
         GiveSlot(v, slot);
     }
     ExReleaseResourceLite(&v->Gate);
-    if (!reader) {
-        if (pinned) ExReleaseRundownProtection(&v->Reads);
-        return FALSE;
-    }
+    if (!reader && pinned) ExReleaseRundownProtection(&v->Reads);
+    return reader;
+}
+
+/* For a request that does not hold Gate. Any number of them can hold it at the
+ * same time while they take over the state of the volume, and nobody needs it
+ * again afterwards. With a turn at Gate at both ends, many threads spend their
+ * time waking each other. FALSE sends the request down the normal path, also
+ * when anything goes wrong. */
+BOOLEAN F2ReadShared(F2_VCB *v, F2_FCB *f, uint64_t offset, PUCHAR out, PMDL mdl, uint32_t length, uint32_t *done, PIRP irp)
+{
+    /* A writer can change the node meanwhile. Only the second look counts. */
+    if (!FitsPrivateRead(v, &f->Node, length, irp)) return FALSE;
+    const ULONG slot = WaitForSlot(v);
+    TakeGate(v, TRUE);
+    F2_READER *reader = BeginShared(v, f, slot, offset, length, irp);
+    if (!reader) return FALSE;
     int rc = F2_IO;
     __try {
-        rc = ReadPrivately(reader, offset, out, length, done, irp);
+        rc = ReadPrivately(reader, offset, out, mdl, length, done, irp);
     } __finally {
         ReleaseReader(v, reader);
     }
     return rc == F2_OK && !irp->Cancel && F2IsUsable(v);
 }
 
+/* The contents of a small file, if they are in memory. */
+BOOLEAN F2ReadKept(F2_VCB *v, F2_FCB *f, uint64_t offset, PUCHAR out, uint32_t length, uint32_t *done)
+{
+    if (f->Node.size >= F2_CACHED_SIZE || !TryGate(v, TRUE)) return FALSE;
+    BOOLEAN found = F2IsUsable(v) && !f->Gone && !f->RangeLocked && !f->PagesLead &&
+        F2CopyContents(v, &f->Node, offset, out, length, done);
+    ExReleaseResourceLite(&v->Gate);
+    return found;
+}
+
+/* The disk is done. The file object of the request keeps the volume. */
+static IO_COMPLETION_ROUTINE ReadDone;
+_Use_decl_annotations_
+static NTSTATUS ReadDone(PDEVICE_OBJECT device, PIRP request, PVOID context)
+{
+    UNREFERENCED_PARAMETER(device);
+    F2_READER *reader = context;
+    if (!reader) return STATUS_MORE_PROCESSING_REQUIRED;
+    F2_VCB *v = reader->Volume;
+    F2_TRANSFER *t = &reader->Transfers[0];
+    PIRP irp = reader->Request;
+    const uint32_t done = reader->Done;
+    BOOLEAN good = NT_SUCCESS(request->IoStatus.Status) && request->IoStatus.Information == t->Bytes;
+    if (good) (void)F2PatchBlocks(v, reader->Out, reader->Later.Block, reader->Later.Count, reader->Later.Data);
+    ReleaseTransfer(t);
+    ReleaseReader(v, reader);
+    F2EndRead(v, irp, good, done);
+    return STATUS_MORE_PROCESSING_REQUIRED;
+}
+
+/* What is most common: whole blocks in a row, whose place is known already. */
+NTSTATUS F2StartRead(F2_VCB *v, F2_FCB *f, uint64_t offset, PUCHAR out, PMDL mdl, uint32_t length, uint32_t *done, PIRP irp)
+{
+    ULONG slot;
+    /* Those who wait for a slot come first. */
+    if (!mdl || MmGetMdlByteOffset(mdl) || !FlagOn(v->Target->Flags, DO_DIRECT_IO) || ReadAcquire(&v->SlotWaiters) ||
+        !FitsPrivateRead(v, &f->Node, length, irp) || !TakeSlot(v, MAXULONG, &slot)) return STATUS_RETRY;
+    if (!TryGate(v, TRUE)) {
+        GiveSlot(v, slot);
+        return STATUS_RETRY;
+    }
+    F2_READER *reader = BeginShared(v, f, slot, offset, length, irp);
+    if (!reader) return STATUS_RETRY;
+    F2_TRANSFER *t = &reader->Transfers[0];
+    NTSTATUS status = STATUS_RETRY;
+    reader->Planning = TRUE;
+    BOOLEAN good = ReadPrivately(reader, offset, out, mdl, length, done, irp) == F2_OK && !irp->Cancel && F2IsUsable(v);
+    reader->Planning = FALSE;
+    if (good && !reader->Later.Count) status = STATUS_SUCCESS; /* Holes, or all of it still waits to be written. */
+    if (!good || !reader->Later.Count ||
+        !NT_SUCCESS(PrepareTransfer(v, &reader->Io, reader->Later.Block, reader->Later.Count,
+                                    (ULONG)((reader->Later.Data - out) / F2_BLOCK), mdl, t))) {
+        ReleaseReader(v, reader);
+        return status;
+    }
+    /* This thread can end before the disk is done, but not before the request. */
+    t->Request->Tail.Overlay.Thread = irp->Tail.Overlay.Thread;
+    IoSetCompletionRoutine(t->Request, ReadDone, reader, TRUE, TRUE, TRUE);
+    reader->Request = irp;
+    reader->Done = *done;
+    IoMarkIrpPending(irp);
+    (void)IoCallDriver(v->Target, t->Request);
+    return STATUS_PENDING;
+}
+
 BOOLEAN F2TryPrivateRead(F2_VCB *v, const F2_NODE *node, uint64_t offset, PUCHAR out,
-                         uint32_t length, uint32_t *done, PIRP irp, NTSTATUS *status)
+                         PMDL mdl, uint32_t length, uint32_t *done, PIRP irp, NTSTATUS *status)
 {
     if (!FitsPrivateRead(v, node, length, irp)) return FALSE;
     F2_READER *reader = BeginPrivateRead(v, node, length);
     if (!reader) return FALSE;
     __try {
-        *status = ReadStatus(&reader->Io, ReadPrivately(reader, offset, out, length, done, irp));
+        *status = ReadStatus(&reader->Io, ReadPrivately(reader, offset, out, mdl, length, done, irp));
     } __finally {
         EndPrivateRead(v, reader);
     }
@@ -967,6 +1051,7 @@ static VOID FreeVolume(_In_ __drv_freesMem(Mem) PDEVICE_OBJECT device)
         if (v->Sha[i].Provider) BCryptCloseAlgorithmProvider(v->Sha[i].Provider, 0);
     }
     if (v->RetireWork) IoFreeWorkItem(v->RetireWork);
+    if (v->Threads.Work) IoFreeWorkItem(v->Threads.Work);
     if (v->Request) IoFreeIrp(v->Request);
     if (v->Mdl) ExFreePoolWithTag(v->Mdl, F2_TAG);
     if (v->NotifySync) FsRtlNotifyUninitializeSync(&v->NotifySync);
@@ -1049,6 +1134,11 @@ static NTSTATUS MountVolume(PDRIVER_OBJECT driver, PIO_STACK_LOCATION stack)
     if (!v->NotifySync) {
         FreeVolume(device);
         return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    status = F2InitializeThreads(&v->Threads, device);
+    if (!NT_SUCCESS(status)) {
+        FreeVolume(device);
+        return status;
     }
     v->RetireWork = IoAllocateWorkItem(device);
     if (!v->RetireWork) {
@@ -1339,6 +1429,7 @@ static VOID RetireWorker(PDEVICE_OBJECT device, PVOID context)
         KeSetTimer(&v->RetireTimer, delay, &v->RetireDpc);
         return;
     }
+    F2StopThreads(&v->Threads);
     ExWaitForRundownProtectionRelease(&v->Lifetime);
     F2Trace(v, L"release", NULL, 0);
     IoAcquireVpbSpinLock(&saved);

@@ -469,7 +469,8 @@ namespace F2FSwinTests
         // Far more threads read one file than the driver has readers, while blocks
         // of another one wait to be written. The disk writes to the buffers of
         // every fourth thread itself. Those of the next one do not begin on a
-        // page. The others use the cache, some of them from start to end.
+        // page. The others use the cache, some of them from start to end. Half of
+        // all threads use handles for asynchronous I/O.
         void Together()
         {
             const int Pages = 900, Most = 250;
@@ -480,12 +481,14 @@ namespace F2FSwinTests
             int seed = random.Next(1000000);
             Thread[] threads = Enumerable.Range(0, 72).Select(id => new Thread(delegate()
             {
-                IntPtr memory = Marshal.AllocHGlobal((Most + 2) * 4096);
+                IntPtr memory = Marshal.AllocHGlobal((Most + 2) * 4096 + 64), where = memory + (Most + 2) * 4096 + 16;
+                var ended = new ManualResetEvent(false);
+                uint how = id % 8 < 4 ? 0 : Overlapped;
                 try
                 {
                     var own = new Random(seed + id);
                     var buffer = new IntPtr(((memory.ToInt64() + 4095) & ~4095L) + (id % 4 == 1 ? 512 : 0));
-                    using (SafeFileHandle handle = Open(root + name, Read, Existing, id % 4 < 2 ? NoBuffering : 0))
+                    using (SafeFileHandle handle = Open(root + name, Read, Existing, how | (id % 4 < 2 ? NoBuffering : 0)))
                         for (int i = 0; i < 12; ++i)
                         {
                             int count = id % 4 == 3 ? 16 : own.Next(4) == 0 ? 1 + own.Next(Most) : 1 + own.Next(4);
@@ -494,7 +497,11 @@ namespace F2FSwinTests
                             Do("read " + name, delegate
                             {
                                 NativeOverlapped place = At(at * 4096L);
-                                return ReadFile(handle, buffer, (uint)count * 4096, out done, ref place);
+                                if (how == 0) return ReadFile(handle, buffer, (uint)count * 4096, out done, ref place);
+                                place.EventHandle = ended.SafeWaitHandle.DangerousGetHandle();
+                                Marshal.StructureToPtr(place, where, false);
+                                return (ReadFile(handle, buffer, (uint)count * 4096, IntPtr.Zero, where) || Marshal.GetLastWin32Error() == 997) &&
+                                    GetOverlappedResult(handle, where, out done, true);
                             });
                             var now = new byte[count * 4096];
                             Marshal.Copy(buffer, now, 0, now.Length);
@@ -502,7 +509,7 @@ namespace F2FSwinTests
                         }
                 }
                 catch (Exception error) { lock (errors) errors.Add(error); }
-                finally { Marshal.FreeHGlobal(memory); }
+                finally { Marshal.FreeHGlobal(memory); ended.Dispose(); }
             })).ToArray();
             foreach (Thread thread in threads) { thread.IsBackground = true; thread.Start(); }
             try
@@ -705,6 +712,10 @@ namespace F2FSwinTests
         static extern bool ReadFile(SafeFileHandle handle, [Out] byte[] data, uint bytes, out uint done, ref NativeOverlapped where);
         [DllImport("kernel32.dll", SetLastError = true)]
         static extern bool ReadFile(SafeFileHandle handle, IntPtr data, uint bytes, out uint done, ref NativeOverlapped where);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool ReadFile(SafeFileHandle handle, IntPtr data, uint bytes, IntPtr done, IntPtr where);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool GetOverlappedResult(SafeFileHandle handle, IntPtr where, out uint done, bool wait);
         [DllImport("kernel32.dll", SetLastError = true)]
         static extern bool WriteFile(SafeFileHandle handle, byte[] data, uint bytes, out uint done, ref NativeOverlapped where);
         [DllImport("kernel32.dll", SetLastError = true)] static extern bool FlushFileBuffers(SafeFileHandle handle);
