@@ -345,6 +345,9 @@ BOOLEAN F2PatchBlocks(const F2_VCB *v, uint64_t block, uint32_t count, uint8_t *
 NTSTATUS F2Commit(F2_VCB *v);
 NTSTATUS F2CommitLast(F2_VCB *v); /* Before the disk goes to somebody else. */
 VOID F2CommitAll(BOOLEAN sleep); /* Without Gate. */
+BOOLEAN F2IsAsleep(F2_VCB *v);
+VOID F2AwaitChanges(F2_VCB *v); /* With Gate, lets go of it. */
+BOOLEAN F2SleepIsOver(F2_VCB *v); /* Waits for that without Gate. */
 BOOLEAN F2IsReadOnly(const F2_NODE *node);
 /* All attributes that a file gets from a create request. The caller frees them. */
 typedef struct {

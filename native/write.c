@@ -27,8 +27,11 @@ static LIST_ENTRY Mounts; /* Writable volumes. */
 static ERESOURCE MountLock; /* Comes after Gate. */
 static BOOLEAN Ready;
 static KEVENT Awake;
-#define WAKE_STEP (30ll * 10 * 1000 * 1000)
-#define WAKE_STEPS 20u
+#define WAKE_STEP (250ll * 10 * 1000)
+#define WAKE_STEPS 2400 /* Ten minutes. */
+#define WAKE_ENDING 40 /* Ten seconds. */
+static volatile LONG WakeSteps; /* How long the current sleep was waited for. */
+static volatile LONG64 LastStep;
 
 static F2_TIME UnixTime(LONGLONG windows)
 {
@@ -193,8 +196,11 @@ static VOID CommitWorker(PDEVICE_OBJECT device, PVOID context)
     F2AcquireGate(v);
     InterlockedExchange(&v->CommitQueued, 0);
     v->CommitWaits = FALSE;
-    BOOLEAN trimmed = !v->Dismounted && !v->Removing && NT_SUCCESS(CheckDisk(v)) && NT_SUCCESS(F2Commit(v)) &&
-        WorkQuietly(v);
+    /* Nothing here is urgent enough to wait for the end of a sleep. */
+    BOOLEAN asleep = F2IsAsleep(v);
+    BOOLEAN trimmed = !asleep && !v->Dismounted && !v->Removing && NT_SUCCESS(CheckDisk(v)) &&
+        NT_SUCCESS(F2Commit(v)) && WorkQuietly(v);
+    if (asleep && !v->Dismounted && !v->Removing && v->Writer) Schedule(v, COMMIT_DELAY, TRUE);
     /* If nobody could look at the disk, everything still waits in memory. */
     if (!v->Dismounted && !v->Removing && v->Writer && f2_is_changed(v->Writer, 0)) Schedule(v, COMMIT_DELAY, FALSE);
     F2PurgeLate(v);
@@ -314,21 +320,76 @@ VOID F2DetachWriter(F2_VCB *v)
     ExReleaseResourceAndLeaveCriticalRegion(&MountLock);
 }
 
+/* Windows announced a sleep, everything was committed, and nothing may change
+ * until it is over. */
+BOOLEAN F2IsAsleep(F2_VCB *v)
+{
+    return ReadBooleanAcquire(&v->Asleep) && !KeReadStateEvent(&Awake);
+}
+
+/* How long this thread may wait for the end of a sleep. When Windows ends a
+ * program, nobody will see what becomes of its last request. But closing its
+ * files can mean to delete one or to save what it changed in a mapping. */
+static LONG Patience(VOID)
+{
+    if (!PsIsThreadTerminating(PsGetCurrentThread())) return WAKE_STEPS;
+    PIRP top = IoGetTopLevelIrp();
+    if ((ULONG_PTR)top <= FSRTL_MAX_TOP_LEVEL_IRP_FLAG || FlagOn(top->Flags, IRP_PAGING_IO)) return WAKE_ENDING;
+    UCHAR op = IoGetCurrentIrpStackLocation(top)->MajorFunction;
+    return op == IRP_MJ_CLEANUP || op == IRP_MJ_CLOSE ? WAKE_ENDING : 0;
+}
+
+/* Called without Gate. FALSE if it took too long. Time also passes while
+ * Windows saves its memory and nothing else runs, but that is only one step.
+ * All threads count together, so a program with many files ends in time. */
+BOOLEAN F2SleepIsOver(F2_VCB *v)
+{
+    LARGE_INTEGER step;
+    step.QuadPart = -WAKE_STEP;
+    while (F2IsAsleep(v)) {
+        if (KeWaitForSingleObject(&Awake, Executive, KernelMode, FALSE, &step) == STATUS_SUCCESS) break;
+        LONG64 now = (LONG64)KeQueryInterruptTime(), last = ReadAcquire64(&LastStep);
+        if (now - last >= WAKE_STEP && InterlockedCompareExchange64(&LastStep, now, last) == last)
+            InterlockedIncrement(&WakeSteps);
+        if (ReadAcquire(&WakeSteps) >= Patience()) return FALSE;
+    }
+    return TRUE;
+}
+
+/* Called with Gate held, before a change. Windows announces a shutdown like a
+ * sleep. It then opens every volume, and nothing wakes the threads here until
+ * it is done with that. So wait without Gate. */
+VOID F2AwaitChanges(F2_VCB *v)
+{
+    while (v->Asleep) {
+        if (!F2IsAsleep(v)) {
+            /* Forget it now. The next sleep may be announced at any time. */
+            WriteBooleanRelease(&v->Asleep, FALSE);
+            F2NoticeSleep(v);
+            return;
+        }
+        ExReleaseResourceLite(&v->Gate);
+        BOOLEAN over = F2SleepIsOver(v);
+        F2AcquireGate(v);
+        if (!over) return;
+    }
+}
+
+/* After something that needed to let go of Gate in the middle of a change. */
+static VOID Resume(F2_VCB *v)
+{
+    F2AcquireGate(v);
+    F2AwaitChanges(v);
+}
+
 /* Whether this is still the volume on the disk. Another system may have used
  * it while Windows was asleep, and a write that is based on old memory would
- * damage it. The end of a sleep does not depend on this thread, but do not
- * wait forever for it. Time also passes while Windows saves its memory and
- * nothing else runs, but that uses up only one step. */
+ * damage it. */
 static NTSTATUS CheckDisk(F2_VCB *v)
 {
     if (v->Asleep) {
-        LARGE_INTEGER limit;
-        NTSTATUS status = STATUS_TIMEOUT;
-        limit.QuadPart = -WAKE_STEP;
-        for (ULONG i = 0; i < WAKE_STEPS && status != STATUS_SUCCESS; ++i)
-            status = KeWaitForSingleObject(&Awake, Executive, KernelMode, FALSE, &limit);
-        if (status != STATUS_SUCCESS) return STATUS_DEVICE_NOT_READY;
-        v->Asleep = FALSE;
+        if (F2IsAsleep(v)) return STATUS_DEVICE_NOT_READY;
+        WriteBooleanRelease(&v->Asleep, FALSE);
         F2NoticeSleep(v);
     }
     return FlagOn(v->Vpb->RealDevice->Flags, DO_VERIFY_VOLUME) ? F2Verify(v, v->Vpb) : STATUS_SUCCESS;
@@ -508,11 +569,19 @@ static BOOLEAN Reclaim(F2_VCB *v, int code, ULONG *tries)
     return NT_SUCCESS(F2Commit(v)) && cleaned == F2_OK && NT_SUCCESS(Begin(v));
 }
 
+static VOID EndSleep(VOID)
+{
+    InterlockedIncrement(&F2Sleeps);
+    KeSetEvent(&Awake, IO_NO_INCREMENT, FALSE);
+}
+
 /* Windows is about to stop or to sleep. Nothing may stay in memory from here
  * on, and in the second case nothing changes before it is awake. */
 VOID F2CommitAll(BOOLEAN sleep)
 {
     if (!Ready) return;
+    /* Nothing else ends the sleep that was announced before a shutdown. */
+    if (!sleep) EndSleep();
     for (;;) {
         F2_VCB *v = NULL;
         ExEnterCriticalRegionAndAcquireResourceExclusive(&MountLock);
@@ -526,10 +595,10 @@ VOID F2CommitAll(BOOLEAN sleep)
         ExReleaseResourceAndLeaveCriticalRegion(&MountLock);
         if (!v) return;
         F2AcquireGate(v);
-        v->Asleep = FALSE; /* An earlier sleep is over. */
+        WriteBooleanRelease(&v->Asleep, FALSE); /* An earlier sleep is over. */
         if (!v->Dismounted && !v->Removing) (void)F2WriteAllPages(v, NULL);
         if (!v->Dismounted && !v->Removing) (void)F2CommitLast(v);
-        v->Asleep = sleep;
+        WriteBooleanRelease(&v->Asleep, sleep);
         ExReleaseResourceLite(&v->Gate);
         ExReleaseRundownProtection(&v->Lifetime);
     }
@@ -595,7 +664,7 @@ static NTSTATUS AcquireSection(PFS_FILTER_CALLBACK_DATA data, PVOID *context)
     if (v->Writable && data->Parameters.AcquireForSectionSynchronization.SyncType == SyncTypeCreateSection &&
         FlagOn(data->Parameters.AcquireForSectionSynchronization.PageProtection,
                PAGE_READWRITE | PAGE_EXECUTE_READWRITE)) {
-        F2AcquireGate(v);
+        Resume(v);
         NTSTATUS status = v->Dismounted || v->DismountPending || v->Removing ? STATUS_VOLUME_DISMOUNTED :
             f->Node.kind != F2_FILE ? STATUS_INVALID_FILE_FOR_SECTION : PrepareMapping(v, f, f->Node.size);
         ExReleaseResourceLite(&v->Gate);
@@ -623,10 +692,10 @@ static VOID PowerChanged(PVOID context, PVOID what, PVOID awake)
     UNREFERENCED_PARAMETER(context);
     if (what != (PVOID)PO_CB_SYSTEM_STATE_LOCK) return;
     if (awake) {
-        InterlockedIncrement(&F2Sleeps);
-        KeSetEvent(&Awake, IO_NO_INCREMENT, FALSE);
+        EndSleep();
         return;
     }
+    WriteRelease(&WakeSteps, 0);
     KeClearEvent(&Awake);
     if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
         FsRtlEnterFileSystem();
@@ -697,7 +766,7 @@ static NTSTATUS LockStream(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp
 {
     ExReleaseResourceLite(&v->Gate);
     ExAcquireResourceExclusiveLite(&c->Fcb->Resource, TRUE);
-    F2AcquireGate(v);
+    Resume(v);
     NTSTATUS status = F2CheckRequest(v, c, irp, sp, STATUS_SUCCESS);
     if (NT_SUCCESS(status) && c->Fcb->Gone) status = STATUS_FILE_DELETED;
     if (!NT_SUCCESS(status)) ExReleaseResourceLite(&c->Fcb->Resource);
@@ -741,7 +810,7 @@ static NTSTATUS PrepareStream(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION
     __try {
         status = DropPages(f, offset, length, wait);
     } __finally {
-        F2AcquireGate(v);
+        Resume(v);
     }
     return F2CheckRequest(v, c, irp, sp, status);
 }
@@ -762,7 +831,7 @@ static NTSTATUS ResizeCache(F2_VCB *v, F2_FCB *f, PFILE_OBJECT file, BOOLEAN gro
                 EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
         status = GetExceptionCode();
     }
-    F2AcquireGate(v);
+    Resume(v);
     return status;
 }
 
@@ -838,7 +907,7 @@ static NTSTATUS WriteMapped(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION s
     F2_FCB *f = c->Fcb;
     ExReleaseResourceLite(&v->Gate);
     BOOLEAN running = f->Sections.ImageSectionObject && !MmFlushImageSection(&f->Sections, MmFlushForWrite);
-    F2AcquireGate(v);
+    Resume(v);
     NTSTATUS status = F2CheckRequest(v, c, irp, sp, running || f->CacheDisabled ? STATUS_USER_MAPPED_FILE : STATUS_SUCCESS);
     if (NT_SUCCESS(status)) status = Begin(v);
     if (!NT_SUCCESS(status)) return status;
@@ -879,7 +948,7 @@ static NTSTATUS WriteMapped(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION s
             status = GetExceptionCode();
         }
     } __finally {
-        F2AcquireGate(v);
+        Resume(v);
         /* Keep only what a writable mapping still needs. */
         if (!promised || !v->Writer ||
             f2_missing_blocks(v->Writer, f->Node.ino, f->Node.size, &missing) != F2_OK) missing = promised;
@@ -1086,7 +1155,7 @@ static NTSTATUS SetDisposition(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATIO
     if (f->Sections.ImageSectionObject || f->Sections.DataSectionObject) {
         ExReleaseResourceLite(&v->Gate);
         BOOLEAN unused = MmFlushImageSection(&f->Sections, MmFlushForDelete);
-        F2AcquireGate(v);
+        Resume(v);
         NTSTATUS status = F2CheckRequest(v, c, irp, sp, STATUS_SUCCESS);
         if (!NT_SUCCESS(status)) return status;
         if (!unused) return STATUS_CANNOT_DELETE;

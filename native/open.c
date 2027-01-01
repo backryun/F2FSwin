@@ -141,6 +141,7 @@ NTSTATUS F2WritePages(F2_VCB *v, F2_FCB *f, LONGLONG offset, ULONG length)
     } __finally {
         ExReleaseResourceLite(&f->Resource);
         F2AcquireGate(v);
+        F2AwaitChanges(v);
     }
     return result.Status;
 }
@@ -369,6 +370,7 @@ NTSTATUS F2FlushImage(F2_VCB *v, F2_FCB *f, BOOLEAN deleting)
     /* Nobody needs the pages of this file again. */
     if (unused && closed) (void)MmForceSectionClosed(&f->Sections, TRUE);
     F2AcquireGate(v);
+    F2AwaitChanges(v);
     F2_FCB *rest = ReleaseStream(v, f);
     if (rest) {
         BOOLEAN same = rest == f;

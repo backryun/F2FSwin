@@ -823,6 +823,40 @@ static NTSTATUS WatchDirectory(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATIO
     return STATUS_PENDING;
 }
 
+/* Windows itself wants the volume to be on the disk. */
+static BOOLEAN IsSystemFlush(PIRP irp, PIO_STACK_LOCATION sp)
+{
+    F2_CCB *c = sp->FileObject ? sp->FileObject->FsContext2 : NULL;
+    return irp->RequestorMode == KernelMode && c && c->Volume;
+}
+
+/* Whether this request waits for the end of a sleep. It is called with Gate
+ * held. Before Windows shuts down, it opens and flushes every volume itself
+ * during such a sleep, which must not wait for anything. */
+static BOOLEAN MayChange(PIRP irp, PIO_STACK_LOCATION sp)
+{
+    F2_CCB *c = sp->FileObject ? sp->FileObject->FsContext2 : NULL;
+    F2_FCB *f = sp->FileObject ? sp->FileObject->FsContext : NULL;
+    switch (sp->MajorFunction) {
+    case IRP_MJ_WRITE: return !FlagOn(irp->Flags, IRP_PAGING_IO) || (f && f->PagesLead);
+    case IRP_MJ_FLUSH_BUFFERS: return !IsSystemFlush(irp, sp);
+    case IRP_MJ_SET_EA:
+    case IRP_MJ_SET_VOLUME_INFORMATION: return TRUE;
+    case IRP_MJ_SET_INFORMATION: return sp->Parameters.SetFile.FileInformationClass != FilePositionInformation;
+    case IRP_MJ_CREATE: return sp->Parameters.Create.Options >> 24 != FILE_OPEN;
+    case IRP_MJ_CLEANUP: return c && !c->Volume && c->Fcb && (c->DeleteOnClose || c->Fcb->DeletePending);
+    case IRP_MJ_FILE_SYSTEM_CONTROL:
+        if (sp->MinorFunction != IRP_MN_USER_FS_REQUEST && sp->MinorFunction != IRP_MN_KERNEL_CALL) return FALSE;
+        switch (sp->Parameters.FileSystemControl.FsControlCode) {
+        case FSCTL_LOCK_VOLUME:
+        case FSCTL_DISMOUNT_VOLUME:
+        case FSCTL_SET_REPARSE_POINT: return TRUE;
+        default: return FALSE;
+        }
+    default: return FALSE;
+    }
+}
+
 static NTSTATUS VolumeRequest(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp,
                               OUTPUT *out, PULONG_PTR written, PBOOLEAN transferred)
 {
@@ -834,6 +868,8 @@ static NTSTATUS VolumeRequest(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp,
         v->LastUse = KeQueryInterruptTime();
     if (op == IRP_MJ_SHUTDOWN || op == IRP_MJ_FLUSH_BUFFERS) {
         if (v->Dismounted || v->DismountPending || v->Removing || v->Retiring) return STATUS_SUCCESS;
+        /* Everything was committed when Windows announced it, see MayChange. */
+        if (op == IRP_MJ_FLUSH_BUFFERS && IsSystemFlush(irp, sp) && F2IsAsleep(v)) return STATUS_SUCCESS;
         F2_CCB *flushed = file ? file->FsContext2 : NULL;
         NTSTATUS pages = flushed && KeGetCurrentIrql() == PASSIVE_LEVEL ?
             F2WriteAllPages(v, flushed->Volume ? NULL : flushed->Fcb) : STATUS_SUCCESS;
@@ -964,6 +1000,7 @@ static NTSTATUS DispatchVolume(PDEVICE_OBJECT device, PIRP irp, PIO_STACK_LOCATI
     NTSTATUS status = MapOutput(irp, sp, &out);
     if (NT_SUCCESS(status) && !AnswerFast(v, irp, sp, &out, written, &status)) {
         F2AcquireGate(v);
+        if (v->Asleep && MayChange(irp, sp)) F2AwaitChanges(v);
         ULONG event = VolumeEvent(v, irp, sp);
         if (event == FSRTL_VOLUME_LOCK || event == FSRTL_VOLUME_DISMOUNT) {
             /* Listeners may close files synchronously. Never call them
@@ -971,6 +1008,7 @@ static NTSTATUS DispatchVolume(PDEVICE_OBJECT device, PIRP irp, PIO_STACK_LOCATI
             ExReleaseResourceLite(&v->Gate);
             (void)FsRtlNotifyVolumeEvent(sp->FileObject, event);
             F2AcquireGate(v);
+            F2AwaitChanges(v);
         }
         PSECTION_OBJECT_POINTERS sections = NULL;
         F2_CCB *cleanup = NULL;
@@ -1015,8 +1053,11 @@ static NTSTATUS DispatchVolume(PDEVICE_OBJECT device, PIRP irp, PIO_STACK_LOCATI
          * for deletion after the final mapping goes away. It writes what
          * programs changed in them before that. An in-use view stays
          * valid. MM may issue CLOSE for a different open synchronously.
-         * The current CLEANUP IRP and its FCB stay live until completion. */
-        if (sections) (void)MmForceSectionClosed(sections, TRUE);
+         * The current CLEANUP IRP and its FCB stay live until completion.
+         * If that cannot be written now, keep the pages for the time when
+         * Windows is awake or really shuts down. */
+        if (sections && (!cleanup || !cleanup->Fcb->PagesLead || F2SleepIsOver(v)))
+            (void)MmForceSectionClosed(sections, TRUE);
         if (cleanup) InterlockedDecrement(&v->CacheCleanups);
         if (event == FSRTL_VOLUME_UNLOCK && NT_SUCCESS(status))
             (void)FsRtlNotifyVolumeEvent(sp->FileObject, FSRTL_VOLUME_UNLOCK);

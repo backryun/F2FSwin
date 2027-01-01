@@ -480,6 +480,16 @@ and waiting writes go on. If not, the driver writes nothing. It lets go of
 the volume, and Windows mounts it again. Files that were open return
 errors, and programs lose what they had not saved.
 
+Windows announces a real shutdown or restart in the same way, but nothing says
+that this sleep is over. The kernel then opens every volume itself, ends all
+programs, and only after that sends the request to shut down, which ends the
+sleep here. Anything that holds the volume lock meanwhile stops the shutdown.
+So a change waits for the end of a sleep without that lock, and the driver's own
+commits do not wait at all. When the kernel asks to flush a volume in that time,
+the answer is yes at once, because everything was committed with the
+announcement. A program that Windows ends gets no more time for writing, and ten
+seconds to close its files.
+
 That first request can come from a thread in which Windows reads ahead or writes
 pages. APCs are off there, and an IRP of `IoBuildDeviceIoControlRequest` would
 end after the function that waits for it. The driver only uses IRPs of its own
