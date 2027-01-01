@@ -1804,10 +1804,15 @@ static int address_for_page(F2_VOLUME *v, const F2_NODE *node, uint8_t inode_ver
     return map_page(v, node, inode_version, cached, page_index, address, NULL, NULL);
 }
 
+static uint32_t blocks_in(const F2_VOLUME *v, uint32_t limit)
+{
+    if (limit > F2_MAX_READ_BLOCKS) limit = F2_MAX_READ_BLOCKS;
+    return v->read_blocks ? limit / (v->block_size / F2_BLOCK) : 1;
+}
+
 static uint32_t run_limit(const F2_VOLUME *v)
 {
-    uint32_t limit = v->read_limit < F2_MAX_READ_BLOCKS ? v->read_limit : F2_MAX_READ_BLOCKS;
-    return v->read_blocks ? limit / (v->block_size / F2_BLOCK) : 1;
+    return blocks_in(v, v->read_limit);
 }
 
 /* The full address list has passed allocation and ownership checks.
@@ -2459,7 +2464,11 @@ int f2_read_listed(F2_VOLUME *v, const F2_NODE *node, uint64_t offset, uint8_t *
             }
             uint32_t next = 0;
             if (limit > covered) limit = covered;
-            while (count < limit) {
+            /* Whole blocks in a row need no room in the transfer buffer. */
+            uint32_t straight = ordinary && !skip ? blocks_in(v, v->straight_limit) : 0;
+            if (straight > left / v->block_size) straight = left / v->block_size;
+            if (straight < limit) straight = limit;
+            while (count < straight) {
                 if (cancel && *cancel)
                     return F2_CANCELLED;
                 status = direct ? listed_address(v, node, direct, inode_version, page + count, &next) :

@@ -269,25 +269,40 @@ CC_FILE_SIZES F2CacheSizes(const F2_FCB *f)
     return sizes;
 }
 
+/* CcCopyRead in steps, so that somebody can cancel a large request. */
+static BOOLEAN CopyPages(PFILE_OBJECT file, LONGLONG offset, ULONG length, BOOLEAN wait, PUCHAR out,
+                         const volatile BOOLEAN *cancel, PIO_STATUS_BLOCK result)
+{
+    ULONG done = 0;
+    do {
+        LARGE_INTEGER at;
+        ULONG part = min(length - done, 1024u * 1024u);
+        at.QuadPart = offset + done;
+        if (!CcCopyRead(file, &at, part, wait, out + done, result)) return FALSE;
+        if (!NT_SUCCESS(result->Status) || result->Information != part) return TRUE;
+        done += part;
+        result->Information = done;
+    } while (done < length && !(cancel && *cancel));
+    return TRUE;
+}
+
 /* Copy from the pages of the cache without Gate. Zero if that did not work, for
  * whatever reason. CLEANUP waits for CachedReads before it releases the cache
  * map. */
 static ULONG CopyCached(const F2_VCB *v, PFILE_OBJECT file, LONGLONG offset, ULONG length, BOOLEAN wait,
-                        PVOID buffer, PIO_STATUS_BLOCK iosb)
+                        PVOID buffer, const volatile BOOLEAN *cancel, PIO_STATUS_BLOCK iosb)
 {
     F2_CCB *c = file->FsContext2;
     F2_FCB *f = c->Fcb;
     ULONG bytes = 0;
     BOOLEAN copied = FALSE;
-    LARGE_INTEGER at;
-    at.QuadPart = offset;
     if (v->Writable && !ExAcquireResourceSharedLite(&f->Resource, wait)) return 0;
     if (ExAcquireRundownProtection(&c->CachedReads)) {
         LONGLONG size = F2CacheSizes(f).FileSize.QuadPart;
         if (offset < size) bytes = (ULONG)min(length, size - offset);
         if (bytes && file->PrivateCacheMap && CanReadFast(v, c)) {
             __try {
-                copied = CcCopyRead(file, &at, bytes, wait, buffer, iosb);
+                copied = CopyPages(file, offset, bytes, wait, buffer, cancel, iosb);
             } __except (FsRtlIsNtstatusExpected(GetExceptionCode()) ?
                         EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
                 copied = FALSE;
@@ -312,10 +327,10 @@ static BOOLEAN FastRead(PFILE_OBJECT file, PLARGE_INTEGER offset, ULONG length, 
     F2_CCB *c = file->FsContext2;
     if (device == Control || !c || !file->PrivateCacheMap || !FlagOn(file->Flags, FO_CACHE_SUPPORTED) ||
         KeGetCurrentIrql() != PASSIVE_LEVEL || IoGetTopLevelIrp() ||
-        !length || length > F2_CACHE_READ_LIMIT || offset->QuadPart < 0) return FALSE;
+        !length || offset->QuadPart < 0) return FALSE;
     FsRtlEnterFileSystem();
     IoSetTopLevelIrp((PIRP)FSRTL_FAST_IO_TOP_LEVEL_IRP);
-    ULONG bytes = CopyCached(device->DeviceExtension, file, offset->QuadPart, length, FALSE, buffer, iosb);
+    ULONG bytes = CopyCached(device->DeviceExtension, file, offset->QuadPart, length, FALSE, buffer, NULL, iosb);
     IoSetTopLevelIrp(NULL);
     FsRtlExitFileSystem();
     if (bytes && FlagOn(file->Flags, FO_SYNCHRONOUS_IO))
@@ -352,7 +367,7 @@ VOID F2StartCache(F2_FCB *f, PFILE_OBJECT file, PCC_FILE_SIZES sizes)
  * drops the pages that it changes, and the lock of the stream keeps others
  * from reading them in again before it is done. Once a program can change
  * the file through a mapping, all buffered requests have to use the same
- * pages instead, however small the file or large the request is. */
+ * pages instead, however small the file is. */
 static BOOLEAN TryCachedRead(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp,
                              LONGLONG offset, OUTPUT *out, uint32_t *done, NTSTATUS *status)
 {
@@ -361,14 +376,12 @@ static BOOLEAN TryCachedRead(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION 
     BOOLEAN lead = f->PagesLead;
     if (FlagOn(irp->Flags, IRP_PAGING_IO | IRP_NOCACHE) ||
         FlagOn(file->Flags, FO_NO_INTERMEDIATE_BUFFERING) ||
-        (!lead && (!FlagOn(file->Flags, FO_CACHE_SUPPORTED) || out->Length > F2_CACHE_READ_LIMIT || f->CacheStarting)) ||
+        (!lead && (!FlagOn(file->Flags, FO_CACHE_SUPPORTED) || f->CacheStarting)) ||
         KeGetCurrentIrql() != PASSIVE_LEVEL || f->CacheDisabled || !ExAcquireRundownProtection(&c->CachedReads))
         return FALSE;
 
     BOOLEAN initialize = !lead && file->PrivateCacheMap == NULL;
     if (initialize) f->CacheStarting = TRUE;
-    LARGE_INTEGER at;
-    at.QuadPart = offset;
     ULONG length = 0;
     IO_STATUS_BLOCK result = {0};
     BOOLEAN copied = FALSE;
@@ -389,7 +402,7 @@ static BOOLEAN TryCachedRead(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION 
             length = (ULONG)min(out->Length, sizes.FileSize.QuadPart - offset);
             if (ReadBooleanAcquire(&f->CacheDisabled)) __leave;
             if (initialize) F2StartCache(f, file, &sizes);
-            copied = CcCopyRead(file, &at, length, TRUE, out->Data, &result);
+            copied = CopyPages(file, offset, length, TRUE, out->Data, &irp->Cancel, &result);
         } __except (FsRtlIsNtstatusExpected(GetExceptionCode()) ?
                     EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
             result.Status = GetExceptionCode();
@@ -500,14 +513,14 @@ static BOOLEAN ReadBeside(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp, const OUTP
     LONGLONG offset = ReadOffset(sp);
     if (offset < 0) return FALSE;
     uint32_t received = 0;
-    if (paging || FlagOn(irp->Flags, IRP_NOCACHE) || FlagOn(file->Flags, FO_NO_INTERMEDIATE_BUFFERING) ||
-        (FlagOn(file->Flags, FO_CACHE_SUPPORTED) && !c->Fcb->PagesLead && out->Length > F2_CACHE_READ_LIMIT)) {
+    if (paging || FlagOn(irp->Flags, IRP_NOCACHE) || FlagOn(file->Flags, FO_NO_INTERMEDIATE_BUFFERING)) {
+        /* Unbuffered requests and those of the cache itself. */
         if (!F2ReadShared(v, c->Fcb, (uint64_t)offset, out->Data, out->Length, &received, irp)) return FALSE;
     } else {
         IO_STATUS_BLOCK result;
         if (!file->PrivateCacheMap || KeGetCurrentIrql() != PASSIVE_LEVEL) return FALSE;
         v->LastUse = KeQueryInterruptTime();
-        received = CopyCached(v, file, offset, out->Length, TRUE, out->Data, &result);
+        received = CopyCached(v, file, offset, out->Length, TRUE, out->Data, &irp->Cancel, &result);
         if (!received) return FALSE;
     }
     if (irp->Cancel || (!paging && !CanRead(v, c))) return FALSE;

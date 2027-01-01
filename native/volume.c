@@ -127,8 +127,8 @@ static NTSTATUS CheckRange(const F2_VCB *v, uint64_t block, uint32_t count)
         STATUS_DISK_CORRUPT_ERROR : STATUS_SUCCESS;
 }
 
-/* The buffer is nonpaged. A driver without direct I/O gets no MDL. A flush
- * has no blocks. */
+/* The buffer is nonpaged, or the MDL has its pages. A driver without direct I/O
+ * gets no MDL. A flush has no blocks. */
 static VOID FillRequest(const F2_VCB *v, PIRP request, PMDL mdl, PUCHAR buffer, UCHAR major, BOOLEAN verifying,
                         uint64_t block, uint32_t count, PKEVENT event)
 {
@@ -138,7 +138,6 @@ static VOID FillRequest(const F2_VCB *v, PIRP request, PMDL mdl, PUCHAR buffer, 
     next->MajorFunction = major;
     if (count) {
         if (mdl) {
-            MmBuildMdlForNonPagedPool(mdl);
             request->MdlAddress = mdl;
         } else if (FlagOn(v->Target->Flags, DO_BUFFERED_IO)) {
             request->AssociatedIrp.SystemBuffer = buffer;
@@ -159,17 +158,17 @@ static VOID FillRequest(const F2_VCB *v, PIRP request, PMDL mdl, PUCHAR buffer, 
 }
 
 /* For readers without Gate. Each outstanding IRP owns a different slice of
- * the reader's buffer. Somebody with Gate can mark the disk for verification
+ * the reader's buffer, or pages of the output that this MDL describes. Somebody with Gate can mark the disk for verification
  * meanwhile, which must not fail these requests. Whoever gets their data calls
  * F2CheckRequest first. */
 static NTSTATUS PrepareTransfer(const F2_VCB *v, F2_BLOCK_IO *io, uint64_t block, uint32_t count, ULONG skip,
-                                F2_TRANSFER *t)
+                                PMDL output, F2_TRANSFER *t)
 {
     NTSTATUS status = CheckRange(v, block, count);
     if (!NT_SUCCESS(status)) return status;
-    if (skip >= io->BounceBlocks || count > io->BounceBlocks - skip)
+    if (!output && (skip >= io->BounceBlocks || count > io->BounceBlocks - skip))
         return STATUS_DEVICE_NOT_READY;
-    PUCHAR buffer = (PUCHAR)io->Bounce + skip * F2_BLOCK;
+    PUCHAR buffer = (output ? (PUCHAR)MmGetMdlVirtualAddress(output) : (PUCHAR)io->Bounce) + (SIZE_T)skip * F2_BLOCK;
     t->Bytes = count * F2_BLOCK;
     t->Mdl = NULL;
     t->Request = IoAllocateIrp(v->Target->StackSize, FALSE);
@@ -180,6 +179,8 @@ static NTSTATUS PrepareTransfer(const F2_VCB *v, F2_BLOCK_IO *io, uint64_t block
             IoFreeIrp(t->Request);
             return STATUS_INSUFFICIENT_RESOURCES;
         }
+        if (output) IoBuildPartialMdl(output, t->Mdl, buffer, t->Bytes);
+        else MmBuildMdlForNonPagedPool(t->Mdl);
     }
     FillRequest(v, t->Request, t->Mdl, buffer, IRP_MJ_READ, TRUE, block, count, &t->Event);
     return STATUS_SUCCESS;
@@ -212,7 +213,7 @@ static int FinishRead(F2_BLOCK_IO *io, NTSTATUS status, uint32_t count, uint8_t 
     if (count > 1 && (status == STATUS_DEVICE_DATA_ERROR || status == STATUS_CRC_ERROR ||
                       status == STATUS_IO_DEVICE_ERROR)) return F2_BATCH_IO;
     if (!NT_SUCCESS(status)) return F2_IO;
-    if (out != io->Bounce) RtlCopyMemory(out, io->Bounce, count * F2_BLOCK);
+    if (out && out != io->Bounce) RtlCopyMemory(out, io->Bounce, count * F2_BLOCK);
     return F2_OK;
 }
 
@@ -229,7 +230,10 @@ static NTSTATUS AskDisk(F2_VCB *v, UCHAR major, BOOLEAN verifying, uint64_t bloc
     do {
         KEVENT event;
         IoReuseIrp(request, STATUS_SUCCESS);
-        if (mdl) MmInitializeMdl(mdl, buffer, count * F2_BLOCK);
+        if (mdl) {
+            MmInitializeMdl(mdl, buffer, count * F2_BLOCK);
+            MmBuildMdlForNonPagedPool(mdl);
+        }
         FillRequest(v, request, mdl, buffer, major, verifying, block, count, &event);
         (void)IoCallDriver(v->Target, request);
         KeWaitForSingleObject(&event, Executive, KernelMode, FALSE, NULL);
@@ -400,6 +404,8 @@ typedef struct _F2_READER {
     ULONG Index;
     BOOLEAN CanGrow;
     ULONG Epoch;
+    PMDL Output; /* If the disk can write to the pages of the request itself. */
+    PUCHAR Data;
 } F2_READER;
 
 static int PrivateDevice(void *context, uint64_t block, uint32_t count, uint8_t *out)
@@ -407,11 +413,17 @@ static int PrivateDevice(void *context, uint64_t block, uint32_t count, uint8_t 
     F2_READER *reader = context;
     F2_TRANSFER transfer;
     if (F2PatchBlocks(reader->Volume, reader->Out, block, count, out)) return F2_OK;
-    reader->Io.Status = PrepareTransfer(reader->Volume, &reader->Io, block, count, 0, &transfer);
+    /* Without a copy on the way. Output and Data begin on a page. */
+    PMDL output = reader->Output;
+    SIZE_T skip = output ? (SIZE_T)(out - reader->Data) : 0;
+    if (output && (out < reader->Data || skip % F2_BLOCK || skip >= MmGetMdlByteCount(output) ||
+                   (SIZE_T)count * F2_BLOCK > MmGetMdlByteCount(output) - skip)) output = NULL;
+    reader->Io.Status = PrepareTransfer(reader->Volume, &reader->Io, block, count,
+                                        output ? (ULONG)(skip / F2_BLOCK) : 0, output, &transfer);
     if (!NT_SUCCESS(reader->Io.Status)) return F2_IO;
     ++reader->Io.Requests;
     (void)IoCallDriver(reader->Volume->Target, transfer.Request);
-    int rc = FinishRead(&reader->Io, FinishTransfer(&transfer), count, out);
+    int rc = FinishRead(&reader->Io, FinishTransfer(&transfer), count, output ? NULL : out);
     if (rc == F2_OK) (void)F2PatchBlocks(reader->Volume, reader->Out, block, count, out);
     return rc;
 }
@@ -452,7 +464,7 @@ static int PrivateRuns(void *context, const F2_READ_RUN *runs, uint32_t count,
     ULONG skip = 0;
     for (ULONG i = 0; i < count; ++i) {
         io->Status = PrepareTransfer(reader->Volume, io, (uint64_t)runs[i].first * units,
-                                     runs[i].count * units, skip, &slots[i]);
+                                     runs[i].count * units, skip, NULL, &slots[i]);
         if (!NT_SUCCESS(io->Status)) {
             while (i) ReleaseTransfer(&slots[--i]);
             return io->Status == STATUS_INSUFFICIENT_RESOURCES ? F2_NO_MEMORY : F2_IO;
@@ -578,6 +590,8 @@ static F2_READER *PrepareReader(F2_VCB *v, ULONG i, const F2_NODE *node, uint64_
     }
     RtlCopyMemory(reader->Out, v->Out.Run, sizeof(reader->Out));
     reader->Node = *node;
+    reader->Output = NULL;
+    reader->Fs.straight_limit = 0;
     if (length <= F2_DEFAULT_READ_BLOCKS * F2_BLOCK) InterlockedOr(&v->ReadersBrief, (LONG)(1u << i));
     if (i >= F2_KEPT_READERS) WriteRelease64(&v->Crowded, (LONG64)KeQueryInterruptTime());
     return reader;
@@ -715,6 +729,13 @@ static BOOLEAN FitsPrivateRead(const F2_VCB *v, const F2_NODE *node, uint32_t le
 
 static int ReadPrivately(F2_READER *reader, uint64_t offset, PUCHAR out, uint32_t length, uint32_t *done, PIRP irp)
 {
+    PMDL mdl = FlagOn(irp->Flags, IRP_BUFFERED_IO) ? NULL : irp->MdlAddress;
+    /* Requests of the cache and unbuffered ones have whole pages. */
+    if (mdl && FlagOn(reader->Volume->Target->Flags, DO_DIRECT_IO) && !MmGetMdlByteOffset(mdl)) {
+        reader->Output = mdl;
+        reader->Data = out;
+        reader->Fs.straight_limit = F2_MAX_READ_BLOCKS;
+    }
     if (!FlagOn(irp->Flags, IRP_PAGING_IO) && reader->CanGrow && offset < reader->Node.size && !irp->Cancel)
         GrowReadBuffer(reader, min(length, reader->Node.size - offset));
     return f2_read_cancellable(&reader->Fs, &reader->Node, offset, out, length, done, &irp->Cancel);

@@ -82,6 +82,8 @@ def bind(dll):
         dll.set_read_runs.restype = c.c_void_p
     dll.set_read_limit.argtypes = [c.c_void_p, c.c_uint32]
     dll.set_read_limit.restype = None
+    dll.set_straight_limit.argtypes = [c.c_void_p, c.c_uint32]
+    dll.set_straight_limit.restype = None
     dll.delete_volume.argtypes = [c.c_void_p]
     dll.delete_volume.restype = None
     dll.inspect_volume.argtypes = [c.c_void_p, c.POINTER(c.c_uint64), c.POINTER(c.c_uint16)]
@@ -763,6 +765,20 @@ def test_batched_reads(dll, data, node, first_pointer):
                 dll.set_read_limit(volume.handle, requested)
             assert volume.read(node, 1, length) == (OK, contents[1:length + 1])
             assert source.payload == [(first, limit), (first + limit, 4)]
+
+    # Whole blocks can go to the output in longer runs. What is left at either
+    # end still has to fit into the transfer buffer.
+    for start, length, runs in (
+            (0, (MAX_READ_BLOCKS + 3) * BLOCK_SIZE, [(0, MAX_READ_BLOCKS), (MAX_READ_BLOCKS, 3)]),
+            (0, 40 * BLOCK_SIZE + 7, [(0, 40), (40, 1)]),
+            (1, 40 * BLOCK_SIZE, [(0, DEFAULT_READ_BLOCKS), (DEFAULT_READ_BLOCKS, 9)]),
+            (0, 9 * BLOCK_SIZE + 7, [(0, 10)]),
+            (0, 7 * BLOCK_SIZE, [(0, 7)])):
+        source = RecordingImage()
+        with opened(dll, source) as volume:
+            dll.set_straight_limit(volume.handle, 0xffffffff)
+            assert volume.read(node, start, length) == (OK, contents[start:start + length])
+            assert source.payload == [(first + at, count) for at, count in runs], (start, length, source.payload)
 
     def guarded_read(volume, start, end, expected, status=OK):
         guard = bytes([0xd9]) * 17

@@ -168,6 +168,7 @@ struct F2_VOLUME {
     uint32_t decoded_ino, decoded_block, decoded_pages, decoded_mode;
     F2_READ_BLOCKS read_blocks; /* Install after a successful mount. */
     uint32_t read_limit; /* Maximum run in 4 KiB units, independent of block_size. */
+    uint32_t straight_limit; /* The same for whole blocks that read_blocks puts straight into the caller's output. */
     /* Optional private transfer buffer, at least read_limit units. Its
      * contents expire at the next lower read. Never aliases caller output. */
     uint8_t *read_buffer;

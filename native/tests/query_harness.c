@@ -2867,7 +2867,7 @@ static void CachedBlocks(void)
 static ULONG wholeCalls;
 static BOOLEAN wholeFails;
 static void (*wholeHook)(void);
-static uint8_t smallOut[F2_CACHE_READ_LIMIT];
+static uint8_t smallOut[F2_CACHED_SIZE];
 
 static uint8_t SmallByte(ULONG ino, uint64_t offset) { return (uint8_t)(ino * 31 + offset + offset / 251); }
 
@@ -2935,17 +2935,17 @@ static void SmallFiles(void)
     SmallRead(500, 5000, 100, 50, 1);
     Check(SmallCopy(500, 5000, 0, 5000) && SmallCopy(500, 5000, 4990, 100));
     Check(!SmallCopy(500, 5000, 5000, 1) && !SmallCopy(500, 5001, 0, 1) && !SmallCopy(501, 5000, 0, 1));
-    Check(!SmallCopy(500, F2_CACHE_READ_LIMIT, 0, 1));
+    Check(!SmallCopy(500, F2_CACHED_SIZE, 0, 1));
     SmallRead(500, 5000, 0, 5000, 0);
     SmallRead(500, 5000, 4990, 100, 0);
     SmallRead(500 + 1024, 5000, 0, 5000, 1); /* Same bucket */
     SmallRead(500, 5000, 1, 4999, 0);
     SmallRead(501, 1, 0, 1, 1);
-    SmallRead(502, F2_CACHE_READ_LIMIT - 1, 3, 70000, 1);
-    SmallRead(502, F2_CACHE_READ_LIMIT - 1, F2_CACHE_READ_LIMIT - 2, 5, 0);
+    SmallRead(502, F2_CACHED_SIZE - 1, 3, 70000, 1);
+    SmallRead(502, F2_CACHED_SIZE - 1, F2_CACHED_SIZE - 2, 5, 0);
     Check(allocations == 5);
     node.ino = 503;
-    node.size = F2_CACHE_READ_LIMIT;
+    node.size = F2_CACHED_SIZE;
     Check(!F2TrySmallRead(&volume, &node, NULL, 0, smallOut, 1, &done, &request));
     node.size = 10;
     Check(!F2TrySmallRead(&volume, &node, NULL, 10, smallOut, 1, &done, &request));

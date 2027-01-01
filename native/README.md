@@ -126,7 +126,8 @@ For an uncompressed file, the parser groups complete, consecutive blocks
 into one read. Both the file offsets and the locations on disk must be
 contiguous. The shared path uses up to 128 KiB per read, or 32 blocks of
 4 KiB each. [Private readers](#parallel-reads) can transfer up to 1 MiB
-(256 blocks of 4 KiB or 64 blocks of 16 KiB). Partial pages, holes and
+(256 blocks of 4 KiB or 64 blocks of 16 KiB), straight into the pages of the
+request if it begins on a page. Partial pages, holes and
 compression-enabled files keep their existing paths. Without memory for the
 shared 128 KiB, the volume is not mounted.
 
@@ -1163,6 +1164,14 @@ old buffer usable. The next six readers stay at 128 KiB. This adds up
 to 1.75 MiB of retained nonpaged storage per volume to the 2.5 MiB of the
 first eight readers. During growth the old and new buffers briefly coexist.
 
+Requests of the Windows cache and unbuffered ones that begin on a page do not
+need these buffers for whole blocks in a row. The disk gets a partial MDL and
+writes to the pages of the request itself, up to 1 MiB at a time. Without that,
+each run ends after 128 KiB and is copied once more, and reading a large file
+in order takes about twice as long. Blocks that still wait to be written are
+copied over the result. Everything else, such as metadata, single blocks and
+reordered pieces, still uses the buffer of the reader.
+
 Every reader can submit up to eight disjoint runs before waiting. Each run has a separate IRP, completion event and slice
 of the existing transfer buffer. The driver prepares the whole group
 before submission. If it cannot allocate an IRP or MDL, it releases the
@@ -1178,10 +1187,11 @@ The file object stays referenced by the section until final close.
 
 ### Windows file cache
 
-Buffered reads of up to 128 KiB at `PASSIVE_LEVEL` can use the Windows Cache
-Manager if the file is at least 128 KiB long, or 64 KiB with fs-verity. The
-cache then holds decompressed and verified data. For [smaller files](#small-files),
-setting it up takes longer than it saves.
+Buffered reads at `PASSIVE_LEVEL` can use the Windows Cache Manager if the file
+is at least 128 KiB long, or 64 KiB with fs-verity. The cache then holds
+decompressed and verified data. For [smaller files](#small-files), setting it up
+takes longer than it saves. The driver copies at most 1 MiB at a time, so that a
+program can cancel a larger request.
 The driver checks byte-range locks before each read, including hits. It
 initializes the cache on demand and calls [CcCopyRead](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-cccopyread)
 without holding the volume lock. A cache miss can issue a paging read
@@ -1192,10 +1202,12 @@ changes the volume itself, a new checkpoint would show any change by others,
 and the cache stays.
 
 The Cache Manager detects sequential reads and fetches the next data in
-steps of 64 KiB from its own threads. It does not read ahead on opens
-for random access. Read-ahead still in progress after the last close
-can delay a volume lock. The [read-ahead test](tests/Test-GuestReadAhead.ps1)
-uses random access as its control on the `--scattered` disk.
+steps of 512 KiB from its own threads. It does not read ahead on opens
+for random access. In the Windows 11 26H2 guest it also did not for the first
+minutes after a start, neither here nor on NTFS, so measure later. Read-ahead
+still in progress after the last close can delay a volume lock. The
+[read-ahead test](tests/Test-GuestReadAhead.ps1) uses random access as its
+control on the `--scattered` disk.
 
 Pages stay in memory after a file is closed, until Windows needs the space.
 Each of these files keeps about 2 KiB of nonpaged pool. The driver drops
@@ -1231,10 +1243,9 @@ A miss can also decode or verify data next to the requested range. If
 that fails on a compressed or fs-verity file, the driver repeats only the
 request itself without the cache. Damage elsewhere does not fail a read.
 
-Unbuffered I/O, larger requests and mounts with replay or orphan records
-bypass the cache. Files below 128 KiB,
-inline data and all decoding and verification still use the locked
-parser. It also handles requests when all private readers are busy with
+Unbuffered I/O and mounts with replay or orphan records bypass the cache.
+Files below 128 KiB, inline data and all decoding and verification still use the
+locked parser. It also handles requests when all private readers are busy with
 larger ones or unavailable, and repeats any read that failed without the lock.
 
 Allocation queries use the same pool for address walks covering at least

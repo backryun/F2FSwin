@@ -79,7 +79,7 @@ static uint32_t Copy(const CONTENT *file, uint64_t offset, PUCHAR out, uint32_t 
 BOOLEAN F2CopyContents(F2_VCB *v, const F2_NODE *node, uint64_t offset, PUCHAR out,
                        uint32_t length, uint32_t *done)
 {
-    if (node->size >= F2_CACHE_READ_LIMIT || offset >= node->size) return FALSE;
+    if (node->size >= F2_CACHED_SIZE || offset >= node->size) return FALSE;
     ExAcquirePushLockShared(&v->ContentsLock);
     CONTENT *file = Find(v->Contents, node);
     if (file) {
@@ -93,7 +93,7 @@ BOOLEAN F2CopyContents(F2_VCB *v, const F2_NODE *node, uint64_t offset, PUCHAR o
 BOOLEAN F2TrySmallRead(F2_VCB *v, const F2_NODE *node, const F2_VERITY *proof, uint64_t offset,
                        PUCHAR out, uint32_t length, uint32_t *done, PIRP irp)
 {
-    if (node->size >= F2_CACHE_READ_LIMIT || offset >= node->size || !length) return FALSE;
+    if (node->size >= F2_CACHED_SIZE || offset >= node->size || !length) return FALSE;
     if (F2CopyContents(v, node, offset, out, length, done)) return TRUE;
     SIZE_T bytes = FIELD_OFFSET(CONTENT, Data) + (SIZE_T)node->size;
     CONTENT *file = ExAllocatePool2(POOL_FLAG_PAGED | POOL_FLAG_UNINITIALIZED, bytes, F2_TAG);
