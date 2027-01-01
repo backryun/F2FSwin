@@ -826,6 +826,12 @@ static IO_WORKITEM_ROUTINE RetireWorker;
 static KDEFERRED_ROUTINE RetireDpc;
 static volatile LONG MountSequence;
 
+/* Without memory the file is not damaged, and the next attempt can work. */
+static int HashFailure(NTSTATUS status)
+{
+    return status == STATUS_INSUFFICIENT_RESOURCES || status == STATUS_NO_MEMORY ? F2_NO_MEMORY : F2_HASH_ERROR;
+}
+
 /* The first descriptor hash is computed during CREATE at PASSIVE_LEVEL.
  * Keep a reusable hash per algorithm on this volume. Paging reads can then
  * use the nonpaged provider without opening a provider or allocating a hash. */
@@ -843,12 +849,12 @@ static int HashBytes(void *context, uint32_t digestBytes, const uint8_t *data,
             status = BCryptOpenAlgorithmProvider(&provider,
                 i ? BCRYPT_SHA512_ALGORITHM : BCRYPT_SHA256_ALGORITHM,
                 MS_PRIMITIVE_PROVIDER, BCRYPT_PROV_DISPATCH);
-            if (!NT_SUCCESS(status)) return F2_HASH_ERROR;
+            if (!NT_SUCCESS(status)) return HashFailure(status);
             v->Sha[i].Provider = provider;
         }
         BCRYPT_HASH_HANDLE hash = NULL;
         status = BCryptCreateHash(v->Sha[i].Provider, &hash, NULL, 0, NULL, 0, BCRYPT_HASH_REUSABLE_FLAG);
-        if (!NT_SUCCESS(status)) return status == STATUS_INSUFFICIENT_RESOURCES ? F2_NO_MEMORY : F2_HASH_ERROR;
+        if (!NT_SUCCESS(status)) return HashFailure(status);
         v->Sha[i].Hash = hash;
     }
     status = BCryptHashData(v->Sha[i].Hash, (PUCHAR)data, length, 0);
@@ -857,7 +863,7 @@ static int HashBytes(void *context, uint32_t digestBytes, const uint8_t *data,
     if (NT_SUCCESS(status)) return F2_OK;
     BCryptDestroyHash(v->Sha[i].Hash);
     v->Sha[i].Hash = NULL;
-    return F2_HASH_ERROR;
+    return HashFailure(status);
 }
 
 /* The volume gate serializes these buffers even for paging reads. Keep

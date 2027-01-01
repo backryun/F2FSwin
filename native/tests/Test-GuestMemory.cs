@@ -51,10 +51,13 @@ namespace F2FSwinTests
                 int error = Marshal.GetLastWin32Error();
                 if (worked(result)) return result;
                 if (!IsShortage(error)) throw new IOException(what + ": error " + error + (i > 1 ? " after " + (i - 1) + " failures" : ""));
-                ++Failed;
-                int old;
-                Failures.TryGetValue(what.Split(' ')[0], out old);
-                Failures[what.Split(' ')[0]] = old + 1;
+                lock (Failures)
+                {
+                    ++Failed;
+                    int old;
+                    Failures.TryGetValue(what.Split(' ')[0], out old);
+                    Failures[what.Split(' ')[0]] = old + 1;
+                }
                 if (i > 5000) throw new IOException(what + ": never works again, error " + error);
                 if (i > 20) Thread.Sleep(2);
             }
@@ -463,6 +466,63 @@ namespace F2FSwinTests
             using (SafeFileHandle handle = Open(volume, Read | Write, Existing, 0, 3)) Do("flush the volume", () => FlushFileBuffers(handle));
         }
 
+        // Far more threads read one file than the driver has readers, while blocks
+        // of another one wait to be written. The disk writes to the buffers of
+        // every fourth thread itself. Those of the next one do not begin on a
+        // page. The others use the cache, some of them from start to end.
+        void Together()
+        {
+            const int Pages = 900, Most = 250;
+            string name = "together", beside = "beside";
+            byte[] data = Bytes(Pages * 4096);
+            using (Create(name, data)) { }
+            var errors = new List<Exception>();
+            int seed = random.Next(1000000);
+            Thread[] threads = Enumerable.Range(0, 72).Select(id => new Thread(delegate()
+            {
+                IntPtr memory = Marshal.AllocHGlobal((Most + 2) * 4096);
+                try
+                {
+                    var own = new Random(seed + id);
+                    var buffer = new IntPtr(((memory.ToInt64() + 4095) & ~4095L) + (id % 4 == 1 ? 512 : 0));
+                    using (SafeFileHandle handle = Open(root + name, Read, Existing, id % 4 < 2 ? NoBuffering : 0))
+                        for (int i = 0; i < 12; ++i)
+                        {
+                            int count = id % 4 == 3 ? 16 : own.Next(4) == 0 ? 1 + own.Next(Most) : 1 + own.Next(4);
+                            int at = id % 4 == 3 ? i * 16 : own.Next(Pages - count + 1);
+                            uint done = 0;
+                            Do("read " + name, delegate
+                            {
+                                NativeOverlapped place = At(at * 4096L);
+                                return ReadFile(handle, buffer, (uint)count * 4096, out done, ref place);
+                            });
+                            var now = new byte[count * 4096];
+                            Marshal.Copy(buffer, now, 0, now.Length);
+                            Is(done == now.Length && Equal(now, data, at * 4096, now.Length), "wrong contents in " + name + " at page " + at + " of thread " + id);
+                        }
+                }
+                catch (Exception error) { lock (errors) errors.Add(error); }
+                finally { Marshal.FreeHGlobal(memory); }
+            })).ToArray();
+            foreach (Thread thread in threads) { thread.IsBackground = true; thread.Start(); }
+            try
+            {
+                using (SafeFileHandle handle = Create(beside, Bytes(100)))
+                    for (int i = 0; i < 25; ++i) Put(handle, beside, random.Next(files[beside].Length + 1), Bytes(1 + random.Next(9000)));
+            }
+            finally { foreach (Thread thread in threads) Is(thread.Join(120000), "a reader hangs"); }
+            if (errors.Count != 0) throw new IOException(errors.Count + " readers: " + errors[0].Message);
+            Check(name);
+            Check(beside);
+            // Not every round cleans up, and these would fill a small volume.
+            foreach (string each in new[] { name, beside })
+            {
+                string path = root + each;
+                Do("delete " + each, () => DeleteFile(path));
+                files.Remove(each);
+            }
+        }
+
         // What Linux has written. Compressed and verified files need more memory.
         IEnumerable<string> Walk(string folder)
         {
@@ -551,6 +611,7 @@ namespace F2FSwinTests
             Numbers();
             Watching();
             Places();
+            Together();
             Volume();
             Old(6);
         }
