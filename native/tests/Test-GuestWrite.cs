@@ -560,7 +560,8 @@ public static class Writes {
         Cached(work + "\\", "cached reads of a changing file, on NTFS");
         Cached(t, "cached reads of a changing file");
         Versions(t, "no reader sees an older version", 512, 4, FileOptions.None);
-        Versions(t, "no unbuffered reader sees an older version", 4096, 8, (FileOptions)0x20000000);
+        // More threads than the driver has readers.
+        Versions(t, "no unbuffered reader sees an older version", 4096, 40, (FileOptions)0x20000000);
         Space(root, t);
         Fragments(root, t);
         Quiet(root, t);

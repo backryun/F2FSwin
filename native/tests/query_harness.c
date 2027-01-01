@@ -3128,9 +3128,9 @@ static int Queue(ULONG block, ULONG count, ULONG64 value)
 static void Shows(ULONG block, ULONG count)
 {
     memset(page, 0xEE, sizeof(page));
-    if (!F2PatchBlocks(&volume, block, count, (uint8_t *)page)) {
+    if (!F2PatchBlocks(&volume, volume.Out.Run, block, count, (uint8_t *)page)) {
         memcpy(page, platter[block], (size_t)count * F2_BLOCK);
-        (void)F2PatchBlocks(&volume, block, count, (uint8_t *)page);
+        (void)F2PatchBlocks(&volume, volume.Out.Run, block, count, (uint8_t *)page);
     }
     for (ULONG i = 0; i < count; ++i)
         for (ULONG j = 0; j < F2_BLOCK / sizeof(ULONG64); ++j) Check(page[i][j] == truth[block + i]);
@@ -3147,7 +3147,7 @@ static void PendingWrites(void)
     Shows(700, 200);
     Shows(1000, 200);
     Check(F2SendWrites(&volume) == F2_OK && sentRuns == 4 && sentBlocks == 1024);
-    Check(!F2PatchBlocks(&volume, 1000, 1, (uint8_t *)page) && F2SendWrites(&volume) == F2_OK && sentRuns == 4);
+    Check(!F2PatchBlocks(&volume, volume.Out.Run, 1000, 1, (uint8_t *)page) && F2SendWrites(&volume) == F2_OK && sentRuns == 4);
     /* A folder block that changes with every new file does not break the
      * run of their contents. */
     for (ULONG i = 0; i < 250; ++i) Check(Queue(1100, 1, 5000 + i) == F2_OK && Queue(2 * i, 2, 7000 + 2 * i) == F2_OK);
@@ -3170,9 +3170,18 @@ static void PendingWrites(void)
     sendStatus = STATUS_SUCCESS;
     Check(F2SendWrites(&volume) == F2_IO && platter[700][0] != 9100);
     F2DropWrites(&volume);
-    Check(!F2PatchBlocks(&volume, 700, 1, (uint8_t *)page));
+    Check(!F2PatchBlocks(&volume, volume.Out.Run, 700, 1, (uint8_t *)page));
     for (ULONG i = 0; i < 3; ++i) truth[700 + i] = platter[700 + i][0];
     volume.Out.Failed = FALSE;
+
+    /* A reader without Gate still looks at the runs of its beginning after
+     * somebody has sent them. */
+    F2_WRITE_RUN begin[F2_WRITE_RUNS];
+    Check(Queue(300, 5, 9300) == F2_OK && Queue(900, 2, 9400) == F2_OK);
+    memcpy(begin, volume.Out.Run, sizeof(begin));
+    Check(F2SendWrites(&volume) == F2_OK && !F2PatchBlocks(&volume, volume.Out.Run, 300, 5, (uint8_t *)page));
+    Check(F2PatchBlocks(&volume, begin, 300, 5, (uint8_t *)page) && page[0][0] == 9300 && page[4][9] == 9304);
+    Check(!F2PatchBlocks(&volume, begin, 899, 2, (uint8_t *)page) && page[1][0] == 9400);
 
     /* Several logs, rewritten blocks and reads of any range in any order. */
     ULONG logs[3] = {0, 400, 800}, seed = 1;

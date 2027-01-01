@@ -384,9 +384,9 @@ These limits remain:
 
 All changes happen under the volume lock. The driver first waits for the
 [private readers](#parallel-reads), which work without that lock, and they
-copy the state of the volume again before their next read. They only see the
-disk, so waiting blocks are written before one of them starts. Afterwards it
-drops what it remembered about names, folders and small files. The raw block
+copy the state of the volume again before their next read. Each of them also
+notes which blocks still wait to be written, and takes those from memory.
+Afterwards it drops what it remembered about names, folders and small files. The raw block
 cache is updated in place.
 
 [Test-GuestWrite.ps1](tests/Test-GuestWrite.ps1) runs on disks from
@@ -1128,10 +1128,23 @@ length in a file at least 128 KiB long can run while
 another thread lists a directory or reads another file on the same
 volume. Other volumes use a 64 KiB request threshold for these files.
 For shorter files the request threshold is 128 KiB. At
-`PASSIVE_LEVEL` the driver claims one of eight private readers under
-the volume lock and releases the lock for the block reads. Each reader
-has its own inode snapshot, parser cache, I/O status and transfer buffer.
-The driver allocates each reader on demand with a 128 KiB buffer.
+`PASSIVE_LEVEL` the driver uses one of 32 private readers for it. Each
+has its own inode snapshot, parser cache, I/O status and transfer buffer,
+and is allocated on demand. The last 24 have smaller transfer buffers of
+64 KiB and need 256 KiB of memory each, which the driver frees at the next read
+after a second in which eight readers were enough.
+
+These reads share the volume lock while they copy the state of the volume and
+the inode, and do not need it again afterwards. Cached reads do not take it at
+all if the handle has read before. A lock that only one request can hold is a
+bottleneck even if each holds it for a microsecond: once one of them has to
+sleep, every other one queues behind it and has to be woken. With 32 threads
+that took five times longer than the disk.
+
+A reader has to be free before a request takes the lock. If none is, it waits
+without the lock. A request that already owns the lock for itself waits only
+for readers that are busy with at most 128 KiB, which takes less time than
+reading the disk with everybody waiting.
 
 The caches of a reader hold only a few pages. At `PASSIVE_LEVEL` it therefore
 takes other metadata from the [raw blocks in memory](#file-name-lookup) that
@@ -1139,30 +1152,23 @@ all requests share, and adds what it had to read. These blocks have a lock of
 their own, which nobody holds while waiting for the disk. A random read of a
 large file then usually takes a single disk request.
 
-Readers only see the disk. If blocks still wait to be written, a request of up
-to one block takes a reader only when at least two others wait for the volume
-lock. Sending those blocks for every small read would break up the writes.
-
-If all readers are busy and at least one of them only has a request of up to
-128 KiB, the next request waits for a free one. With the volume lock held, that
-takes less time than reading the disk itself.
+Blocks that still wait to be written do not have to reach the disk first. A
+reader copies the list of them when it begins. Their contents only change after
+all readers are done, even if they are sent to the disk in between.
 
 The first two readers can grow their buffers to 256 KiB, 512 KiB or
 1 MiB when both the request and the remaining file data are that large.
 Growth happens outside the volume lock. A failed allocation leaves the
-old buffer usable. The other six readers stay at 128 KiB. This adds up
-to 1.75 MiB of retained nonpaged storage per volume over the original
-eight-reader budget of about 2.5 MiB. During growth the old and new
-buffers briefly coexist.
+old buffer usable. The next six readers stay at 128 KiB. This adds up
+to 1.75 MiB of retained nonpaged storage per volume to the 2.5 MiB of the
+first eight readers. During growth the old and new buffers briefly coexist.
 
-These first two readers can each submit up to eight disjoint runs
-before waiting. Each run has a separate IRP, completion event and slice
+Every reader can submit up to eight disjoint runs before waiting. Each run has a separate IRP, completion event and slice
 of the existing transfer buffer. The driver prepares the whole group
 before submission. If it cannot allocate an IRP or MDL, it releases the
 group and reads the remaining runs serially. It waits for every submitted
 request even on cancellation, a short transfer or an I/O error. Only
-complete groups are copied back in file order. The other six readers
-issue one run at a time.
+complete groups are copied back in file order.
 
 Multi-block paging reads on plain files can use the same readers through
 `APC_LEVEL` when the I/O manager supplies an MDL and the mount has no
@@ -1216,9 +1222,9 @@ without doing anything, because the volume already has the same contents.
 The driver's `FastIoRead` routine copies data that is already resident.
 It needs neither an IRP nor the volume lock, so threads reading cached
 data do not wait for each other. The routine declines and leaves the
-request to the IRP path if it would have to wait for the disk, if a
-byte-range lock is held anywhere in the file, or if the volume is being
-verified, removed or dismounted. The [Fast I/O test](tests/Test-GuestFastRead.ps1)
+request to the IRP path if it would have to wait for the disk. Both use the
+volume lock if a byte-range lock is held anywhere in the file, or if the volume
+is being verified, removed or dismounted. The [Fast I/O test](tests/Test-GuestFastRead.ps1)
 holds a byte-range lock to time the IRP path for comparison.
 
 A miss can also decode or verify data next to the requested range. If
@@ -1229,7 +1235,7 @@ Unbuffered I/O, larger requests and mounts with replay or orphan records
 bypass the cache. Files below 128 KiB,
 inline data and all decoding and verification still use the locked
 parser. It also handles requests when all private readers are busy with
-larger ones or unavailable.
+larger ones or unavailable, and repeats any read that failed without the lock.
 
 Allocation queries use the same pool for address walks covering at least
 4 MiB of a file. This includes sparse and compressed storage sizes and
@@ -1240,10 +1246,11 @@ that overflows its output can still return a prefix of complete ranges.
 
 The recovery arrays are immutable for the lifetime of the mount snapshot.
 Readers hold [rundown protection](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-exwaitforrundownprotectionrelease)
-on that snapshot and release it **before** reacquiring the volume lock.
+on that snapshot and never wait for the volume lock while they do.
 Verification and removal hold the lock, wait for those readers and discard
 their caches before replacing or freeing the snapshot. On return the
-driver checks the volume and open handle again before publishing a read.
+driver checks the volume and open handle again before publishing a read, and
+takes the normal path if either has changed.
 If the disk gets marked for verification meanwhile, their requests ignore
 that, and this check compares the volume first.
 

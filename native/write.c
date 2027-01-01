@@ -403,7 +403,9 @@ static NTSTATUS Begin(F2_VCB *v)
     if (KeGetCurrentIrql() > APC_LEVEL) return STATUS_INVALID_DEVICE_REQUEST;
     NTSTATUS status = CheckDisk(v);
     if (!NT_SUCCESS(status)) return status;
+    v->GateReads = TRUE;
     ExWaitForRundownProtectionRelease(&v->Reads);
+    v->GateReads = FALSE;
     ExReInitializeRundownProtection(&v->Reads);
     ++v->ReadEpoch;
     return STATUS_SUCCESS;
@@ -986,7 +988,8 @@ NTSTATUS F2WriteFile(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp, PVOI
             __leave;
         }
         uint64_t before = f->Node.size;
-        ULONG done = 0, reads = f->PageReads;
+        ULONG done = 0;
+        LONG reads = f->PageReads;
         status = f->PagesLead ? STATUS_USER_MAPPED_FILE :
             PrepareStream(v, c, irp, sp, (uint64_t)at.QuadPart, length, FALSE);
         if (status == STATUS_USER_MAPPED_FILE) {
@@ -1029,7 +1032,7 @@ static NTSTATUS Resize(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp, LO
     if (!NT_SUCCESS(status)) return status;
     __try {
         uint64_t before = f->Node.size;
-        ULONG reads = f->PageReads;
+        LONG reads = f->PageReads;
         if ((uint64_t)size == before || (shrinkOnly && (uint64_t)size > before)) __leave;
         /* The rest of the last page is zero, in memory as well, so a file can
          * grow with its pages. Before it shrinks, save what stays. */

@@ -296,14 +296,14 @@ int F2ReadDevice(F2_VCB *v, uint64_t block, uint32_t count, uint8_t *out)
 {
     /* Verification must see the disk. It only reads what belongs to the last
      * checkpoint, which never waits in memory. */
-    if (!v->Verifying && F2PatchBlocks(v, block, count, out)) return F2_OK;
+    if (!v->Verifying && F2PatchBlocks(v, v->Out.Run, block, count, out)) return F2_OK;
     if (!count || count > v->Io.BounceBlocks) {
         v->Io.Status = STATUS_DEVICE_NOT_READY;
         return F2_IO;
     }
     ++v->Io.Requests;
     int rc = FinishRead(&v->Io, AskDisk(v, IRP_MJ_READ, v->Verifying, block, count, v->Io.Bounce), count, out);
-    if (rc == F2_OK && !v->Verifying) (void)F2PatchBlocks(v, block, count, out);
+    if (rc == F2_OK && !v->Verifying) (void)F2PatchBlocks(v, v->Out.Run, block, count, out);
     return rc;
 }
 
@@ -327,21 +327,27 @@ VOID F2NoticeSleep(F2_VCB *v)
 /* Most requests hold Gate for a few microseconds, less than it takes to wake
  * a thread. Once one sleeps, every request after it has to queue as well.
  * Poll first, unless the owner waits for the disk. */
-static VOID TakeGate(F2_VCB *v)
+static BOOLEAN TryGate(F2_VCB *v, BOOLEAN shared)
+{
+    return shared ? ExAcquireResourceSharedLite(&v->Gate, FALSE) : ExAcquireResourceExclusiveLite(&v->Gate, FALSE);
+}
+
+static VOID TakeGate(F2_VCB *v, BOOLEAN shared)
 {
     ULONG64 counter;
-    if (ExAcquireResourceExclusiveLite(&v->Gate, FALSE)) return;
+    if (TryGate(v, shared)) return;
     ULONGLONG since = KeQueryInterruptTimePrecise(&counter);
     while (!v->GateReads && KeQueryInterruptTimePrecise(&counter) - since < F2_GATE_POLL) {
         for (ULONG i = 0; i < 32; ++i) YieldProcessor();
-        if (ExAcquireResourceExclusiveLite(&v->Gate, FALSE)) return;
+        if (TryGate(v, shared)) return;
     }
-    ExAcquireResourceExclusiveLite(&v->Gate, TRUE);
+    if (shared) ExAcquireResourceSharedLite(&v->Gate, TRUE);
+    else ExAcquireResourceExclusiveLite(&v->Gate, TRUE);
 }
 
 VOID F2AcquireGate(F2_VCB *v)
 {
-    TakeGate(v);
+    TakeGate(v, FALSE);
     F2NoticeSleep(v);
 }
 
@@ -377,6 +383,11 @@ static int ReadBlock(void *context, uint64_t block, uint8_t *out)
 /* Only the first two slots can grow. This bounds additional nonpaged
  * transfer storage at 2 * (1024 - 128) KiB per volume. */
 #define F2_LARGE_READERS 2u
+/* The readers after these have smaller buffers and 256 KiB of memory each. It is
+ * given back after a second in which these were enough. */
+#define F2_KEPT_READERS 8u
+#define F2_EXTRA_BLOCKS 16u
+#define F2_CROWD_TIME (1ll * 10 * 1000 * 1000)
 
 typedef struct _F2_READER {
     UCHAR Pages[F2_CACHE_PAGES][F2_MAX_BLOCK];
@@ -385,9 +396,9 @@ typedef struct _F2_READER {
     F2_TRANSFER Transfers[F2_MAX_READ_RUNS];
     F2_NODE Node;
     F2_VCB *Volume;
-    volatile LONG Busy;
+    F2_WRITE_RUN Out[F2_WRITE_RUNS]; /* What the disk did not have when this read began. */
+    ULONG Index;
     BOOLEAN CanGrow;
-    BOOLEAN Brief; /* It only does a small read. */
     ULONG Epoch;
 } F2_READER;
 
@@ -395,11 +406,14 @@ static int PrivateDevice(void *context, uint64_t block, uint32_t count, uint8_t 
 {
     F2_READER *reader = context;
     F2_TRANSFER transfer;
+    if (F2PatchBlocks(reader->Volume, reader->Out, block, count, out)) return F2_OK;
     reader->Io.Status = PrepareTransfer(reader->Volume, &reader->Io, block, count, 0, &transfer);
     if (!NT_SUCCESS(reader->Io.Status)) return F2_IO;
     ++reader->Io.Requests;
     (void)IoCallDriver(reader->Volume->Target, transfer.Request);
-    return FinishRead(&reader->Io, FinishTransfer(&transfer), count, out);
+    int rc = FinishRead(&reader->Io, FinishTransfer(&transfer), count, out);
+    if (rc == F2_OK) (void)F2PatchBlocks(reader->Volume, reader->Out, block, count, out);
+    return rc;
 }
 
 /* As ReadMetadata. The pin of this reader keeps the shared copies right. */
@@ -452,9 +466,13 @@ static int PrivateRuns(void *context, const F2_READ_RUN *runs, uint32_t count,
         ++sent;
     }
     for (ULONG i = sent; i < count; ++i) ReleaseTransfer(&slots[i]);
+    skip = 0;
     for (ULONG i = 0; i < sent; ++i) {
         NTSTATUS status = FinishTransfer(&slots[i]);
         if (!NT_SUCCESS(status) && NT_SUCCESS(io->Status)) io->Status = status;
+        (void)F2PatchBlocks(reader->Volume, reader->Out, (uint64_t)runs[i].first * units, runs[i].count * units,
+                            (PUCHAR)io->Bounce + skip * F2_BLOCK);
+        skip += runs[i].count * units;
     }
     if (sent != count || (cancel && *cancel)) return F2_CANCELLED;
     return NT_SUCCESS(io->Status) ? F2_OK : F2_IO;
@@ -467,7 +485,7 @@ static VOID CopyVolume(const F2_VCB *v, F2_READER *reader)
     fs->context = reader;
     fs->read_block = PrivateBlock;
     fs->read_blocks = PrivateBlocks;
-    fs->read_runs = reader->CanGrow ? PrivateRuns : NULL;
+    fs->read_runs = PrivateRuns;
     fs->read_buffer = reader->Io.Bounce;
     fs->read_limit = reader->Io.BounceBlocks;
     reader->Epoch = v->ReadEpoch;
@@ -490,58 +508,97 @@ static VOID GrowReadBuffer(F2_READER *reader, uint64_t bytes)
     reader->Fs.read_buffer = buffer;
 }
 
-/* Take over the current state of the volume. */
-static VOID CopyVolume(const F2_VCB *v, F2_READER *reader);
-
-/* Gate protects insertion and removal. Busy lets a reader hand its slot
- * back before taking Gate, even when a verifier is waiting for the pin.
- * Without a free one, say whether one will be soon. */
-static F2_READER *FindReader(F2_VCB *v, BOOLEAN *soon)
+/* This needs neither Gate nor a pin. The reader behind the slot does. */
+C_ASSERT(F2_MAX_READERS == 32);
+static BOOLEAN TakeSlot(F2_VCB *v, ULONG slots, ULONG *slot)
 {
-    *soon = FALSE;
-    for (ULONG i = 0; i < F2_MAX_READERS; ++i) {
-        F2_READER *reader = v->Readers[i];
-        if (reader) {
-            if (InterlockedCompareExchange(&reader->Busy, 1, 0) != 0) {
-                if (reader->Brief) *soon = TRUE;
-                continue;
-            }
-            if (reader->Epoch != v->ReadEpoch) CopyVolume(v, reader);
-            return reader;
-        }
-        reader = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*reader), F2_TAG);
-        if (!reader) return NULL;
-        reader->Io.Bounce = ExAllocatePool2(POOL_FLAG_NON_PAGED, F2_DEFAULT_READ_BLOCKS * F2_BLOCK, F2_TAG);
-        if (!reader->Io.Bounce) {
-            ExFreePoolWithTag(reader, F2_TAG);
-            return NULL;
-        }
-        reader->Busy = 1;
-        reader->Volume = v;
-        reader->CanGrow = i < F2_LARGE_READERS;
-        reader->Io.BounceBlocks = F2_DEFAULT_READ_BLOCKS;
-        CopyVolume(v, reader);
-        v->Readers[i] = reader;
-        return reader;
+    LONG busy = ReadAcquire(&v->ReadersBusy), seen;
+    while (_BitScanForward(slot, ~(ULONG)busy & slots)) {
+        seen = InterlockedCompareExchange(&v->ReadersBusy, busy | (LONG)(1u << *slot), busy);
+        if (seen == busy) return TRUE;
+        busy = seen;
     }
-    return NULL;
+    return FALSE;
 }
 
-/* When all are busy with small reads, one of them is free long before this
- * request could read the disk itself, with Gate held and everybody waiting.
- * Handing back a slot takes neither Gate nor memory. */
-static F2_READER *ClaimReader(F2_VCB *v)
+static VOID GiveSlot(F2_VCB *v, ULONG slot)
 {
-    BOOLEAN soon;
-    F2_READER *reader = FindReader(v, &soon);
-    if (reader || !soon) return reader;
+    InterlockedAnd(&v->ReadersBrief, ~(LONG)(1u << slot));
+    InterlockedAnd(&v->ReadersBusy, ~(LONG)(1u << slot));
+    if (ReadAcquire(&v->ReaderWanted)) KeSetEvent(&v->ReaderFree, IO_NO_INCREMENT, FALSE);
+    if (ReadAcquire(&v->SlotWaiters)) KeSetEvent(&v->SlotFree, IO_NO_INCREMENT, FALSE);
+}
+
+/* Without Gate. Whoever has a slot sets the event again when it gives it back,
+ * so it does not matter that one signal can stand for several slots. */
+static ULONG WaitForSlot(F2_VCB *v)
+{
+    ULONG slot;
+    if (TakeSlot(v, MAXULONG, &slot)) return slot;
+    InterlockedIncrement(&v->SlotWaiters);
+    while (!TakeSlot(v, MAXULONG, &slot))
+        KeWaitForSingleObject(&v->SlotFree, Executive, KernelMode, FALSE, NULL);
+    InterlockedDecrement(&v->SlotWaiters);
+    return slot;
+}
+
+static VOID FreeReader(F2_VCB *v, ULONG slot)
+{
+    F2_READER *reader = v->Readers[slot];
+    v->Readers[slot] = NULL;
+    if (!reader) return;
+    ExFreePoolWithTag(reader->Io.Bounce, F2_TAG);
+    ExFreePoolWithTag(reader, F2_TAG);
+}
+
+/* Called with the slot and a pin. Gate, held in any way, keeps the volume as
+ * it is for the copies. Without memory the slot goes back. */
+static F2_READER *PrepareReader(F2_VCB *v, ULONG i, const F2_NODE *node, uint64_t length)
+{
+    F2_READER *reader = v->Readers[i];
+    if (!reader) {
+        const ULONG blocks = i < F2_KEPT_READERS ? F2_DEFAULT_READ_BLOCKS : F2_EXTRA_BLOCKS;
+        reader = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*reader), F2_TAG);
+        if (reader && (reader->Io.Bounce = ExAllocatePool2(POOL_FLAG_NON_PAGED, blocks * F2_BLOCK, F2_TAG)) == NULL) {
+            ExFreePoolWithTag(reader, F2_TAG);
+            reader = NULL;
+        }
+        if (!reader) {
+            GiveSlot(v, i);
+            return NULL;
+        }
+        reader->Volume = v;
+        reader->Index = i;
+        reader->CanGrow = i < F2_LARGE_READERS;
+        reader->Io.BounceBlocks = blocks;
+        CopyVolume(v, reader);
+        v->Readers[i] = reader;
+    } else if (reader->Epoch != v->ReadEpoch) {
+        CopyVolume(v, reader);
+    }
+    RtlCopyMemory(reader->Out, v->Out.Run, sizeof(reader->Out));
+    reader->Node = *node;
+    if (length <= F2_DEFAULT_READ_BLOCKS * F2_BLOCK) InterlockedOr(&v->ReadersBrief, (LONG)(1u << i));
+    if (i >= F2_KEPT_READERS) WriteRelease64(&v->Crowded, (LONG64)KeQueryInterruptTime());
+    return reader;
+}
+
+/* For the owner of Gate. When all are busy with small reads, one of them is
+ * free long before this request could read the disk itself, with everybody
+ * waiting. They give their slots back without Gate. But a slot can also belong
+ * to a request that still waits for Gate. Never wait for only those. */
+static BOOLEAN ClaimSlot(F2_VCB *v, ULONG *slot)
+{
+    if (TakeSlot(v, MAXULONG, slot)) return TRUE;
+    if (!ReadAcquire(&v->ReadersBrief)) return FALSE;
     InterlockedExchange(&v->ReaderWanted, 1);
     v->GateReads = TRUE;
-    while ((reader = FindReader(v, &soon)) == NULL && soon)
+    BOOLEAN taken;
+    while ((taken = TakeSlot(v, MAXULONG, slot)) == FALSE && ReadAcquire(&v->ReadersBrief))
         KeWaitForSingleObject(&v->ReaderFree, Executive, KernelMode, FALSE, NULL);
     v->GateReads = FALSE;
     InterlockedExchange(&v->ReaderWanted, 0);
-    return reader;
+    return taken;
 }
 
 /* Gate prevents new claims. Do not release or replace the recovery arrays
@@ -549,42 +606,48 @@ static F2_READER *ClaimReader(F2_VCB *v)
 VOID F2DrainReads(F2_VCB *v)
 {
     ExWaitForRundownProtectionRelease(&v->Reads);
-    for (ULONG i = 0; i < F2_MAX_READERS; ++i) {
-        if (v->Readers[i]) {
-            NT_ASSERT(!v->Readers[i]->Busy);
-            ExFreePoolWithTag(v->Readers[i]->Io.Bounce, F2_TAG);
-            ExFreePoolWithTag(v->Readers[i], F2_TAG);
-            v->Readers[i] = NULL;
-        }
-    }
+    for (ULONG i = 0; i < F2_MAX_READERS; ++i) FreeReader(v, i);
     ExReInitializeRundownProtection(&v->Reads);
 }
 
+/* Lets go of Gate, unless there is no reader. */
 static F2_READER *BeginPrivateRead(F2_VCB *v, const F2_NODE *node, uint64_t length)
 {
     /* Plain paging reads can enter at APC_LEVEL. The reader, parser
      * snapshot and transfer storage are nonpaged. Neither the shared
      * decoder nor a paged cache can be used there. */
     if (KeGetCurrentIrql() > APC_LEVEL || !v->Fs.read_blocks) return NULL;
-    /* These readers only see the disk. Changes wait for them to finish. */
-    if (v->Writer && F2SendWrites(v) != F2_OK) return NULL;
+    /* Changes wait for these readers to finish. */
     if (!ExAcquireRundownProtection(&v->Reads)) return NULL;
-    F2_READER *reader = ClaimReader(v);
+    ULONG slot;
+    F2_READER *reader = ClaimSlot(v, &slot) ? PrepareReader(v, slot, node, length) : NULL;
     if (!reader) {
         ExReleaseRundownProtection(&v->Reads);
         return NULL;
     }
-    reader->Node = *node;
-    reader->Brief = (BOOLEAN)(length <= F2_DEFAULT_READ_BLOCKS * F2_BLOCK);
     ExReleaseResourceLite(&v->Gate);
     return reader;
 }
 
+static VOID ReleaseReader(F2_VCB *v, F2_READER *reader)
+{
+    const ULONG index = reader->Index;
+    GiveSlot(v, index);
+    LONG64 crowded = index ? 0 : ReadAcquire64(&v->Crowded);
+    if (crowded && (LONG64)KeQueryInterruptTime() - crowded > F2_CROWD_TIME) {
+        ULONG i;
+        WriteRelease64(&v->Crowded, 0);
+        for (ULONG rest = MAXULONG << F2_KEPT_READERS; TakeSlot(v, rest, &i); rest &= MAXULONG << 1 << i) {
+            FreeReader(v, i);
+            GiveSlot(v, i);
+        }
+    }
+    ExReleaseRundownProtection(&v->Reads);
+}
+
 static VOID EndPrivateRead(F2_VCB *v, F2_READER *reader)
 {
-    InterlockedExchange(&reader->Busy, 0);
-    if (ReadAcquire(&v->ReaderWanted)) KeSetEvent(&v->ReaderFree, IO_NO_INCREMENT, FALSE);
-    ExReleaseRundownProtection(&v->Reads);
+    ReleaseReader(v, reader);
     F2AcquireGate(v);
 }
 
@@ -635,9 +698,9 @@ BOOLEAN F2ReadWhole(F2_VCB *v, const F2_NODE *node, const F2_VERITY *proof, PUCH
     return (BOOLEAN)(rc == F2_OK && done == size);
 }
 
-BOOLEAN F2TryPrivateRead(F2_VCB *v, const F2_NODE *node, uint64_t offset, PUCHAR out,
-                         uint32_t length, uint32_t *done, PIRP irp, NTSTATUS *status)
+static BOOLEAN FitsPrivateRead(const F2_VCB *v, const F2_NODE *node, uint32_t length, PIRP irp)
 {
+    if (!v->Fs.read_blocks) return FALSE;
     ULONG minimum = F2_DEFAULT_READ_BLOCKS * F2_BLOCK;
     if (node->size >= minimum)
         minimum = v->Fs.recovery.count || v->Fs.recovery.orphan_count ? 64u * 1024u : 1;
@@ -647,16 +710,59 @@ BOOLEAN F2TryPrivateRead(F2_VCB *v, const F2_NODE *node, uint64_t offset, PUCHAR
     if (paging) {
         if (!irp->MdlAddress || v->Fs.recovery.count || v->Fs.recovery.orphan_count) return FALSE;
     } else if (KeGetCurrentIrql() != PASSIVE_LEVEL) return FALSE;
-    /* A reader needs all waiting blocks on the disk. Do not send them for a
-     * small request, unless several others wait for Gate. */
-    if (length <= v->Fs.block_size && F2HasWrites(v) && ExGetExclusiveWaiterCount(&v->Gate) < 2) return FALSE;
+    return TRUE;
+}
+
+static int ReadPrivately(F2_READER *reader, uint64_t offset, PUCHAR out, uint32_t length, uint32_t *done, PIRP irp)
+{
+    if (!FlagOn(irp->Flags, IRP_PAGING_IO) && reader->CanGrow && offset < reader->Node.size && !irp->Cancel)
+        GrowReadBuffer(reader, min(length, reader->Node.size - offset));
+    return f2_read_cancellable(&reader->Fs, &reader->Node, offset, out, length, done, &irp->Cancel);
+}
+
+/* For a request that does not hold Gate. Any number of them can hold it at the
+ * same time while they take over the state of the volume, and nobody needs it
+ * again afterwards. With a turn at Gate at both ends, many threads spend their
+ * time waking each other. FALSE sends the request down the normal path, also
+ * when anything goes wrong. */
+BOOLEAN F2ReadShared(F2_VCB *v, F2_FCB *f, uint64_t offset, PUCHAR out, uint32_t length, uint32_t *done, PIRP irp)
+{
+    BOOLEAN paging = BooleanFlagOn(irp->Flags, IRP_PAGING_IO), pinned = FALSE;
+    F2_READER *reader = NULL;
+    /* A writer can change the node meanwhile. Only the second look counts. */
+    if (!FitsPrivateRead(v, &f->Node, length, irp)) return FALSE;
+    const ULONG slot = WaitForSlot(v);
+    TakeGate(v, TRUE);
+    if (F2IsUsable(v) && !f->Gone && offset < f->Node.size && (paging || (!f->RangeLocked && !f->PagesLead)) &&
+        FitsPrivateRead(v, &f->Node, length, irp) && (pinned = ExAcquireRundownProtection(&v->Reads)) != FALSE) {
+        if (paging) InterlockedIncrement(&f->PageReads);
+        v->LastUse = KeQueryInterruptTime();
+        reader = PrepareReader(v, slot, &f->Node, length);
+    } else {
+        GiveSlot(v, slot);
+    }
+    ExReleaseResourceLite(&v->Gate);
+    if (!reader) {
+        if (pinned) ExReleaseRundownProtection(&v->Reads);
+        return FALSE;
+    }
+    int rc = F2_IO;
+    __try {
+        rc = ReadPrivately(reader, offset, out, length, done, irp);
+    } __finally {
+        ReleaseReader(v, reader);
+    }
+    return rc == F2_OK && !irp->Cancel && F2IsUsable(v);
+}
+
+BOOLEAN F2TryPrivateRead(F2_VCB *v, const F2_NODE *node, uint64_t offset, PUCHAR out,
+                         uint32_t length, uint32_t *done, PIRP irp, NTSTATUS *status)
+{
+    if (!FitsPrivateRead(v, node, length, irp)) return FALSE;
     F2_READER *reader = BeginPrivateRead(v, node, length);
     if (!reader) return FALSE;
     __try {
-        if (!paging && reader->CanGrow && offset < reader->Node.size && !irp->Cancel)
-            GrowReadBuffer(reader, min(length, reader->Node.size - offset));
-        int rc = f2_read_cancellable(&reader->Fs, &reader->Node, offset, out, length, done, &irp->Cancel);
-        *status = ReadStatus(&reader->Io, rc);
+        *status = ReadStatus(&reader->Io, ReadPrivately(reader, offset, out, length, done, irp));
     } __finally {
         EndPrivateRead(v, reader);
     }
@@ -904,6 +1010,7 @@ static NTSTATUS MountVolume(PDRIVER_OBJECT driver, PIO_STACK_LOCATION stack)
     ExInitializePushLock(&v->ContentsLock);
     ExInitializePushLock(&v->BlocksLock);
     KeInitializeEvent(&v->ReaderFree, SynchronizationEvent, FALSE);
+    KeInitializeEvent(&v->SlotFree, SynchronizationEvent, FALSE);
     ExInitializeRundownProtection(&v->Lifetime);
     ExInitializeRundownProtection(&v->Reads);
     __try {

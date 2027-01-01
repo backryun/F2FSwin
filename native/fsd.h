@@ -38,7 +38,7 @@ typedef struct _F2_FCB {
     BOOLEAN DeletePending; /* The name below goes with the last handle. */
     BOOLEAN Gone; /* The inode does not exist any more. */
     BOOLEAN Changed; /* Used by F2Commit. */
-    ULONG PageReads; /* Requests that filled pages, counted under Gate. */
+    volatile LONG PageReads; /* Requests that filled pages, counted under Gate. */
     /* The pages in memory can be newer than the volume, because a program can
      * change them through a mapping. From then on, buffered requests of all
      * handles use these pages. Set with Resource held exclusively and Gate. */
@@ -89,7 +89,8 @@ typedef struct {
 
 #define F2_WRITE_BLOCKS 256u
 #define F2_WRITE_RUNS 2u
-#define F2_MAX_READERS 8u
+#define F2_MAX_READERS 32u
+typedef struct { uint64_t First; ULONG Count; } F2_WRITE_RUN;
 #define F2_STREAM_BUCKETS 512u
 #define F2_INODE_BUCKETS 64u
 #define F2_INLINE_PAGES 48u
@@ -106,8 +107,13 @@ typedef struct _F2_VCB {
     F2_BLOCK_IO Io;
     EX_RUNDOWN_REF Reads;
     struct _F2_READER *Readers[F2_MAX_READERS];
+    volatile LONG ReadersBusy; /* A bit for each. Whoever sets it owns the reader and its pointer. */
+    volatile LONG ReadersBrief; /* Those of them that only do a small read. */
+    volatile LONG64 Crowded; /* The interrupt time when one of the last readers was needed. */
     KEVENT ReaderFree; /* Set after a read while the owner of Gate waits for one of them. */
     volatile LONG ReaderWanted;
+    KEVENT SlotFree; /* The same for requests that wait without Gate. */
+    volatile LONG SlotWaiters;
     struct { PUCHAR Data; ULONG Bytes; } Workspace[F2_WORK_COUNT];
     ERESOURCE Gate;
     volatile BOOLEAN GateReads; /* The owner of Gate waits for the disk. */
@@ -152,7 +158,7 @@ typedef struct _F2_VCB {
     ULONG ReadEpoch; /* Private readers copy the volume again when it differs. */
     struct {
         PUCHAR Data;
-        struct { uint64_t First; ULONG Count; } Run[F2_WRITE_RUNS];
+        F2_WRITE_RUN Run[F2_WRITE_RUNS];
         ULONG Last; /* The run that grew last. */
         BOOLEAN Failed;
     } Out;
@@ -197,12 +203,23 @@ static __inline BOOLEAN F2MaySleep(const volatile F2_VCB *v)
     return ReadAcquire(&v->Sleeps) != sleeps || (sleeps & 1);
 }
 
+/* Checks for requests without Gate. Their file object keeps the CCB, the FCB,
+ * the VPB and the volume device, but not the byte-range locks. Verification,
+ * removal and such locks can start at any time. */
+static __inline BOOLEAN F2IsUsable(const volatile F2_VCB *v)
+{
+    return !v->Dismounted && !v->DismountPending && !v->Removing && !v->LockOwner &&
+        !F2MaySleep(v) &&
+        !FlagOn(*(const volatile ULONG *)&v->Vpb->RealDevice->Flags, DO_VERIFY_VOLUME);
+}
+
 VOID F2AcquireGate(F2_VCB *v);
 VOID F2NoticeSleep(F2_VCB *v);
 NTSTATUS F2Status(F2_VCB *v, int code);
 VOID F2DrainReads(F2_VCB *v);
 BOOLEAN F2TryPrivateRead(F2_VCB *v, const F2_NODE *node, uint64_t offset, PUCHAR out,
                          uint32_t length, uint32_t *done, PIRP irp, NTSTATUS *status);
+BOOLEAN F2ReadShared(F2_VCB *v, F2_FCB *f, uint64_t offset, PUCHAR out, uint32_t length, uint32_t *done, PIRP irp);
 /* A non-NULL storage or VCN pointer selects a size or extent scan.
  * Offset and length bound the byte range used for private reader selection. */
 NTSTATUS F2ScanAllocation(F2_VCB *v, const F2_NODE *node, uint64_t offset, uint64_t length,
@@ -338,10 +355,9 @@ VOID F2DetachWriter(F2_VCB *v);
  * the disk without Gate, and before a flush. */
 int F2QueueWrites(F2_VCB *v, uint64_t block, uint32_t count, const uint8_t *data);
 int F2SendWrites(F2_VCB *v);
-BOOLEAN F2HasWrites(const F2_VCB *v);
 VOID F2DropWrites(F2_VCB *v);
 VOID F2FreeRecovery(F2_VOLUME *fs);
-BOOLEAN F2PatchBlocks(const F2_VCB *v, uint64_t block, uint32_t count, uint8_t *out);
+BOOLEAN F2PatchBlocks(const F2_VCB *v, const F2_WRITE_RUN *runs, uint64_t block, uint32_t count, uint8_t *out);
 NTSTATUS F2Commit(F2_VCB *v);
 NTSTATUS F2CommitLast(F2_VCB *v); /* Before the disk goes to somebody else. */
 VOID F2CommitAll(BOOLEAN sleep); /* Without Gate. */

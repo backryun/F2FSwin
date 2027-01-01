@@ -5,7 +5,9 @@
  * block that the last checkpoint uses, so they only have to be there before
  * the next one. Until then small requests can grow into large ones. Names
  * and contents go to different logs, hence two runs of adjacent blocks. No
- * block is in both. Gate protects everything here. */
+ * block is in both. Gate protects everything here. A reader without Gate looks
+ * at the runs as they were when it began. Their blocks stay as they are until
+ * it is done, even if they have gone to the disk meanwhile. */
 
 static PUCHAR BlockData(const F2_VCB *v, ULONG run, uint64_t index)
 {
@@ -33,13 +35,6 @@ int F2SendWrites(F2_VCB *v)
     int code = v->Out.Failed ? F2_IO : F2_OK;
     for (ULONG run = 0; code == F2_OK && run < F2_WRITE_RUNS; ++run) code = SendRun(v, run);
     return code;
-}
-
-BOOLEAN F2HasWrites(const F2_VCB *v)
-{
-    for (ULONG run = 0; run < F2_WRITE_RUNS; ++run)
-        if (v->Out.Run[run].Count) return TRUE;
-    return FALSE;
 }
 
 VOID F2DropWrites(F2_VCB *v)
@@ -78,12 +73,12 @@ int F2QueueWrites(F2_VCB *v, uint64_t block, uint32_t count, const uint8_t *data
 }
 
 /* Copy what the disk does not have yet. TRUE if that is all of it. */
-BOOLEAN F2PatchBlocks(const F2_VCB *v, uint64_t block, uint32_t count, uint8_t *out)
+BOOLEAN F2PatchBlocks(const F2_VCB *v, const F2_WRITE_RUN *runs, uint64_t block, uint32_t count, uint8_t *out)
 {
     uint64_t found = 0;
     for (ULONG run = 0; run < F2_WRITE_RUNS; ++run) {
-        uint64_t start = v->Out.Run[run].First, first = max(block, start);
-        uint64_t end = min(block + count, start + v->Out.Run[run].Count);
+        uint64_t start = runs[run].First, first = max(block, start);
+        uint64_t end = min(block + count, start + runs[run].Count);
         if (first >= end) continue;
         RtlCopyMemory(out + (SIZE_T)(first - block) * F2_BLOCK, BlockData(v, run, first - start),
                       (SIZE_T)(end - first) * F2_BLOCK);

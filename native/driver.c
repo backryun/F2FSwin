@@ -246,19 +246,9 @@ static VOID ReleaseCacheWork(PVOID context)
     FsRtlExitFileSystem();
 }
 
-/* Checks for requests without Gate. Their file object keeps the CCB, the FCB,
- * the VPB and the volume device, but not f->Locks. Verification, removal and
- * byte-range locks can start at any time. */
-static BOOLEAN IsUsable(const volatile F2_VCB *v)
-{
-    return !v->Dismounted && !v->DismountPending && !v->Removing && !v->LockOwner &&
-        !F2MaySleep(v) &&
-        !FlagOn(*(const volatile ULONG *)&v->Vpb->RealDevice->Flags, DO_VERIFY_VOLUME);
-}
-
 static BOOLEAN CanRead(const volatile F2_VCB *v, const volatile F2_CCB *c)
 {
-    return !c->Fcb->RangeLocked && !c->Cleaned && IsUsable(v);
+    return !c->Fcb->RangeLocked && !c->Cleaned && F2IsUsable(v);
 }
 
 static BOOLEAN CanReadFast(const volatile F2_VCB *v, const volatile F2_CCB *c)
@@ -279,9 +269,39 @@ CC_FILE_SIZES F2CacheSizes(const F2_FCB *f)
     return sizes;
 }
 
+/* Copy from the pages of the cache without Gate. Zero if that did not work, for
+ * whatever reason. CLEANUP waits for CachedReads before it releases the cache
+ * map. */
+static ULONG CopyCached(const F2_VCB *v, PFILE_OBJECT file, LONGLONG offset, ULONG length, BOOLEAN wait,
+                        PVOID buffer, PIO_STATUS_BLOCK iosb)
+{
+    F2_CCB *c = file->FsContext2;
+    F2_FCB *f = c->Fcb;
+    ULONG bytes = 0;
+    BOOLEAN copied = FALSE;
+    LARGE_INTEGER at;
+    at.QuadPart = offset;
+    if (v->Writable && !ExAcquireResourceSharedLite(&f->Resource, wait)) return 0;
+    if (ExAcquireRundownProtection(&c->CachedReads)) {
+        LONGLONG size = F2CacheSizes(f).FileSize.QuadPart;
+        if (offset < size) bytes = (ULONG)min(length, size - offset);
+        if (bytes && file->PrivateCacheMap && CanReadFast(v, c)) {
+            __try {
+                copied = CcCopyRead(file, &at, bytes, wait, buffer, iosb);
+            } __except (FsRtlIsNtstatusExpected(GetExceptionCode()) ?
+                        EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+                copied = FALSE;
+            }
+            copied = copied && NT_SUCCESS(iosb->Status) && iosb->Information == bytes && CanReadFast(v, c);
+        }
+        ExReleaseRundownProtection(&c->CachedReads);
+    }
+    if (v->Writable) ExReleaseResourceLite(&f->Resource);
+    return copied ? bytes : 0;
+}
+
 /* Copy data that is already resident. Everything else takes the IRP path,
- * which can be cancelled while it waits and reports errors and end of file.
- * CLEANUP waits for CachedReads before it releases the cache map. */
+ * which can be cancelled while it waits and reports errors and end of file. */
 static _Success_(return) FAST_IO_READ FastRead;
 _Use_decl_annotations_
 static BOOLEAN FastRead(PFILE_OBJECT file, PLARGE_INTEGER offset, ULONG length, BOOLEAN wait,
@@ -293,36 +313,14 @@ static BOOLEAN FastRead(PFILE_OBJECT file, PLARGE_INTEGER offset, ULONG length, 
     if (device == Control || !c || !file->PrivateCacheMap || !FlagOn(file->Flags, FO_CACHE_SUPPORTED) ||
         KeGetCurrentIrql() != PASSIVE_LEVEL || IoGetTopLevelIrp() ||
         !length || length > F2_CACHE_READ_LIMIT || offset->QuadPart < 0) return FALSE;
-    const F2_VCB *v = device->DeviceExtension;
-    F2_FCB *f = c->Fcb;
-    ULONG bytes = 0;
-    BOOLEAN copied = FALSE;
     FsRtlEnterFileSystem();
-    if (v->Writable && !ExAcquireResourceSharedLite(&f->Resource, FALSE)) {
-        FsRtlExitFileSystem();
-        return FALSE;
-    }
-    if (ExAcquireRundownProtection(&c->CachedReads)) {
-        LONGLONG size = F2CacheSizes(f).FileSize.QuadPart;
-        if (offset->QuadPart < size) bytes = (ULONG)min(length, size - offset->QuadPart);
-        if (bytes && CanReadFast(v, c)) {
-            IoSetTopLevelIrp((PIRP)FSRTL_FAST_IO_TOP_LEVEL_IRP);
-            __try {
-                copied = CcCopyRead(file, offset, bytes, FALSE, buffer, iosb);
-            } __except (FsRtlIsNtstatusExpected(GetExceptionCode()) ?
-                        EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
-                copied = FALSE;
-            }
-            IoSetTopLevelIrp(NULL);
-            copied = copied && NT_SUCCESS(iosb->Status) && iosb->Information == bytes && CanReadFast(v, c);
-        }
-        ExReleaseRundownProtection(&c->CachedReads);
-    }
-    if (v->Writable) ExReleaseResourceLite(&f->Resource);
+    IoSetTopLevelIrp((PIRP)FSRTL_FAST_IO_TOP_LEVEL_IRP);
+    ULONG bytes = CopyCached(device->DeviceExtension, file, offset->QuadPart, length, FALSE, buffer, iosb);
+    IoSetTopLevelIrp(NULL);
     FsRtlExitFileSystem();
-    if (copied && FlagOn(file->Flags, FO_SYNCHRONOUS_IO))
+    if (bytes && FlagOn(file->Flags, FO_SYNCHRONOUS_IO))
         file->CurrentByteOffset.QuadPart = offset->QuadPart + bytes;
-    return copied;
+    return bytes != 0;
 }
 
 static FAST_IO_DISPATCH FastIo = {
@@ -449,7 +447,7 @@ static BOOLEAN AnswerFast(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp, const OUTP
 {
     PFILE_OBJECT file = sp->FileObject;
     F2_CCB *c = file ? file->FsContext2 : NULL;
-    if (!c || c->Volume || v->Writable || irp->Cancel || KeGetCurrentIrql() != PASSIVE_LEVEL || TracesInline() || !IsUsable(v))
+    if (!c || c->Volume || v->Writable || irp->Cancel || KeGetCurrentIrql() != PASSIVE_LEVEL || TracesInline() || !F2IsUsable(v))
         return FALSE;
     if (sp->MajorFunction == IRP_MJ_QUERY_INFORMATION) {
         switch (sp->Parameters.QueryFile.FileInformationClass) {
@@ -489,6 +487,37 @@ static BOOLEAN AnswerFast(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp, const OUTP
     return TRUE;
 }
 
+/* Read plain contents next to other requests, from the cache without Gate and
+ * from the disk with a short look at the volume. FALSE sends the request down
+ * the normal path. */
+static BOOLEAN ReadBeside(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp, const OUTPUT *out, PULONG_PTR written)
+{
+    PFILE_OBJECT file = sp->FileObject;
+    F2_CCB *c = file ? file->FsContext2 : NULL;
+    BOOLEAN paging = BooleanFlagOn(irp->Flags, IRP_PAGING_IO);
+    if (sp->MajorFunction != IRP_MJ_READ || !c || c->Volume || c->Fcb->Node.kind != F2_FILE || !out->Length ||
+        irp->Cancel || !(paging ? F2IsUsable(v) : CanRead(v, c))) return FALSE;
+    LONGLONG offset = ReadOffset(sp);
+    if (offset < 0) return FALSE;
+    uint32_t received = 0;
+    if (paging || FlagOn(irp->Flags, IRP_NOCACHE) || FlagOn(file->Flags, FO_NO_INTERMEDIATE_BUFFERING) ||
+        (FlagOn(file->Flags, FO_CACHE_SUPPORTED) && !c->Fcb->PagesLead && out->Length > F2_CACHE_READ_LIMIT)) {
+        if (!F2ReadShared(v, c->Fcb, (uint64_t)offset, out->Data, out->Length, &received, irp)) return FALSE;
+    } else {
+        IO_STATUS_BLOCK result;
+        if (!file->PrivateCacheMap || KeGetCurrentIrql() != PASSIVE_LEVEL) return FALSE;
+        v->LastUse = KeQueryInterruptTime();
+        received = CopyCached(v, file, offset, out->Length, TRUE, out->Data, &result);
+        if (!received) return FALSE;
+    }
+    if (irp->Cancel || (!paging && !CanRead(v, c))) return FALSE;
+    if (paging && received < out->Length)
+        RtlZeroMemory((PUCHAR)out->Data + received, out->Length - received);
+    if (!paging && FlagOn(file->Flags, FO_SYNCHRONOUS_IO)) file->CurrentByteOffset.QuadPart = offset + received;
+    *written = received;
+    return TRUE;
+}
+
 static NTSTATUS ReadFileData(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp,
                              OUTPUT *out, PULONG_PTR written)
 {
@@ -499,7 +528,7 @@ static NTSTATUS ReadFileData(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION 
     if (out->Length == 0) return STATUS_SUCCESS;
     LONGLONG offset = ReadOffset(sp);
     if (offset < 0) return STATUS_INVALID_PARAMETER;
-    if (paging) ++c->Fcb->PageReads;
+    if (paging) InterlockedIncrement(&c->Fcb->PageReads);
     if (c->Fcb->Gone) return STATUS_FILE_DELETED;
     if ((ULONGLONG)offset >= c->Fcb->Node.size) return STATUS_END_OF_FILE;
     if (!paging && c->Fcb->Locks) {
@@ -998,7 +1027,8 @@ static NTSTATUS DispatchVolume(PDEVICE_OBJECT device, PIRP irp, PIO_STACK_LOCATI
     if (!ExAcquireRundownProtection(&v->Lifetime)) return STATUS_DELETE_PENDING;
     OUTPUT out = { 0 };
     NTSTATUS status = MapOutput(irp, sp, &out);
-    if (NT_SUCCESS(status) && !AnswerFast(v, irp, sp, &out, written, &status)) {
+    if (NT_SUCCESS(status) && !AnswerFast(v, irp, sp, &out, written, &status) &&
+        !ReadBeside(v, irp, sp, &out, written)) {
         F2AcquireGate(v);
         if (v->Asleep && MayChange(irp, sp)) F2AwaitChanges(v);
         ULONG event = VolumeEvent(v, irp, sp);
