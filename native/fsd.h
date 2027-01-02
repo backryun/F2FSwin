@@ -105,10 +105,18 @@ VOID F2FinishPosted(PIRP irp); /* Called by a thread. */
 
 #define F2_WRITE_BLOCKS 256u
 #define F2_WRITE_RUNS 2u
+#define F2_WRITE_BUFFERS 4u /* For those runs, and for others on their way to the disk. */
 #define F2_PLACES 64u /* Runs of blocks that wait to change in place. */
 #define F2_MAX_READERS 32u
 typedef struct { uint64_t First; ULONG Count, Data; } F2_WRITE_RUN; /* Data is the first of its blocks in memory. */
-typedef struct { ULONG Count; F2_WRITE_RUN Run[F2_WRITE_RUNS + F2_PLACES]; } F2_WAITING; /* See pending.c. */
+typedef struct { ULONG Count; F2_WRITE_RUN Run[F2_WRITE_BUFFERS + F2_PLACES]; } F2_WAITING; /* See pending.c. */
+typedef struct {
+    KEVENT Event;
+    PIRP Request;
+    PMDL Mdl;
+    PETHREAD Thread; /* For a write, since it can take longer than the request it came with. */
+    ULONG Bytes;
+} F2_TRANSFER;
 /* What makes a change durable. */
 typedef enum { F2NeedNothing, F2NeedFlush, F2NeedCheckpoint } F2_NEED;
 #define F2_STREAM_BUCKETS 512u
@@ -182,6 +190,9 @@ typedef struct _F2_VCB {
         PUCHAR Data;
         F2_WAITING Waiting;
         ULONG Last; /* The run that grew last. */
+        F2_TRANSFER Transfer[F2_WRITE_BUFFERS];
+        BOOLEAN Sent[F2_WRITE_BUFFERS]; /* The disk may still be reading this one. */
+        ULONG Turn[F2_WRITE_BUFFERS], Turns; /* The order in which they were sent. */
         BOOLEAN Failed;
         BOOLEAN Unflushed; /* The disk may have blocks that changed in place in its cache only. */
     } Out;
@@ -331,7 +342,10 @@ int F2CachedRead(F2_VCB *v, const F2_BLOCK_IO *io, F2_READ_BLOCKS read, void *co
                  uint64_t block, uint32_t count, uint8_t *out);
 int F2ReadDevice(F2_VCB *v, uint64_t block, uint32_t count, uint8_t *out);
 NTSTATUS F2WriteDevice(F2_VCB *v, uint64_t block, uint32_t count, PVOID data);
-NTSTATUS F2WriteRuns(F2_VCB *v, const F2_WRITE_RUN *runs, ULONG count); /* At once and in any order. */
+/* F2FinishRun waits for the disk. Until then, the blocks must not change.
+ * STATUS_INSUFFICIENT_RESOURCES if F2WriteDevice has to do it instead. */
+VOID F2StartRun(F2_VCB *v, const F2_WRITE_RUN *run, F2_TRANSFER *t);
+NTSTATUS F2FinishRun(F2_VCB *v, F2_TRANSFER *t);
 NTSTATUS F2FlushDevice(F2_VCB *v);
 BOOLEAN F2IsDiskWritable(F2_VCB *v);
 typedef struct {
@@ -401,7 +415,7 @@ int F2SendPlaces(F2_VCB *v);
 VOID F2DropWrites(F2_VCB *v);
 static __inline BOOLEAN F2HasPlaces(const F2_VCB *v) /* That are not safe yet. */
 {
-    return v->Out.Unflushed || v->Out.Waiting.Count > F2_WRITE_RUNS;
+    return v->Out.Unflushed || v->Out.Waiting.Count > F2_WRITE_BUFFERS;
 }
 VOID F2FreeRecovery(F2_VOLUME *fs);
 BOOLEAN F2PatchBlocks(const F2_VCB *v, const F2_WAITING *waiting, uint64_t block, uint32_t count, uint8_t *out);

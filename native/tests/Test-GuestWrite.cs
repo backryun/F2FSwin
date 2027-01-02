@@ -580,6 +580,7 @@ public static class Writes {
         Versions(t, "no reader sees an older version of what is saved in place", 512, 4, FileOptions.None, true);
         Versions(t, "no unbuffered reader sees an older version of it either", 4096, 40, (FileOptions)0x20000000, true);
         Versions(t, "no asynchronous reader sees one", 4096, 40, (FileOptions)0x20000000 | FileOptions.Asynchronous, true);
+        Behind(t);
         Space(root, t);
         Fragments(root, t);
         Quiet(root, t);
@@ -1475,6 +1476,46 @@ public static class Writes {
             }
         } finally { foreach (FileStream f in files) f.Dispose(); }
         Same(path, model.ToArray());
+        File.Delete(path);
+        Done();
+    }
+
+    // The driver sends 1 MiB at a time and does not wait for it. Each of these
+    // threads ends right after its write. Others read that part at once, and some
+    // pages change again while the disk takes them.
+    static void Behind(string t) {
+        Begin("large writes of threads that are gone");
+        const int Page = 4096, Pages = 4096;
+        string path = t + "behind.bin";
+        byte[] data = Data(51, Pages * Page), buffer = new byte[64 * Page];
+        File.WriteAllBytes(path, data);
+        Random r = new Random(52);
+        foreach (FileOptions options in new[] {FileOptions.None, (FileOptions)0x20000000})
+        using (FileStream read = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 1, options))
+        using (FileStream write = new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite, 1, options))
+        for (int i = 0; i < 40; ++i) {
+            int count = 256 + r.Next(1024), first = r.Next(Pages - count);
+            byte[] part = Data(1000 + i, count * Page);
+            Exception error = null;
+            Action<int, byte[]> put = (page, bytes) => {
+                write.Position = (long)page * Page;
+                write.Write(bytes, 0, bytes.Length);
+                Buffer.BlockCopy(bytes, 0, data, page * Page, bytes.Length);
+            };
+            Thread thread = new Thread(() => { try { put(first, part); } catch (Exception e) { error = e; } });
+            thread.Start();
+            thread.Join();
+            if (error != null) throw new Exception(step + ": " + error);
+            for (int k = 0; k < 30; ++k) {
+                if (k % 3 == 0) put(first + r.Next(count), Data(5000 + 30 * i + k, Page));
+                int pages = 1 + r.Next(64), from = first + r.Next(count - pages);
+                read.Position = (long)from * Page;
+                Is(read.Read(buffer, 0, pages * Page) == pages * Page, "short read");
+                for (int j = 0; j < pages * Page; ++j) if (buffer[j] != data[from * Page + j]) throw new Exception(step + ": page " + (from + j / Page) + " differs in round " + i);
+            }
+            if (i % 10 == 9) write.Flush(true);
+        }
+        Same(path, data);
         File.Delete(path);
         Done();
     }

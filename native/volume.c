@@ -112,13 +112,6 @@ static NTSTATUS SectorOfDevice(PDEVICE_OBJECT target, PULONG bytes)
         status == STATUS_NOT_IMPLEMENTED ? STATUS_SUCCESS : status;
 }
 
-typedef struct {
-    KEVENT Event;
-    PIRP Request;
-    PMDL Mdl;
-    ULONG Bytes;
-} F2_TRANSFER;
-
 /* Target and Capacity are constant for the life of the mount. */
 static NTSTATUS CheckRange(const F2_VCB *v, uint64_t block, uint32_t count)
 {
@@ -261,35 +254,30 @@ NTSTATUS F2WriteDevice(F2_VCB *v, uint64_t block, uint32_t count, PVOID data)
     return status;
 }
 
-/* Each run has its own request, as far as there is memory for them. */
-NTSTATUS F2WriteRuns(F2_VCB *v, const F2_WRITE_RUN *runs, ULONG count)
+/* Drivers below can look at the thread of a request, for example for its
+ * priority or to report an error, so it has to stay until the disk is done. */
+VOID F2StartRun(F2_VCB *v, const F2_WRITE_RUN *run, F2_TRANSFER *t)
 {
-    F2_TRANSFER transfer[16];
-    NTSTATUS result = STATUS_SUCCESS;
-    for (ULONG first = 0; first < count; first += RTL_NUMBER_OF(transfer)) {
-        ULONG part = min(count - first, RTL_NUMBER_OF(transfer)), sent = 0;
-        for (ULONG i = 0; part > 1 && i < part; ++i) {
-            const F2_WRITE_RUN *run = &runs[first + i];
-            PUCHAR data = v->Out.Data + (SIZE_T)run->Data * F2_BLOCK;
-            if (!NT_SUCCESS(CheckRange(v, run->First, run->Count)) ||
-                !NT_SUCCESS(AllocateTransfer(v, data, run->Count * F2_BLOCK, NULL, &transfer[i]))) continue;
-            FillRequest(v, transfer[i].Request, transfer[i].Mdl, data, IRP_MJ_WRITE, FALSE, run->First, run->Count,
-                        &transfer[i].Event);
-            (void)IoCallDriver(v->Target, transfer[i].Request);
-            sent |= 1u << i;
-        }
-        v->GateReads = TRUE;
-        for (ULONG i = 0; i < part; ++i) {
-            const F2_WRITE_RUN *run = &runs[first + i];
-            NTSTATUS status = sent & 1u << i ? FinishTransfer(&transfer[i]) : STATUS_INSUFFICIENT_RESOURCES;
-            if (status == STATUS_INSUFFICIENT_RESOURCES)
-                status = F2WriteDevice(v, run->First, run->Count, v->Out.Data + (SIZE_T)run->Data * F2_BLOCK);
-            if (!NT_SUCCESS(status) && NT_SUCCESS(result)) result = status;
-        }
-        v->GateReads = FALSE;
-    }
-    if (!NT_SUCCESS(result)) v->Io.Status = result;
-    return result;
+    PUCHAR data = v->Out.Data + (SIZE_T)run->Data * F2_BLOCK;
+    t->Thread = NULL;
+    if (!NT_SUCCESS(CheckRange(v, run->First, run->Count)) ||
+        !NT_SUCCESS(AllocateTransfer(v, data, run->Count * F2_BLOCK, NULL, t))) return;
+    FillRequest(v, t->Request, t->Mdl, data, IRP_MJ_WRITE, FALSE, run->First, run->Count, &t->Event);
+    t->Thread = PsGetCurrentThread();
+    ObReferenceObject(t->Thread);
+    (void)IoCallDriver(v->Target, t->Request);
+}
+
+NTSTATUS F2FinishRun(F2_VCB *v, F2_TRANSFER *t)
+{
+    if (!t->Thread) return STATUS_INSUFFICIENT_RESOURCES;
+    v->GateReads = TRUE;
+    NTSTATUS status = FinishTransfer(t);
+    v->GateReads = FALSE;
+    /* The end of a process can close files, which needs Gate. */
+    ObDereferenceObjectDeferDelete(t->Thread);
+    if (!NT_SUCCESS(status)) v->Io.Status = status;
+    return status;
 }
 
 /* A disk without a cache of its own does not know this request. */

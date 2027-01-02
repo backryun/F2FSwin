@@ -358,13 +358,17 @@ With `FILE_FLAG_WRITE_THROUGH`, a request only ends when its change is on the
 disk. [Several requests can share](#shared-checkpoints) what that takes.
 
 Since the blocks only have to be on the disk by then, [the driver](pending.c)
-collects adjacent ones in up to 2 MiB of memory and writes 1 MiB at a time.
-There are two such runs, because names and contents go to different logs.
-Reads take waiting blocks from there. A write that fails may therefore
-belong to a request that succeeded before. The driver then goes back to the
-last checkpoint and accepts no more changes until the next mount, and
-flushing a file fails. It also fails if the disk went away before all changes
-were on it.
+collects adjacent ones in runs of up to 1 MiB. Two of them grow at the same time,
+because names and contents go to different logs. A full one goes to the disk while
+the next one grows, and a program only waits when all 4 MiB of memory for them
+are in use. Reads take blocks from there as long as the disk does not have them. If
+a block changes again while its run is on the way, the driver waits for that first.
+Otherwise the disk could end up with the older contents.
+
+A write that fails may therefore belong to a request that succeeded before. The
+driver then goes back to the last checkpoint and accepts no more changes until the
+next mount, and flushing a file fails. It also fails if the disk went away before
+all changes were on it.
 
 Programs can also [change files through memory](#writable-mappings), as some
 databases do. Explorer and `label` can rename the volume, with up to 32

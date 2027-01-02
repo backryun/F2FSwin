@@ -3116,17 +3116,38 @@ NTSTATUS F2WriteDevice(F2_VCB *v, uint64_t block, uint32_t count, PVOID data)
     return STATUS_SUCCESS;
 }
 
-/* The driver sends them at once, so the last can come first. */
-NTSTATUS F2WriteRuns(F2_VCB *v, const F2_WRITE_RUN *runs, ULONG count)
+/* A disk that takes a run at the latest moment, when somebody waits for it. Until
+ * then its blocks must stay the same, and no other run may have one of them. */
+static struct { const F2_TRANSFER *Transfer; F2_WRITE_RUN Run; UCHAR Copy[F2_WRITE_BLOCKS * F2_BLOCK]; } moving[F2_WRITE_BUFFERS + 16];
+static ULONG movingRuns, mostMoving;
+static BOOLEAN noRequest; /* No memory for one. */
+
+VOID F2StartRun(F2_VCB *v, const F2_WRITE_RUN *run, F2_TRANSFER *t)
 {
-    NTSTATUS result = STATUS_SUCCESS;
-    while (count--) {
-        for (ULONG i = 0; i < count; ++i)
-            Check(runs[i].First + runs[i].Count <= runs[count].First || runs[count].First + runs[count].Count <= runs[i].First);
-        NTSTATUS status = F2WriteDevice(v, runs[count].First, runs[count].Count, v->Out.Data + (SIZE_T)runs[count].Data * F2_BLOCK);
-        if (!NT_SUCCESS(status)) result = status;
-    }
-    return result;
+    t->Thread = NULL;
+    if (noRequest) return;
+    for (ULONG i = 0; i < movingRuns; ++i)
+        Check(run->First + run->Count <= moving[i].Run.First || moving[i].Run.First + moving[i].Run.Count <= run->First);
+    Check(run->Count && movingRuns < RTL_NUMBER_OF(moving));
+    moving[movingRuns].Transfer = t;
+    moving[movingRuns].Run = *run;
+    memcpy(moving[movingRuns].Copy, v->Out.Data + (SIZE_T)run->Data * F2_BLOCK, (size_t)run->Count * F2_BLOCK);
+    ++movingRuns;
+    mostMoving = max(mostMoving, movingRuns);
+    t->Thread = (PETHREAD)v;
+}
+
+NTSTATUS F2FinishRun(F2_VCB *v, F2_TRANSFER *t)
+{
+    if (!t->Thread) return STATUS_INSUFFICIENT_RESOURCES;
+    ULONG i = 0;
+    while (i < movingRuns && moving[i].Transfer != t) ++i;
+    Check(i < movingRuns);
+    PUCHAR data = v->Out.Data + (SIZE_T)moving[i].Run.Data * F2_BLOCK;
+    Check(!memcmp(moving[i].Copy, data, (size_t)moving[i].Run.Count * F2_BLOCK));
+    NTSTATUS status = F2WriteDevice(v, moving[i].Run.First, moving[i].Run.Count, data);
+    moving[i] = moving[--movingRuns];
+    return status;
 }
 
 static int Queue(ULONG block, ULONG count, ULONG64 value)
@@ -3156,20 +3177,58 @@ static void PendingWrites(void)
 {
     Check(!F2PatchBlocks(&volume, &volume.Out.Waiting, 0, 1, (uint8_t *)page)); /* A volume that is only for reading. */
     Check(F2PrepareWrites(&volume) && !F2HasPlaces(&volume));
-    /* One block at a time, but whole runs reach the disk. */
+    /* One block at a time, but whole runs reach the disk, and the next one grows
+     * meanwhile. */
     for (ULONG i = 0; i < 1024; ++i) Check(Queue(i, 1, 1 + i) == F2_OK);
-    Check(sentRuns == 3 && sentBlocks == 768);
+    Check(movingRuns == 3 && !sentRuns);
+    Shows(200, 200);
     Shows(700, 200);
     Shows(1000, 200);
-    Check(F2SendWrites(&volume) == F2_OK && sentRuns == 4 && sentBlocks == 1024);
+    Check(F2SendWrites(&volume) == F2_OK && !movingRuns && sentRuns == 4 && sentBlocks == 1024);
     Check(!F2PatchBlocks(&volume, &volume.Out.Waiting, 1000, 1, (uint8_t *)page) && F2SendWrites(&volume) == F2_OK && sentRuns == 4);
     /* A folder block that changes with every new file does not break the
      * run of their contents. */
     for (ULONG i = 0; i < 250; ++i) Check(Queue(1100, 1, 5000 + i) == F2_OK && Queue(2 * i, 2, 7000 + 2 * i) == F2_OK);
-    Check(sentRuns == 5);
+    Check(movingRuns == 1 && sentRuns == 4);
+    Shows(200, 200);
     Shows(400, 200);
     Shows(1100, 1);
     Check(F2SendWrites(&volume) == F2_OK && sentRuns == 7 && platter[1100][0] == 5249);
+
+    /* Without a free buffer, the one that was sent first is next. */
+    sentRuns = 0;
+    for (ULONG i = 0; i < 1100; ++i) Check(Queue(i, 1, 20000 + i) == F2_OK);
+    Check(movingRuns == F2_WRITE_BUFFERS - 1 && sentRuns == 1 && platter[255][0] == 20255 && platter[256][0] != 20256);
+    Shows(0, 256);
+    Shows(200, 256);
+    Shows(900, 256);
+    /* A block on its way changes once more. The disk gets it twice, in order. */
+    Check(Queue(600, 2, 30000) == F2_OK && sentRuns == 2 && platter[600][0] == 20600);
+    Shows(500, 256);
+    Check(F2SendWrites(&volume) == F2_OK && !movingRuns && sentRuns == 6 && platter[601][0] == 30001 && platter[602][0] == 20602);
+    /* The same without memory for the requests. */
+    noRequest = TRUE;
+    for (ULONG i = 0; i < 1100; ++i) Check(Queue(i, 1, 40000 + i) == F2_OK);
+    Check(!movingRuns && sentRuns == 7 && Queue(600, 2, 50000) == F2_OK);
+    Shows(500, 256);
+    Check(F2SendWrites(&volume) == F2_OK && sentRuns == 12 && platter[601][0] == 50001 && platter[1099][0] == 41099);
+    noRequest = FALSE;
+    /* An error shows up later. Nobody may leave a request behind. */
+    for (ULONG i = 0; i < 600; ++i) Check(Queue(i, 1, 60000 + i) == F2_OK);
+    Check(movingRuns == 2);
+    sendStatus = STATUS_DEVICE_DATA_ERROR;
+    Check(Queue(5, 1, 1) == F2_IO && volume.Out.Failed && movingRuns == 1 && Queue(700, 1, 1) == F2_IO);
+    Shows(0, 256);
+    Shows(400, 200);
+    Check(F2SendWrites(&volume) == F2_IO && !movingRuns);
+    Shows(100, 256);
+    F2DropWrites(&volume);
+    volume.Out.Failed = FALSE;
+    sendStatus = STATUS_SUCCESS;
+    for (ULONG i = 0; i < 600; ++i) Check(Queue(i, 1, 70000 + i) == F2_OK);
+    F2DropWrites(&volume);
+    Check(!movingRuns && !F2PatchBlocks(&volume, &volume.Out.Waiting, 599, 1, (uint8_t *)page) && platter[300][0] == 70300 && platter[520][0] == 40520);
+    for (ULONG i = 0; i < 600; ++i) truth[i] = platter[i][0];
 
     /* Without memory nothing is lost. A disk error stops all writes, and
      * the blocks stay until the engine gives up. */
@@ -3216,7 +3275,7 @@ static void PendingWrites(void)
     /* As many as there is room for, then all go to the disk. */
     for (ULONG i = 0; i < F2_PLACES; ++i) Check(Queue(1201 + 2 * i, 1, 9900 + i) == F2_OK && sentRuns == 21);
     Check(Queue(1201, 1, 9999) == F2_OK && sentRuns == 21 && Queue(1500, 1, 1) == F2_OK && sentRuns == 21 + F2_PLACES);
-    Check(Queue(1201, F2_WRITE_BLOCKS, 10000) == F2_OK && sentRuns == 23 + F2_PLACES && volume.Out.Waiting.Count == F2_WRITE_RUNS + 1);
+    Check(Queue(1201, F2_WRITE_BLOCKS, 10000) == F2_OK && sentRuns == 23 + F2_PLACES && volume.Out.Waiting.Count == F2_WRITE_BUFFERS + 1);
     Shows(1201, F2_WRITE_BLOCKS);
     sendStatus = STATUS_INSUFFICIENT_RESOURCES;
     Check(F2SendPlaces(&volume) == F2_NO_MEMORY && !volume.Out.Failed);
@@ -3234,6 +3293,7 @@ static void PendingWrites(void)
     ULONG logs[3] = {0, 400, 800}, seed = 1;
     for (ULONG i = 0; i < 60000; ++i) {
         ULONG kind = RtlRandomEx(&seed) % 16, log = RtlRandomEx(&seed) % 3, count = 1 + RtlRandomEx(&seed) % (kind == 0 ? 60 : 4);
+        noRequest = RtlRandomEx(&seed) % 8 == 0;
         if (kind < 10) {
             if (logs[log] + count > LOGS_END) logs[log] = 0;
             Check(Queue(logs[log], count, 100000 + 100ull * i) == F2_OK);
@@ -3251,9 +3311,10 @@ static void PendingWrites(void)
         }
     }
     F2DropWrites(&volume);
+    Check(!movingRuns && mostMoving > F2_WRITE_BUFFERS);
     ExFreePoolWithTag(volume.Out.Data, F2_TAG);
     volume.Out.Data = NULL;
-    puts("PASS waiting writes: full runs, two logs, rewritten blocks, changes in place, reads across them, low memory and disk errors.");
+    puts("PASS waiting writes: full runs, two logs, rewritten blocks, changes in place, reads across them, full runs on their way, low memory and disk errors.");
 }
 
 int main(void)
