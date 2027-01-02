@@ -65,6 +65,8 @@ typedef struct {
     PFILE_GET_EA_INFORMATION EaList;
     FILE_ALLOCATED_RANGE_BUFFER Range;
     STARTING_VCN_INPUT_BUFFER Vcn;
+    BOOLEAN Saving; /* The change of this request has to be on the disk when it ends. */
+    BOOLEAN Save; /* It is not yet. */
 } OUTPUT;
 
 C_ASSERT(sizeof(FILE_ALLOCATED_RANGE_BUFFER) == sizeof(F2_RANGE));
@@ -917,6 +919,16 @@ static BOOLEAN MayChange(PIRP irp, PIO_STACK_LOCATION sp)
     }
 }
 
+/* Whether what a program has changed must be on the disk before this ends. */
+static BOOLEAN IsSaving(const F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp)
+{
+    PFILE_OBJECT file = sp->FileObject;
+    const F2_CCB *c = file ? file->FsContext2 : NULL;
+    if (!v->Writable || !c || c->Volume || KeGetCurrentIrql() != PASSIVE_LEVEL) return FALSE;
+    return sp->MajorFunction == IRP_MJ_FLUSH_BUFFERS ||
+        (sp->MajorFunction == IRP_MJ_WRITE && !FlagOn(irp->Flags, IRP_PAGING_IO) && FlagOn(file->Flags, FO_WRITE_THROUGH));
+}
+
 static NTSTATUS VolumeRequest(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp,
                               OUTPUT *out, PULONG_PTR written, PBOOLEAN transferred)
 {
@@ -927,13 +939,18 @@ static NTSTATUS VolumeRequest(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp,
         op == IRP_MJ_WRITE || op == IRP_MJ_SET_INFORMATION || op == IRP_MJ_DIRECTORY_CONTROL)
         v->LastUse = KeQueryInterruptTime();
     if (op == IRP_MJ_SHUTDOWN || op == IRP_MJ_FLUSH_BUFFERS) {
-        if (v->Dismounted || v->DismountPending || v->Removing || v->Retiring) return STATUS_SUCCESS;
+        if (v->Dismounted || v->DismountPending || v->Removing || v->Retiring) {
+            BOOLEAN lost = v->Lost || (v->Writer && f2_is_changed(v->Writer, 0));
+            return lost && op == IRP_MJ_FLUSH_BUFFERS && !IsSystemFlush(irp, sp) ? STATUS_VOLUME_DISMOUNTED : STATUS_SUCCESS;
+        }
         /* Everything was committed when Windows announced it, see MayChange. */
         if (op == IRP_MJ_FLUSH_BUFFERS && IsSystemFlush(irp, sp) && F2IsAsleep(v)) return STATUS_SUCCESS;
         F2_CCB *flushed = file ? file->FsContext2 : NULL;
         NTSTATUS pages = flushed && KeGetCurrentIrql() == PASSIVE_LEVEL ?
             F2WriteAllPages(v, flushed->Volume ? NULL : flushed->Fcb) : STATUS_SUCCESS;
         if (v->Dismounted || v->Removing) return STATUS_VOLUME_DISMOUNTED;
+        out->Save = out->Saving && v->Writer && !v->Stopping && NT_SUCCESS(pages);
+        if (out->Save) return STATUS_SUCCESS;
         NTSTATUS status = F2Commit(v);
         if (!NT_SUCCESS(pages)) return pages;
         /* A write can fail long after its request. Do not call it safe. */
@@ -1029,7 +1046,7 @@ static NTSTATUS VolumeRequest(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp,
     case IRP_MJ_FILE_SYSTEM_CONTROL:
         return FileSystemControl(v, c, irp, sp, out, written);
     case IRP_MJ_WRITE:
-        return F2WriteFile(v, c, irp, sp, out->Data, out->Length, written);
+        return F2WriteFile(v, c, irp, sp, out->Data, out->Length, written, &out->Save);
     case IRP_MJ_SET_VOLUME_INFORMATION:
         if (sp->Parameters.SetVolume.FsInformationClass == FileFsLabelInformation)
             return F2SetLabel(v, sp, irp->AssociatedIrp.SystemBuffer);
@@ -1062,9 +1079,20 @@ static NTSTATUS DispatchVolume(PDEVICE_OBJECT device, PIRP irp, PIO_STACK_LOCATI
         NT_ASSERT(!locked);
         return STATUS_DELETE_PENDING;
     }
+    F2_SAVE wait;
+    F2_SAVE_ROLE role = F2SaveNothing;
+    BOOLEAN pend = FALSE;
+    LARGE_INTEGER position = {0};
     NTSTATUS status = MapOutput(irp, sp, &out);
     if (NT_SUCCESS(status) && !AnswerFast(v, irp, sp, &out, written, &status) &&
         !ReadBeside(v, irp, sp, &out, written)) {
+        out.Saving = IsSaving(v, irp, sp);
+        if (out.Saving) {
+            InterlockedIncrement(&v->SavesInside);
+            /* The program goes on while such a request waits for the disk. */
+            pend = !IoIsOperationSynchronous(irp) && IoGetTopLevelIrp() == irp;
+            position = sp->FileObject->CurrentByteOffset;
+        }
         F2AcquireGate(v);
         if (v->Asleep && MayChange(irp, sp)) F2AwaitChanges(v);
         ULONG event = VolumeEvent(v, irp, sp);
@@ -1107,6 +1135,11 @@ static NTSTATUS DispatchVolume(PDEVICE_OBJECT device, PIRP irp, PIO_STACK_LOCATI
             !FlagOn(irp->Flags, IRP_PAGING_IO) && KeGetCurrentIrql() == PASSIVE_LEVEL &&
             IoGetTopLevelIrp() == irp) F2PurgeLate(v);
         if (v->Dismounted && !v->Retiring && !v->FileObjects) F2ScheduleRetirement(v);
+        if (out.Save && NT_SUCCESS(status)) {
+            if (pend) irp->IoStatus.Information = *written;
+            role = F2JoinSave(v, irp, pend ? NULL : &wait);
+        }
+        if (out.Saving) InterlockedDecrement(&v->SavesInside);
         ExReleaseResourceLite(&v->Gate);
         F2FreeClosed(&closed);
         if (cleanup) {
@@ -1134,6 +1167,19 @@ static NTSTATUS DispatchVolume(PDEVICE_OBJECT device, PIRP irp, PIO_STACK_LOCATI
     }
     if (out.EaList) ExFreePoolWithTag(out.EaList, F2_TAG);
     FreeBuffer(out.Owned);
+    if (role != F2SaveNothing) {
+        if (pend) {
+            if (role == F2SaveAll) F2PostRequest(&v->Threads, irp);
+            *transferred = TRUE;
+            status = STATUS_PENDING;
+        } else if (role == F2SaveAll) {
+            status = F2Save(v);
+        } else {
+            KeWaitForSingleObject(&wait.Done, Executive, KernelMode, FALSE, NULL);
+            status = wait.Status;
+        }
+        if (!NT_SUCCESS(status) && FlagOn(sp->FileObject->Flags, FO_SYNCHRONOUS_IO)) sp->FileObject->CurrentByteOffset = position;
+    }
     ExReleaseRundownProtection(&v->Lifetime);
     return status;
 }
@@ -1262,6 +1308,11 @@ VOID F2EndRead(F2_VCB *v, PIRP irp, BOOLEAN good, uint32_t done)
     (void)Complete(irp, IoGetCurrentIrpStackLocation(irp), STATUS_SUCCESS, done, IO_DISK_INCREMENT);
 }
 
+VOID F2EndSave(PIRP irp, NTSTATUS status)
+{
+    (void)Complete(irp, IoGetCurrentIrpStackLocation(irp), status, irp->IoStatus.Information, IO_DISK_INCREMENT);
+}
+
 /* In a thread of the volume. The file object keeps it until the request is complete. */
 VOID F2FinishPosted(PIRP irp)
 {
@@ -1270,7 +1321,18 @@ VOID F2FinishPosted(PIRP irp)
     BOOLEAN transferred = FALSE;
     FsRtlEnterFileSystem();
     IoSetTopLevelIrp(irp);
-    NTSTATUS status = DispatchVolume(sp->DeviceObject, irp, sp, irp->Tail.Overlay.DriverContext[0], &written, &transferred);
+    NTSTATUS status;
+    if (sp->MajorFunction == IRP_MJ_READ) {
+        status = DispatchVolume(sp->DeviceObject, irp, sp, irp->Tail.Overlay.DriverContext[0], &written, &transferred);
+    } else {
+        /* Everything is done but the checkpoint. */
+        F2_VCB *v = sp->DeviceObject->DeviceExtension;
+        BOOLEAN kept = ExAcquireRundownProtection(&v->Lifetime);
+        NT_ASSERT(kept);
+        status = F2Save(v);
+        written = irp->IoStatus.Information;
+        if (kept) ExReleaseRundownProtection(&v->Lifetime);
+    }
     IoSetTopLevelIrp(NULL);
     FsRtlExitFileSystem();
     NT_ASSERT(!transferred);

@@ -17,7 +17,7 @@ namespace F2FSwinTests
     public sealed class Memory
     {
         const uint Read = 0x80000000, Write = 0x40000000, Delete = 0x10000, Attributes = 0x80;
-        const uint Backup = 0x02000000, NoBuffering = 0x20000000, Overlapped = 0x40000000, Reparse = 0x00200000, AtClose = 0x04000000;
+        const uint Backup = 0x02000000, NoBuffering = 0x20000000, Overlapped = 0x40000000, Reparse = 0x00200000, AtClose = 0x04000000, WriteThrough = 0x80000000;
         const uint New = 1, Existing = 3;
 
         readonly string volume, root;
@@ -530,6 +530,57 @@ namespace F2FSwinTests
             }
         }
 
+        // Threads that save small pieces share checkpoints. If there is no memory
+        // for one, or for the thread that writes it, all of them have to hear it.
+        void Saving()
+        {
+            const int Pages = 8;
+            string name = "saved", path = root + name;
+            byte[] data = Bytes(12 * Pages * 4096);
+            using (Create(name, data)) { }
+            var errors = new List<Exception>();
+            int seed = random.Next(1000000);
+            Thread[] threads = Enumerable.Range(0, 12).Select(id => new Thread(delegate()
+            {
+                IntPtr memory = Marshal.AllocHGlobal(4096 + 64), where = memory + 4096 + 16;
+                var ended = new ManualResetEvent(false);
+                int how = id % 3; // At once, later, or with a flush.
+                try
+                {
+                    var own = new Random(seed + id);
+                    using (SafeFileHandle handle = Open(path, Write, Existing, how == 0 ? WriteThrough : how == 1 ? WriteThrough | Overlapped : 0))
+                        for (int i = 0; i < 8; ++i)
+                        {
+                            var part = new byte[4096];
+                            own.NextBytes(part);
+                            long at = (id * Pages + own.Next(Pages)) * 4096L;
+                            Marshal.Copy(part, 0, memory, part.Length);
+                            Buffer.BlockCopy(part, 0, data, (int)at, part.Length);
+                            uint done = 0;
+                            Do("save " + name, delegate
+                            {
+                                NativeOverlapped place = At(at);
+                                place.EventHandle = ended.SafeWaitHandle.DangerousGetHandle();
+                                Marshal.StructureToPtr(place, where, false);
+                                return (WriteFile(handle, memory, 4096, IntPtr.Zero, where) || Marshal.GetLastWin32Error() == 997) &&
+                                    GetOverlappedResult(handle, where, out done, true);
+                            });
+                            Is(done == 4096, "saved " + done + " bytes");
+                            if (how == 2) Do("flush " + name, () => FlushFileBuffers(handle));
+                        }
+                }
+                catch (Exception error) { lock (errors) errors.Add(error); }
+                finally { Marshal.FreeHGlobal(memory); ended.Dispose(); }
+            })).ToArray();
+            foreach (Thread thread in threads) { thread.IsBackground = true; thread.Start(); }
+            foreach (Thread thread in threads) Is(thread.Join(120000), "a writer hangs");
+            if (errors.Count != 0) throw new IOException(errors.Count + " writers: " + errors[0].Message);
+            files[name] = data;
+            Check(name);
+            Do("delete " + name, () => DeleteFile(path));
+            files.Remove(name);
+        }
+
         // What Linux has written. Compressed and verified files need more memory.
         IEnumerable<string> Walk(string folder)
         {
@@ -619,6 +670,7 @@ namespace F2FSwinTests
             Watching();
             Places();
             Together();
+            Saving();
             Volume();
             Old(6);
         }
@@ -718,6 +770,8 @@ namespace F2FSwinTests
         static extern bool GetOverlappedResult(SafeFileHandle handle, IntPtr where, out uint done, bool wait);
         [DllImport("kernel32.dll", SetLastError = true)]
         static extern bool WriteFile(SafeFileHandle handle, byte[] data, uint bytes, out uint done, ref NativeOverlapped where);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool WriteFile(SafeFileHandle handle, IntPtr data, uint bytes, IntPtr done, IntPtr where);
         [DllImport("kernel32.dll", SetLastError = true)] static extern bool FlushFileBuffers(SafeFileHandle handle);
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         static extern bool GetVolumeInformation(string root, StringBuilder label, int labelSize, out uint serial, out uint longest, out uint flags, StringBuilder system, int systemSize);

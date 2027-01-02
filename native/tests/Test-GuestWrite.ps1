@@ -208,6 +208,7 @@ if ($Phase -eq 'Change') {
     if (![F2FSwinTests.Writes]::Compressed($root)) { 'SKIP a volume without compressed files' }
     Test-ClosedFile
     Test-Offline
+    [F2FSwinTests.Writes]::Saves($root, "\\.\PhysicalDrive$($part[0].DiskNumber)", $part[0].Offset)
     [F2FSwinTests.Writes]::Change($root, $work)
 }
 [F2FSwinTests.Writes]::Compare($root, $work)

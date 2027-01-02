@@ -163,6 +163,7 @@ typedef struct _F2_VCB {
     F2_SCRATCH *Scratch;
     F2_WRITER *Writer; /* NULL when nothing may change (any more). */
     BOOLEAN Writable; /* Fixed at mount, for paths that do not take Gate. */
+    BOOLEAN Lost; /* Some changes never reached the disk. */
     BOOLEAN Discards; /* The disk wants to know which blocks are free. */
     BOOLEAN TrimDue; /* It may not know those from before the mount. */
     BOOLEAN Trimming; /* It is being told about them. */
@@ -184,6 +185,14 @@ typedef struct _F2_VCB {
     PIO_WORKITEM CommitWork;
     volatile LONG CommitQueued;
     BOOLEAN CommitWaits; /* Until the volume is quiet, since nothing has changed. */
+    /* Requests that end with a checkpoint, see F2JoinSave. */
+    LIST_ENTRY Savers; /* IRPs, without the one that writes it. */
+    BOOLEAN SaveBegun; /* There is such a one. */
+    BOOLEAN Unsaved; /* It is still missing for some of them. */
+    volatile LONG SavesJoined; /* How many there are, with that one. */
+    volatile LONG SavesInside; /* More of them that have not made their change yet. */
+    LONG SavesExpected; /* This many will probably come. */
+    ULONGLONG SaveTime; /* What the last checkpoint for them took. */
     ULONGLONG LastUse; /* The interrupt time of the last request for contents or names. */
     struct _F2_LINK_INDEX *LinkIndex;
     ULONG LinkEpoch; /* Changes whenever verification or detach drops the index. */
@@ -384,6 +393,19 @@ BOOLEAN F2PatchBlocks(const F2_VCB *v, const F2_WRITE_RUN *runs, uint64_t block,
 NTSTATUS F2Commit(F2_VCB *v);
 NTSTATUS F2CommitLast(F2_VCB *v); /* Before the disk goes to somebody else. */
 VOID F2CommitAll(BOOLEAN sleep); /* Without Gate. */
+/* A request whose change must be on the disk before it ends calls F2JoinSave
+ * with Gate held. The first one then calls F2Save without Gate, which writes a
+ * checkpoint for all that have joined by then. The others wait for that, or
+ * have become pending if they gave no place to wait, and do not belong to the
+ * caller any more. */
+typedef struct {
+    KEVENT Done;
+    NTSTATUS Status;
+} F2_SAVE;
+typedef enum { F2SaveNothing, F2SaveAll, F2SaveWaits } F2_SAVE_ROLE;
+F2_SAVE_ROLE F2JoinSave(F2_VCB *v, PIRP irp, F2_SAVE *wait);
+NTSTATUS F2Save(F2_VCB *v);
+VOID F2EndSave(PIRP irp, NTSTATUS status); /* Completes a pending one. */
 BOOLEAN F2IsAsleep(F2_VCB *v);
 VOID F2AwaitChanges(F2_VCB *v); /* With Gate, lets go of it. */
 BOOLEAN F2SleepIsOver(F2_VCB *v); /* Waits for that without Gate. */
@@ -398,7 +420,7 @@ NTSTATUS F2CreateFile(F2_VCB *v, PIO_STACK_LOCATION sp, F2_CCB *c, BOOLEAN direc
                       F2_NODE *node);
 NTSTATUS F2Overwrite(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp, F2_CCB *c, const F2_NEW_EA *ea);
 NTSTATUS F2WriteFile(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp, PVOID data, ULONG length,
-                     PULONG_PTR written);
+                     PULONG_PTR written, PBOOLEAN save); /* Whether the caller has to save the change. */
 NTSTATUS F2SetInformation(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp);
 NTSTATUS F2SetLabel(F2_VCB *v, PIO_STACK_LOCATION sp, const FILE_FS_LABEL_INFORMATION *info);
 NTSTATUS F2SetReparse(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp);

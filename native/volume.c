@@ -1119,6 +1119,7 @@ static NTSTATUS MountVolume(PDRIVER_OBJECT driver, PIO_STACK_LOCATION stack)
     InitializeListHead(&v->Handles);
     InitializeListHead(&v->Kept);
     InitializeListHead(&v->Notify);
+    InitializeListHead(&v->Savers);
     ExInitializePushLock(&v->ContentsLock);
     ExInitializePushLock(&v->BlocksLock);
     KeInitializeEvent(&v->ReaderFree, SynchronizationEvent, FALSE);

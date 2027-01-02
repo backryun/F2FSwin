@@ -353,7 +353,8 @@ crash or a power failure, the volume is as it was at the last one. The
 driver writes a checkpoint five seconds after a change, when a program
 flushes a file or [keeps changing the same blocks](#blocks-that-change-again),
 before the volume is locked, taken offline or safely removed, and at shutdown.
-With `FILE_FLAG_WRITE_THROUGH`, each request gets its own.
+With `FILE_FLAG_WRITE_THROUGH`, a request only ends after the next one, which
+[several requests can share](#shared-checkpoints).
 
 Since the blocks only have to be on the disk by then, [the driver](pending.c)
 collects adjacent ones in up to 2 MiB of memory and writes 1 MiB at a time.
@@ -361,7 +362,8 @@ There are two such runs, because names and contents go to different logs.
 Reads take waiting blocks from there. A write that fails may therefore
 belong to a request that succeeded before. The driver then goes back to the
 last checkpoint and accepts no more changes until the next mount, and
-flushing a file fails.
+flushing a file fails. It also fails if the disk went away before all changes
+were on it.
 
 Programs can also [change files through memory](#writable-mappings), as some
 databases do. Explorer and `label` can rename the volume, with up to 32
@@ -395,6 +397,38 @@ cache is updated in place.
 [New-WriteDisk.py](tests/New-WriteDisk.py). It repeats 2,500 random requests
 on NTFS and compares every result and error. The [test record](tests/HyperV.md)
 also covers power failures and disks that are pulled out during writes.
+
+### Shared checkpoints
+
+A checkpoint takes about seven requests to the disk and two flushes, often
+milliseconds. Databases save many small changes, and if every write with
+`FILE_FLAG_WRITE_THROUGH` and every `FlushFileBuffers` had a checkpoint of its
+own, more threads would not save any faster. But one checkpoint contains all
+changes before it. So a request makes its change, lets go of the volume lock,
+and then
+
+1. the first one may wait a moment for others, takes the lock again and writes
+   the checkpoint for all of them,
+2. the others wait until it is done, and all end with its result.
+
+A request on a handle for asynchronous I/O becomes pending instead, so one
+thread can have many of them open. If it is the first one, a
+[thread of the volume](#asynchronous-reads) writes the checkpoint.
+
+While a checkpoint is written, nobody can change anything, so the next requests
+queue for the lock and share the next one. Whoever just got an answer needs a few
+microseconds more. The first request therefore waits until as many have come as
+the last time, or about twice as many if anybody was in the queue then. It gives
+up when none has come for 250 µs or a sixteenth of the time that the last
+checkpoint took, and after 5 ms at most, and the next one expects fewer. A
+program that saves one change after the other, with nobody else, never waits.
+
+Other changes on such handles, for example of the size or the name, still get
+their own checkpoint, and so does the flush of a whole volume.
+
+The [guest test](tests/Test-GuestWrite.cs) reads the number of the newest
+checkpoint from the disk itself before each request and after it. Whatever has
+ended needs a higher number, and many requests may only need a few checkpoints.
 
 ### Writable mappings
 
@@ -1234,7 +1268,9 @@ inner one would wait for a thread that it keeps busy itself.
 
 Requests can be cancelled at any time. A request that the disk already has ends
 with the disk. As on NTFS, a read can fail if the program closes the handle
-before it has ended. Writes still finish before the call returns.
+before it has ended. Only writes that [wait for a checkpoint](#shared-checkpoints)
+become pending, and those cannot be cancelled. All others finish before the call
+returns.
 
 ### Windows file cache
 

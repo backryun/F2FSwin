@@ -46,6 +46,8 @@ public static class Writes {
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern bool ReadFile(SafeFileHandle file, IntPtr buffer, int size, IntPtr read, IntPtr overlapped);
     [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool WriteFile(SafeFileHandle file, IntPtr buffer, int size, IntPtr written, IntPtr overlapped);
+    [DllImport("kernel32.dll", SetLastError = true)]
     static extern bool CancelIoEx(SafeFileHandle file, IntPtr overlapped);
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern IntPtr VirtualAlloc(IntPtr address, IntPtr size, uint type, uint protect);
@@ -1566,12 +1568,22 @@ public static class Writes {
         public long At;
         public int Length, Error, Skip;
         public void Start(SafeFileHandle file, long at, int length, int skip) {
-            At = at; Length = length; Skip = skip;
+            Skip = skip;
+            Error = ReadFile(file, memory + skip, length, IntPtr.Zero, Prepare(at, length)) ? 0 : Marshal.GetLastWin32Error();
+        }
+        // At the end of the file if at is -1.
+        public void Write(SafeFileHandle file, long at, byte[] data) {
+            Marshal.Copy(data, 0, memory, data.Length);
+            Error = WriteFile(file, memory, data.Length, IntPtr.Zero, Prepare(at, data.Length)) ? 0 : Marshal.GetLastWin32Error();
+        }
+        IntPtr Prepare(long at, int length) {
+            At = at; Length = length;
             done.Reset();
             IntPtr where = memory + Room + 4096;
             for (int i = 0; i < 32; i += 8) Marshal.WriteInt64(where, i, i == 0 ? 0x103 : i == 16 ? at : i == 24 ? done.SafeWaitHandle.DangerousGetHandle().ToInt64() : 0);
-            Error = ReadFile(file, memory + skip, length, IntPtr.Zero, where) ? 0 : Marshal.GetLastWin32Error();
+            return where;
         }
+        public bool IsWhole { get { return Marshal.ReadInt64(memory, Room + 4096 + 8) == Length; } }
         public bool IsDone { get { return (Error != 0 && Error != 997) || done.WaitOne(0); } }
         public int End() {
             if (Error != 0 && Error != 997) return Error == 38 ? Ended : Error == 33 ? Locked : Error == 995 ? Cancelled : unchecked((int)0xC0070000) | Error;
@@ -1593,6 +1605,170 @@ public static class Writes {
             return 0;
         }
         public void Dispose() { done.Dispose(); VirtualFree(memory, IntPtr.Zero, 0x8000); }
+    }
+
+    // The checkpoints on the disk itself. One counts once its last block is there,
+    // which has the same number as the first.
+    sealed class Checkpoints : IDisposable {
+        readonly FileStream disk;
+        readonly int block;
+        readonly long first;
+        public Checkpoints(string device, long start) {
+            disk = Raw(device, FileAccess.Read);
+            byte[] super = Read(disk, start, 4096);
+            block = 1 << BitConverter.ToInt32(super, 1024 + 16);
+            first = start + BitConverter.ToUInt32(super, 1024 + 76) * (long)block;
+        }
+        long Look() {
+            long newest = 0;
+            for (int i = 0; i < 2; ++i) {
+                long at = first + i * 512L * block;
+                byte[] head = Read(disk, at, 4096);
+                int count = BitConverter.ToInt32(head, 136);
+                long number = BitConverter.ToInt64(head, 0);
+                if (count > 1 && count <= 512 && BitConverter.ToInt64(Read(disk, at + (count - 1L) * block, 4096), 0) == number) newest = Math.Max(newest, number);
+            }
+            return newest;
+        }
+        // The driver may write both of them while this reads.
+        public long Newest() {
+            for (long last = Look(), now;; last = now) if ((now = Look()) == last && now != 0) return now;
+        }
+        public void Dispose() { disk.Dispose(); }
+    }
+
+    // When a request to save something ends, it has to be on the disk. That takes a
+    // checkpoint, and requests that are open at the same time share it.
+    public static void Saves(string root, string device, long start) {
+        Begin("what programs save is on the disk, with few checkpoints");
+        const uint Direct = 0x20000000, Async = 0x40000000, Through = 0x80000000;
+        const int Threads = 16, Each = 40, Open = 32, Room = 32 * 4096;
+        string path = root + "saves.bin", log = root + "saves.log";
+        byte[] data = Data(41, Threads * Room);
+        File.WriteAllBytes(path, data);
+        File.WriteAllBytes(log, new byte[0]);
+        Func<string, uint, SafeFileHandle> open = (name, flags) => {
+            SafeFileHandle file = CreateFileW(name, 0xC0000000, 7, IntPtr.Zero, 3, flags, IntPtr.Zero);
+            Is(!file.IsInvalid, "open " + Marshal.GetLastWin32Error());
+            return file;
+        };
+        // Returns the number of checkpoints that the threads needed.
+        Func<int, Action<int, Checkpoints>, long> run = (threads, work) => {
+            Exception error = null;
+            using (Checkpoints disk = new Checkpoints(device, start)) {
+                long before = disk.Newest();
+                Thread[] all = Enumerable.Range(0, threads).Select(id => new Thread(() => {
+                    try { using (Checkpoints own = new Checkpoints(device, start)) work(id, own); } catch (Exception e) { error = e; }
+                })).ToArray();
+                foreach (Thread thread in all) thread.Start();
+                foreach (Thread thread in all) thread.Join();
+                if (error != null) throw new Exception(error.Message, error);
+                return disk.Newest() - before;
+            }
+        };
+        // Every thread has a part of the file for itself.
+        Action<int, Checkpoints, bool> save = (id, disk, through) => {
+            Random r = new Random(id);
+            using (FileStream file = new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete, 1, through ? FileOptions.WriteThrough : FileOptions.None))
+            for (int i = 0; i < Each; ++i) {
+                byte[] part = new byte[1 + r.Next(9000)];
+                r.NextBytes(part);
+                int at = id * Room + r.Next(Room - part.Length);
+                Buffer.BlockCopy(part, 0, data, at, part.Length);
+                long before = disk.Newest();
+                file.Position = at;
+                file.Write(part, 0, part.Length);
+                if (!through) file.Flush(true);
+                Is(disk.Newest() > before, (through ? "a write" : "a flush") + " ended before the checkpoint " + (before + 1));
+            }
+        };
+        Request[] all32 = Enumerable.Range(0, Open).Select(x => new Request()).ToArray();
+        int pending = 0;
+        Action<SafeFileHandle, int> begin = (file, seed) => {
+            byte[][] parts = Enumerable.Range(0, Open).Select(k => Data(seed + k, 4096)).ToArray();
+            for (int k = 0; k < Open; ++k) {
+                int at = (k * 16 + seed % 16) * 4096;
+                Buffer.BlockCopy(parts[k], 0, data, at, 4096);
+                all32[k].Write(file, at, parts[k]);
+                Is(all32[k].Error == 0 || all32[k].Error == 997, "an asynchronous write returned " + all32[k].Error);
+                if (all32[k].Error == 997) ++pending;
+            }
+        };
+        try {
+            long alone = run(1, (id, disk) => save(id, disk, true));
+            long written = run(Threads, (id, disk) => save(id, disk, true));
+            long flushed = run(Threads, (id, disk) => save(id, disk, false));
+            long open32 = run(1, (id, disk) => {
+                for (int i = 0; i < 20; ++i) using (SafeFileHandle file = open(path, Async | Through | (i % 2 == 0 ? Direct : 0))) {
+                    long before = disk.Newest();
+                    begin(file, 10000 + 100 * i + i % 16);
+                    foreach (Request q in all32) {
+                        Is(q.End() == 0 && q.IsWhole, "status " + q.End().ToString("X8") + " of an asynchronous write");
+                        Is(disk.Newest() > before, "an asynchronous write ended before the checkpoint " + (before + 1));
+                    }
+                }
+            });
+            Console.WriteLine("       {0} checkpoints for {1} writes, {2} and {3} for {4} of {5} threads, {6} for {7} asynchronous ones, {8} of them pending",
+                alone, Each, written, flushed, Threads * Each, Threads, open32, 20 * Open, pending);
+            Is(written < Threads * Each / 4 && flushed < Threads * Each / 4, "the threads do not share checkpoints");
+            Is(open32 < 20 * Open / 4 && pending > 10 * Open, "asynchronous writes do not share checkpoints");
+            // Whoever waits for them can disappear, and other changes need the disk, too.
+            bool end = false;
+            Exception wrong = null;
+            Thread others = new Thread(() => {
+                try {
+                    for (int i = 0; !end; ++i) {
+                        string one = root + "saves " + i % 5, two = one + " moved";
+                        File.WriteAllBytes(one, Data(i, 5000));
+                        File.Move(one, two);
+                        using (FileStream file = new FileStream(two, FileMode.Open, FileAccess.Write, FileShare.None, 1, FileOptions.WriteThrough)) file.SetLength(i % 9000);
+                        File.Delete(two);
+                    }
+                } catch (Exception e) { wrong = e; }
+            });
+            others.Start();
+            try {
+                for (int i = 0; i < 30; ++i) {
+                    SafeFileHandle file = open(path, Async | Through | (i % 2 == 0 ? Direct : 0));
+                    if (i % 3 == 0) {
+                        begin(file, 20000 + 100 * i);
+                        file.Dispose();
+                    } else if (i % 3 == 1) {
+                        begin(file, 20000 + 100 * i);
+                        CancelIoEx(file, IntPtr.Zero);
+                    } else {
+                        Thread thread = new Thread(() => { try { begin(file, 20000 + 100 * i); } catch (Exception e) { wrong = e; } });
+                        thread.Start();
+                        thread.Join();
+                    }
+                    // The data is in the volume already, so it does not stop any more.
+                    foreach (Request q in all32) Is(q.End() == 0 && q.IsWhole, "status " + q.End().ToString("X8") + " of a write that nobody waited for");
+                    file.Dispose();
+                }
+            } finally { end = true; others.Join(); }
+            if (wrong != null) throw new Exception(wrong.Message, wrong);
+            // At the end of the file, each finds its own place.
+            using (SafeFileHandle file = open(log, Async | Through)) for (int i = 0; i < 10; ++i) {
+                for (int k = 0; k < Open; ++k) all32[k].Write(file, -1, BitConverter.GetBytes(i * Open + k));
+                foreach (Request q in all32) Is(q.End() == 0 && q.IsWhole, "status " + q.End().ToString("X8") + " at the end of the file");
+            }
+            byte[] numbers = File.ReadAllBytes(log);
+            Is(numbers.Length == 40 * Open && Enumerable.Range(0, 10 * Open).Select(i => BitConverter.ToInt32(numbers, 4 * i)).Distinct().Count() == 10 * Open, "writes at the end of the file are missing");
+            // A range that somebody else has locked.
+            using (SafeFileHandle file = open(path, Async | Through))
+            using (FileStream owner = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete, 1)) {
+                owner.Lock(4096, 4096);
+                all32[0].Write(file, 4096, new byte[4096]);
+                Is(all32[0].End() == Request.Locked, "status " + all32[0].End().ToString("X8") + " for a locked range");
+                owner.Unlock(4096, 4096);
+            }
+            Same(path, data);
+        } finally {
+            foreach (Request q in all32) q.Dispose();
+            File.Delete(path);
+            File.Delete(log);
+        }
+        Done();
     }
 
     static void Overlapping(string t, string name) {

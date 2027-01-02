@@ -7,6 +7,10 @@
  * change at once, but only a checkpoint makes it durable. One is due a few
  * seconds after a change. */
 #define COMMIT_DELAY (5ll * 10 * 1000 * 1000)
+/* How long a checkpoint waits for the next request that shares it, and for
+ * all of them. */
+#define SAVE_QUIET (250ull * 10)
+#define SAVE_MOST (5ull * 10 * 1000)
 /* A worn volume gets cleaned after this time without requests, with pauses
  * in between that are longer than the work. */
 #define QUIET_TIME (10ll * 10 * 1000 * 1000)
@@ -290,6 +294,7 @@ static VOID StopWriting(F2_VCB *v)
     F2_WRITER *writer = v->Writer;
     if (!writer) return;
     v->Writer = NULL;
+    v->Lost = TRUE;
     F2DropWrites(v);
     F2DropBlocks(v); /* May hold blocks that never reached the disk. */
     (void)f2_writer_close(writer);
@@ -310,6 +315,7 @@ VOID F2DetachWriter(F2_VCB *v)
     if (!v->Writable) return;
     if (KeCancelTimer(&v->CommitTimer)) InterlockedExchange(&v->CommitQueued, 0);
     F2_WRITER *writer = v->Writer;
+    if (writer && f2_is_changed(writer, 0)) v->Lost = TRUE;
     v->Writer = NULL;
     F2DropWrites(v);
     v->Out.Failed = TRUE;
@@ -458,7 +464,11 @@ static NTSTATUS End(F2_VCB *v, int code)
 /* A checkpoint moves every inode that changed. */
 NTSTATUS F2Commit(F2_VCB *v)
 {
-    if (!v->Writer || !f2_is_changed(v->Writer, 0)) return STATUS_SUCCESS;
+    if (!v->Writer) return STATUS_SUCCESS;
+    if (!f2_is_changed(v->Writer, 0)) {
+        v->Unsaved = FALSE;
+        return STATUS_SUCCESS;
+    }
     NTSTATUS status = Begin(v);
     if (!NT_SUCCESS(status)) return status;
     for (PLIST_ENTRY link = v->Files.Flink; link != &v->Files; link = link->Flink) {
@@ -466,6 +476,7 @@ NTSTATUS F2Commit(F2_VCB *v)
         f->Changed = f->Node.ino && !f->Gone && f2_is_changed(v->Writer, f->Node.ino);
     }
     status = End(v, f2_commit(v->Writer));
+    if (NT_SUCCESS(status)) v->Unsaved = FALSE;
     for (PLIST_ENTRY link = v->Files.Flink; v->Writer && link != &v->Files; link = link->Flink) {
         F2_FCB *f = CONTAINING_RECORD(link, F2_FCB, Link);
         if (f->Changed) Refresh(v, f);
@@ -608,6 +619,82 @@ VOID F2CommitAll(BOOLEAN sleep)
         ExReleaseResourceLite(&v->Gate);
         ExReleaseRundownProtection(&v->Lifetime);
     }
+}
+
+/* A checkpoint takes milliseconds, and one is enough for all changes before it.
+ * So programs that save small changes one by one share it, if they do so from
+ * several threads or with several requests at once. */
+F2_SAVE_ROLE F2JoinSave(F2_VCB *v, PIRP irp, F2_SAVE *wait)
+{
+    if (v->Writer && !f2_is_changed(v->Writer, 0)) return F2SaveNothing;
+    v->Unsaved = TRUE;
+    InterlockedIncrement(&v->SavesJoined);
+    if (!wait) IoMarkIrpPending(irp);
+    if (!v->SaveBegun) {
+        v->SaveBegun = TRUE;
+        return F2SaveAll;
+    }
+    if (wait) KeInitializeEvent(&wait->Done, NotificationEvent, FALSE);
+    irp->Tail.Overlay.DriverContext[0] = wait;
+    InsertTailList(&v->Savers, &irp->Tail.Overlay.ListEntry);
+    return F2SaveWaits;
+}
+
+/* Whoever got an answer from the last checkpoint often has the next request
+ * within microseconds. If the first of them went ahead, the others would have to
+ * wait for two checkpoints. A program that saves one change after the other is
+ * alone each time and never waits here. */
+static VOID AwaitSavers(const F2_VCB *v)
+{
+    ULONG64 counter;
+    const ULONGLONG most = min(v->SaveTime, SAVE_MOST), quiet = min(v->SaveTime / 16, SAVE_QUIET);
+    const ULONGLONG start = KeQueryInterruptTimePrecise(&counter);
+    ULONGLONG now = start, last = start;
+    for (LONG joined = ReadAcquire(&v->SavesJoined); joined < v->SavesExpected && now - start < most && now - last < quiet;) {
+        for (ULONG i = 0; i < 32; ++i) YieldProcessor();
+        now = KeQueryInterruptTimePrecise(&counter);
+        LONG count = ReadAcquire(&v->SavesJoined);
+        if (count != joined || ReadAcquire(&v->SavesInside)) last = now;
+        joined = count;
+    }
+}
+
+NTSTATUS F2Save(F2_VCB *v)
+{
+    LIST_ENTRY others;
+    ULONG64 counter;
+    NTSTATUS status = STATUS_SUCCESS;
+    AwaitSavers(v);
+    F2AcquireGate(v);
+    if (v->Unsaved) F2AwaitChanges(v);
+    if (v->Unsaved) {
+        const ULONGLONG start = KeQueryInterruptTimePrecise(&counter);
+        status = v->Dismounted || v->Removing ? STATUS_VOLUME_DISMOUNTED : F2Commit(v);
+        /* After a failed write, the changes are gone. */
+        if (NT_SUCCESS(status) && v->Unsaved) status = STATUS_IO_DEVICE_ERROR;
+        v->SaveTime = KeQueryInterruptTimePrecise(&counter) - start;
+    }
+    /* Whoever waits for Gate may want to save something, too, and perhaps make
+     * many more requests. If they did not come this time, do not hope for them
+     * right again. */
+    LONG joined = v->SavesJoined, waiting = (LONG)ExGetExclusiveWaiterCount(&v->Gate);
+    v->SavesExpected = waiting && joined >= v->SavesExpected ? 2 * joined + waiting : joined;
+    v->SavesJoined = 0;
+    InitializeListHead(&others);
+    while (!IsListEmpty(&v->Savers)) InsertTailList(&others, RemoveHeadList(&v->Savers));
+    v->SaveBegun = v->Unsaved = FALSE;
+    ExReleaseResourceLite(&v->Gate);
+    while (!IsListEmpty(&others)) {
+        PIRP irp = CONTAINING_RECORD(RemoveHeadList(&others), IRP, Tail.Overlay.ListEntry);
+        F2_SAVE *wait = irp->Tail.Overlay.DriverContext[0];
+        if (!wait) {
+            F2EndSave(irp, status);
+            continue;
+        }
+        wait->Status = status;
+        KeSetEvent(&wait->Done, IO_DISK_INCREMENT, FALSE);
+    }
+    return status;
 }
 
 static NTSTATUS Finish(F2_VCB *v, const FILE_OBJECT *file, NTSTATUS status)
@@ -965,7 +1052,7 @@ static NTSTATUS WriteMapped(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION s
 }
 
 NTSTATUS F2WriteFile(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp, PVOID data, ULONG length,
-                     PULONG_PTR written)
+                     PULONG_PTR written, PBOOLEAN save)
 {
     PFILE_OBJECT file = sp->FileObject;
     F2_FCB *f = c->Fcb;
@@ -1016,7 +1103,8 @@ NTSTATUS F2WriteFile(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp, PVOI
         }
         if (done) Report(v, &c->Name, FILE_NOTIFY_CHANGE_LAST_WRITE |
                          (f->Node.size != before ? FILE_NOTIFY_CHANGE_SIZE : 0), FILE_ACTION_MODIFIED);
-        status = Finish(v, file, status);
+        if (v->Stopping) status = Finish(v, file, status);
+        else *save = BooleanFlagOn(file->Flags, FO_WRITE_THROUGH);
         if (!NT_SUCCESS(status)) __leave;
         if (FlagOn(file->Flags, FO_SYNCHRONOUS_IO)) file->CurrentByteOffset.QuadPart = at.QuadPart + done;
         SetFlag(file->Flags, FO_FILE_MODIFIED);
