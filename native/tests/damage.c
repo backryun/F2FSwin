@@ -672,7 +672,7 @@ static int change_something(F2_VOLUME *v, F2_WRITER *w)
 {
     static const F2_TIME now = { 1800000000, 5 };
     static const uint8_t attribute[16] = { 1, 1, 8, 0, 'x', 1, 2, 3, 4, 5, 6, 7, 8 };
-    uint32_t i = below(known_count), k = below(known_count), done, made = 0, mode = any() & 07777;
+    uint32_t i = below(known_count), k = below(known_count), done = 0, made = 0, mode = any() & 07777;
     uint32_t ino = known_count ? known[i].ino : 3, parent = known_count ? known[i].parent : 3, folder = 3;
     if (known_count && below(2)) folder = known[k].kind == F2_DIR ? known[k].ino : known[k].parent;
     const uint8_t *name = known_count ? known[i].name : (const uint8_t *)"x";
@@ -689,7 +689,8 @@ static int change_something(F2_VOLUME *v, F2_WRITER *w)
         if (below(4)) at %= (known_count ? known[i].size : 0) + 20000;
         uint8_t *data = get(bytes);
         memset(data, (int)any(), bytes);
-        status = f2_write(w, ino, at, data, bytes, &now, &done);
+        status = below(2) ? f2_replace(w, ino, at, data, bytes, &now) : F2_UNSUPPORTED;
+        if (status == F2_UNSUPPORTED) status = f2_write(w, ino, at, data, bytes, &now, &done);
         if (done > bytes) fail("more bytes than there were");
         free(data);
         break;
@@ -724,6 +725,7 @@ static int change_something(F2_VOLUME *v, F2_WRITER *w)
         (void)f2_free_blocks(w);
         (void)f2_is_worn(w);
         (void)f2_is_spent(w);
+        (void)f2_needs_commit(w);
         break;
     }
     default:
@@ -737,7 +739,7 @@ static int change_something(F2_VOLUME *v, F2_WRITER *w)
 
 static void change(F2_VOLUME *v, uint32_t steps)
 {
-    static const F2_WRITE_OPS ops = { write_units, flush_nothing, allocate, release, NULL };
+    static const F2_WRITE_OPS ops = { write_units, write_units, flush_nothing, allocate, release, NULL };
     static const F2_TIME now = { 1800000000, 0 };
     F2_WRITER *w;
     F2_NODE node;

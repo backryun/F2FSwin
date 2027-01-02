@@ -60,6 +60,7 @@ typedef struct {
     uint8_t *page; /* NULL when the node is gone. */
     uint32_t owner[QUOTA_KINDS]; /* Of an inode in the last checkpoint, and what it counted for. */
     uint64_t blocks;
+    uint64_t size; /* Of the file in the last checkpoint. */
 } F2_DIRTY;
 
 /* What one user, group or project has used since the last checkpoint. */
@@ -108,6 +109,7 @@ struct F2_WRITER {
     struct { uint32_t pages, end; int counted; int64_t saved; } cut;
     uint32_t nodes, inodes;
     uint32_t taken; /* Node numbers that are not free before the next commit. */
+    int serious; /* More than the times of files that changed in place. */
     int quota_lost; /* The quota files are wrong, and the next checkpoint says so. */
     int failed;
 };
@@ -130,12 +132,17 @@ static void put64(uint8_t *p, uint64_t value)
     put32(p + 4, (uint32_t)(value >> 32));
 }
 
+/* The parser may still hold what the block had before. */
+static void forget_block(F2_VOLUME *v, uint32_t address)
+{
+    for (uint32_t slot = 0; slot < F2_CACHE_KEYS; ++slot)
+        if (v->scratch_address[slot] == address) v->scratch_valid &= ~(1u << slot);
+}
+
 static int write_fs_block(F2_WRITER *w, uint32_t address, const uint8_t *data)
 {
     uint32_t units = w->v->block_size / F2_BLOCK;
-    /* The parser may still hold what the block had before. */
-    for (uint32_t slot = 0; slot < F2_CACHE_KEYS; ++slot)
-        if (w->v->scratch_address[slot] == address) w->v->scratch_valid &= ~(1u << slot);
+    forget_block(w->v, address);
     return w->ops.write(w->ops.context, (uint64_t)address * units, units, data) == F2_OK ? F2_OK : F2_IO;
 }
 
@@ -551,8 +558,10 @@ static int add_dirty(F2_WRITER *w, F2_DIRTY node, const uint8_t *page, F2_DIRTY 
         if (node.nid == node.ino && node.block) {
             read_owners(page, node.owner);
             node.blocks = le64(page + 24) - 1;
+            node.size = le64(page + 16);
         }
     }
+    w->serious = 1;
     w->dirty[w->dirty_count] = node;
     link_dirty(w, w->dirty_count);
     *out = &w->dirty[w->dirty_count++];
@@ -567,6 +576,7 @@ static void drop_dirty(F2_WRITER *w)
     }
     if (w->bucket) memset(w->bucket, 0, w->dirty_capacity * sizeof(*w->bucket));
     memset(w->pending, 0, sizeof(w->pending));
+    w->serious = 0;
 }
 
 /* The current state of a node. Its page is only for reading and expires
@@ -607,6 +617,7 @@ static int change_node(F2_WRITER *w, uint32_t nid, uint32_t ino, uint32_t offset
         if (status == F2_OK) status = look_node(w, nid, ino, offset, NODE_PAGE, &node);
     }
     if (status != F2_OK) return status;
+    w->serious = 1;
     *out = find_dirty(w, nid);
     return *out ? F2_OK : add_dirty(w, node, node.page, out);
 }
@@ -1086,6 +1097,63 @@ static int write_file(F2_WRITER *w, uint32_t ino, uint64_t offset, const uint8_t
         if (status == F2_OK) *done += bytes;
     }
     if (*done) finish_inode(p, offset + *done > node.size ? offset + *done : node.size, now);
+    return status;
+}
+
+/* Find a page whose block is the same in the last checkpoint. Since a block that
+ * was free then is fresh, and one that was not cannot be taken before the next
+ * commit, a block that is not fresh has always belonged to this page. */
+static int find_saved_page(F2_WRITER *w, const F2_NODE *node, uint64_t page, F2_PLACE *at)
+{
+    int status = find_page(w, node, page, at);
+    if (status != F2_OK) return status;
+    if (!is_written(at->address)) return F2_UNSUPPORTED;
+    status = check_owned(w, w->v, at->address, at->nid[at->depth], at->version, at->slot);
+    return status == F2_OK && is_fresh(w, at->address) ? F2_UNSUPPORTED : status;
+}
+
+/* Only contents change here. The times of the file follow with the next commit,
+ * which nobody has to wait for. */
+static int replace_contents(F2_WRITER *w, uint32_t ino, uint64_t offset, const uint8_t *data,
+                            uint32_t length, const F2_TIME *now)
+{
+    F2_VOLUME *v = w->v;
+    F2_NODE node;
+    F2_DIRTY inode, *changed = NULL;
+    F2_PLACE at;
+    int status = look_node(w, ino, ino, 0, INODE_PAGE, &inode), serious = w->serious;
+    if (status == F2_OK) status = parse_node(w, &inode, &node);
+    if (status != F2_OK) return status;
+    const F2_DIRTY *known = find_dirty(w, ino);
+    /* With another size in the last checkpoint, a crash could hide the new bytes
+     * or show zeros in place of old ones. */
+    if (is_fixed_file(&node, inode.page) || is_quota_file(v, ino) || node.inline_data || node.cluster_pages ||
+        (known && known->size != node.size) || offset > node.size || length > node.size - offset) return F2_UNSUPPORTED;
+    if (check_room(w, data_step, w->keep) != F2_OK) return F2_UNSUPPORTED;
+    uint64_t last = (offset + length - 1) / v->block_size;
+    for (uint64_t page = offset / v->block_size; status == F2_OK && page <= last; ++page)
+        status = find_saved_page(w, &node, page, &at);
+    if (status == F2_OK) status = change_node(w, ino, ino, 0, &changed);
+    w->serious = serious;
+    if (status != F2_OK) return status;
+    for (uint32_t done = 0, bytes; status == F2_OK && done < length; done += bytes) {
+        uint64_t page = (offset + done) / v->block_size;
+        uint32_t within = (uint32_t)((offset + done) % v->block_size);
+        bytes = v->block_size - within < length - done ? v->block_size - within : length - done;
+        uint32_t first = within / F2_BLOCK, end = (within + bytes + F2_BLOCK - 1) / F2_BLOCK;
+        const uint8_t *from = data + done;
+        status = find_saved_page(w, &node, page, &at);
+        if (status == F2_OK && (within % F2_BLOCK || bytes % F2_BLOCK)) {
+            status = read_page(w, &node, page, at.address);
+            memcpy(w->block + within, from, bytes);
+            from = w->block + first * F2_BLOCK;
+        }
+        if (status != F2_OK) break;
+        forget_block(v, at.address);
+        if (w->ops.replace(w->ops.context, (uint64_t)at.address * (v->block_size / F2_BLOCK) + first, end - first, from) != F2_OK)
+            status = F2_IO;
+    }
+    if (status == F2_OK) finish_inode(changed->page, node.size, now);
     return status;
 }
 
@@ -1923,6 +1991,13 @@ int f2_write(F2_WRITER *w, uint32_t ino, uint64_t offset, const uint8_t *data,
     return length ? finish_request(w, write_file(w, ino, offset, data, length, now, done)) : F2_OK;
 }
 
+int f2_replace(F2_WRITER *w, uint32_t ino, uint64_t offset, const uint8_t *data, uint32_t length, const F2_TIME *now)
+{
+    if (w->failed) return F2_IO;
+    w->keep = w->reserved / 2;
+    return length ? finish_request(w, replace_contents(w, ino, offset, data, length, now)) : F2_OK;
+}
+
 int f2_resize(F2_WRITER *w, uint32_t ino, uint64_t size, const F2_TIME *now)
 {
     if (w->failed) return F2_IO;
@@ -2416,6 +2491,11 @@ int f2_set_label(F2_WRITER *w, const uint16_t *label, uint32_t length)
 int f2_is_changed(const F2_WRITER *w, uint32_t ino)
 {
     return ino ? find_dirty(w, ino) != NULL : w->dirty_count != 0;
+}
+
+int f2_needs_commit(const F2_WRITER *w)
+{
+    return w->serious;
 }
 
 int f2_missing_blocks(F2_WRITER *w, uint32_t ino, uint64_t size, uint64_t *blocks)

@@ -2,7 +2,8 @@
 #pragma once
 /* The write engine of the driver, which also works on image files.
  *
- * Nothing that the last checkpoint refers to is overwritten. Data and
+ * Nothing that the last checkpoint refers to is overwritten, except contents on
+ * request, see f2_replace. Data and
  * nodes go to free blocks, NAT and SIT blocks to their unused copies, and
  * the new checkpoint replaces the older pack. Until its last block is on
  * the disk, the volume is exactly the one from the previous checkpoint. */
@@ -15,6 +16,8 @@
 typedef struct {
     /* Synchronous. Blocks are 4 KiB units, like in the read callbacks. */
     int (*write)(void *context, uint64_t block, uint32_t count, const uint8_t *data);
+    /* The same for contents that the last checkpoint has in this place. */
+    int (*replace)(void *context, uint64_t block, uint32_t count, const uint8_t *data);
     /* Make all earlier writes durable before returning. */
     int (*flush)(void *context);
     void *(*allocate)(void *context, uint32_t bytes);
@@ -66,6 +69,14 @@ uint64_t f2_used_blocks(const F2_WRITER *w);
  * writer usable. After any other error only close it. */
 int f2_write(F2_WRITER *w, uint32_t ino, uint64_t offset, const uint8_t *data,
              uint32_t length, const F2_TIME *now, uint32_t *done);
+/* Write contents where the last checkpoint has the old ones, like most other file
+ * systems. Then a flush makes them durable without a commit. F2_UNSUPPORTED, if the
+ * file had another size then, or if something there has no block yet or a new one.
+ * In that case nothing has changed and f2_write can do it. */
+int f2_replace(F2_WRITER *w, uint32_t ino, uint64_t offset, const uint8_t *data, uint32_t length, const F2_TIME *now);
+/* Whether only a commit can make everything durable, except for the times of
+ * files that f2_replace changed. */
+int f2_needs_commit(const F2_WRITER *w);
 /* Set the size of a regular file. New bytes read as zero. All blocks past
  * the smaller of both sizes are freed, preallocated ones as well. After
  * F2_FULL and F2_UNSUPPORTED the size is the old one and the writer usable. */

@@ -66,7 +66,7 @@ typedef struct {
     FILE_ALLOCATED_RANGE_BUFFER Range;
     STARTING_VCN_INPUT_BUFFER Vcn;
     BOOLEAN Saving; /* The change of this request has to be on the disk when it ends. */
-    BOOLEAN Save; /* It is not yet. */
+    F2_NEED Save; /* What that still takes. */
 } OUTPUT;
 
 C_ASSERT(sizeof(FILE_ALLOCATED_RANGE_BUFFER) == sizeof(F2_RANGE));
@@ -949,8 +949,7 @@ static NTSTATUS VolumeRequest(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp,
         NTSTATUS pages = flushed && KeGetCurrentIrql() == PASSIVE_LEVEL ?
             F2WriteAllPages(v, flushed->Volume ? NULL : flushed->Fcb) : STATUS_SUCCESS;
         if (v->Dismounted || v->Removing) return STATUS_VOLUME_DISMOUNTED;
-        out->Save = out->Saving && v->Writer && !v->Stopping && NT_SUCCESS(pages);
-        if (out->Save) return STATUS_SUCCESS;
+        if (out->Saving && v->Writer && !v->Stopping && NT_SUCCESS(pages)) return F2FlushFile(v, flushed, &out->Save);
         NTSTATUS status = F2Commit(v);
         if (!NT_SUCCESS(pages)) return pages;
         /* A write can fail long after its request. Do not call it safe. */
@@ -1135,9 +1134,9 @@ static NTSTATUS DispatchVolume(PDEVICE_OBJECT device, PIRP irp, PIO_STACK_LOCATI
             !FlagOn(irp->Flags, IRP_PAGING_IO) && KeGetCurrentIrql() == PASSIVE_LEVEL &&
             IoGetTopLevelIrp() == irp) F2PurgeLate(v);
         if (v->Dismounted && !v->Retiring && !v->FileObjects) F2ScheduleRetirement(v);
-        if (out.Save && NT_SUCCESS(status)) {
+        if (out.Save != F2NeedNothing && NT_SUCCESS(status)) {
             if (pend) irp->IoStatus.Information = *written;
-            role = F2JoinSave(v, irp, pend ? NULL : &wait);
+            role = F2JoinSave(v, irp, out.Save, pend ? NULL : &wait);
         }
         if (out.Saving) InterlockedDecrement(&v->SavesInside);
         ExReleaseResourceLite(&v->Gate);
@@ -1325,7 +1324,7 @@ VOID F2FinishPosted(PIRP irp)
     if (sp->MajorFunction == IRP_MJ_READ) {
         status = DispatchVolume(sp->DeviceObject, irp, sp, irp->Tail.Overlay.DriverContext[0], &written, &transferred);
     } else {
-        /* Everything is done but the checkpoint. */
+        /* Everything is done but to save it. */
         F2_VCB *v = sp->DeviceObject->DeviceExtension;
         BOOLEAN kept = ExAcquireRundownProtection(&v->Lifetime);
         NT_ASSERT(kept);

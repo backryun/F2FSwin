@@ -9,6 +9,7 @@ from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
 import ctypes as c
 from contextlib import contextmanager
+from copy import copy
 import hashlib
 import lzma
 from pathlib import Path
@@ -102,7 +103,7 @@ def bind_writer(dll):
     dll.f2_remove.restype = c.c_int
     dll.f2_rename.argtypes = [c.c_void_p, *names, *names, c.c_int, c.POINTER(Time)]
     dll.f2_rename.restype = c.c_int
-    dll.open_writer.argtypes = [c.c_void_p, WRITE, FLUSH, c.POINTER(Time), c.POINTER(c.c_void_p)]
+    dll.open_writer.argtypes = [c.c_void_p, WRITE, WRITE, FLUSH, c.POINTER(Time), c.POINTER(c.c_void_p)]
     dll.open_writer.restype = c.c_int
     dll.f2_writer_close.argtypes = [c.c_void_p]
     dll.f2_writer_close.restype = c.c_int
@@ -123,6 +124,8 @@ def bind_writer(dll):
     dll.f2_write.argtypes = [c.c_void_p, c.c_uint32, c.c_uint64, c.c_char_p, c.c_uint32,
                              c.POINTER(Time), c.POINTER(c.c_uint32)]
     dll.f2_write.restype = c.c_int
+    dll.f2_replace.argtypes = [c.c_void_p, c.c_uint32, c.c_uint64, c.c_char_p, c.c_uint32, c.POINTER(Time)]
+    dll.f2_replace.restype = c.c_int
     dll.f2_resize.argtypes = [c.c_void_p, c.c_uint32, c.c_uint64, c.POINTER(Time)]
     dll.f2_resize.restype = c.c_int
     dll.f2_extents.argtypes = [c.c_void_p, c.POINTER(Node), c.POINTER(c.c_uint64), c.c_void_p,
@@ -140,7 +143,7 @@ def bind_writer(dll):
     dll.f2_set_xattrs.restype = c.c_int
     dll.f2_mark_stale.argtypes, dll.f2_mark_stale.restype = [c.c_void_p], None
     dll.f2_volume_dirty.argtypes, dll.f2_volume_dirty.restype = [c.c_void_p], c.c_int
-    for name in ("f2_is_worn", "f2_is_spent"):
+    for name in ("f2_is_worn", "f2_is_spent", "f2_needs_commit"):
         getattr(dll, name).argtypes = [c.c_void_p]
         getattr(dll, name).restype = c.c_int
     dll.f2_commit.argtypes = [c.c_void_p]
@@ -161,6 +164,10 @@ def load(name):
         return source.read()
 
 
+class Replaced(bytes):
+    """New contents for a block that the last checkpoint uses."""
+
+
 class Disk(Image):
     """An image that takes writes. None in the log stands for a flush.
 
@@ -179,6 +186,7 @@ class Disk(Image):
         self.misplaced = []
         self.filled = None, set()  # Segments in use at the last commit of a writer.
         self.write_callback = WRITE(self.write_blocks)
+        self.replace_callback = WRITE(self.replace_blocks)
         self.flush_callback = FLUSH(self.flush)
 
     def failing(self):
@@ -212,6 +220,17 @@ class Disk(Image):
             self.modified[index + i] = block
             if self.log is not None:
                 self.log.append((index + i, block))
+        return OK
+
+    def replace_blocks(self, _context, index, count, data):
+        if self.failing():
+            return IO
+        self.misplaced += set(range(index, index + count)) - self.live
+        raw = c.string_at(data, count * BLOCK_SIZE)
+        for i in range(count):
+            self.modified[index + i] = Replaced(raw[i * BLOCK_SIZE:(i + 1) * BLOCK_SIZE])
+            if self.log is not None:
+                self.log.append((index + i, self.modified[index + i]))
         return OK
 
     def flush(self, _context):
@@ -248,7 +267,7 @@ class Disk(Image):
 def writing(dll, disk, expected=OK, redo=None):
     with opened(dll, disk) as volume:
         writer = c.c_void_p()
-        status = dll.open_writer(volume.handle, disk.write_callback, disk.flush_callback,
+        status = dll.open_writer(volume.handle, disk.write_callback, disk.replace_callback, disk.flush_callback,
                                  c.byref(Time(redo, 700)) if redo else None, c.byref(writer))
         assert status == expected and bool(writer) == (status == OK), ("open writer", status, expected)
         try:
@@ -447,6 +466,7 @@ class Usage:
             assert not any(self.summary_block(log)[self.summary_size() // 8 * 7:-5]), "journal"
         self.read_nat(word(84))
         self.blocks, self.data, self.reserved, self.marks = {}, {}, 0, 0
+        self.owners = {}  # The file and the page of each data block.
         self.inodes, self.names, self.folders = {}, {}, {}
         for nid, (_, ino, _) in sorted(self.nat.items()):
             if nid == ino:
@@ -569,6 +589,7 @@ class Usage:
                 assert at - start == page + slot - first, ("largest mapping", ino, page + slot, at, self.hint)
             self.unused.remove(at)
             self.data[ino] += 1
+            self.owners[at] = ino, page + slot
             if ino in self.quota_pages:
                 self.quota_pages[ino][page + slot] = at
             if not self.cold:
@@ -933,7 +954,7 @@ def test_redo_refused(dll, name):
         with opened(dll, disk) as volume:
             before, writer = saved(volume), c.c_void_p()
             change()
-            assert dll.open_writer(volume.handle, disk.write_callback, disk.flush_callback, c.byref(Time(NOW, 0)),
+            assert dll.open_writer(volume.handle, disk.write_callback, disk.replace_callback, disk.flush_callback, c.byref(Time(NOW, 0)),
                                    c.byref(writer)) == status
             assert bool(writer) == (status == OK) and (status == OK or None not in disk.log)
             dll.f2_writer_close(writer)
@@ -967,7 +988,7 @@ def test_redo_errors(dll, name):
         with opened(dll, disk) as volume:
             writer = c.c_void_p()
             disk.fail_after = fail
-            status = dll.open_writer(volume.handle, disk.write_callback, disk.flush_callback, c.byref(Time(NOW, 0)),
+            status = dll.open_writer(volume.handle, disk.write_callback, disk.replace_callback, disk.flush_callback, c.byref(Time(NOW, 0)),
                                      c.byref(writer))
             disk.fail_after = None
             assert status in (OK, IO) and bool(writer) == (status == OK), status
@@ -1034,6 +1055,7 @@ class Model:
     def __init__(self, volume):
         self.tree = tree(volume)
         self.files, self.refused = {}, []
+        self.replaced = set()  # These have new contents, but all else is as it was.
         seen = set()
         for fields, _ in self.tree.values():
             node = volume.inode(dict(zip(FIELD_NAMES, fields))["ino"])
@@ -1067,10 +1089,13 @@ class Model:
             new_fields, new_data = after[path]
             old, new = dict(zip(FIELD_NAMES, fields)), dict(zip(FIELD_NAMES, new_fields))
             _, contents, now = self.files.get(old["ino"], (None, None, None))
-            if now is None:
+            if now is None and old["ino"] not in self.replaced:
                 assert (new_fields, new_data) == (fields, data), path
                 continue
             contents.check(volume, volume.inode(old["ino"]))
+            if now is None:
+                assert new_fields == fields, path
+                continue
             assert new["mtime"] == new["ctime"] == now * 10_000_000 + 7, (path, new["mtime"], now)
             changing = {"size", "mtime", "ctime", "sparse"}
             if not new["inline_data"]:  # The addresses start one word earlier.
@@ -3582,6 +3607,164 @@ def test_rewriting(dll, name):
     return pages if room else 0
 
 
+def test_replacing(dll, name):
+    """Contents can change where the last checkpoint has them, so that a flush
+    makes them durable. Nothing else may change that way. Whenever the power
+    fails, the disk holds the last checkpoint with the new contents that it got."""
+    disk, rng = Disk(load(name), mixed=name.startswith("worn")), random.Random(name)
+    now, replaced, refused, cuts = c.byref(Time(NOW + 9, 700)), 0, 0, 0
+
+    def replace(ino, offset, data):
+        return dll.f2_replace(writer, ino, offset, data, len(data), now)
+
+    def clone(model):
+        other = copy(model)
+        other.replaced = set(model.replaced)
+        other.files = {ino: [node, copy(contents), when] for ino, (node, contents, when) in model.files.items()}
+        for _, contents, _ in other.files.values():
+            contents.pages = dict(contents.pages)
+        return other
+
+    def put(model, entries):
+        for block, raw in entries:
+            if isinstance(raw, Replaced):
+                ino, page = usage.owners[block // usage.units]
+                contents, at = model.files[ino][1], page * usage.size + block % usage.units * BLOCK_SIZE
+                contents.write(at, raw[:max(0, contents.size - at)])
+                model.replaced.add(ino)
+
+    def cut(entries, kept):
+        """Lose some of what came after the last flush."""
+        nonlocal cuts
+        last = len(entries) - entries[::-1].index(None) if None in entries else 0
+        part = [item for item in entries[:last] if item]
+        part += [item for item in entries[last:] if item and rng.random() < kept]
+        after, expected = Disk(before.data, before.modified | dict(part), disk.mixed), clone(old)
+        put(expected, part)
+        with opened(dll, after) as volume:
+            expected.check(volume)
+            assert volume.volume_info()[0][2] == version
+        if cuts % 5 == 0:
+            Usage(after, version)
+        cuts += 1
+
+    with writing(dll, disk) as (volume, writer):
+        model, usage = Model(volume), commit(dll, disk, writer)
+        size, units = usage.size, usage.units
+        for node in model.refused:
+            assert replace(node.ino, 0, b"x") == UNSUPPORTED
+        assert replace(3, 0, b"x") == UNSUPPORTED
+        plain = [ino for ino, (node, contents, _) in model.files.items()
+                 if contents.size and not node.inline_data and not node.cluster_pages]
+        for step in range(8):
+            before, old, start = disk.copy(), clone(model), len(disk.log)
+            version = volume.volume_info()[0][2]
+            touched, resized, shortest = set(), set(), {}  # Since the last commit.
+            assert not dll.f2_is_changed(writer, 0) and not dll.f2_needs_commit(writer)
+            for _ in range(60):
+                ino = rng.choice(plain if plain and rng.random() < 0.9 else sorted(model.files))
+                node, contents, _ = model.files[ino]
+                # Often at blocks that exist, as these files can be very sparse.
+                pages = sorted(contents.pages) or [0]
+                at = max(0, rng.choice(pages) * BLOCK_SIZE + rng.choice((0, 0, 0, 1, 100, -1, -700)))
+                data = rng.randbytes(rng.choice((1, 512, 4096, 4096, 5000, 16384, 70000)))
+                action = rng.random()
+                if action < 0.1 and step % 2:
+                    write(dll, writer, ino, at, data, now=NOW + 9)
+                    model.write(ino, at, data, NOW + 9)
+                    touched |= {(ino, page) for page in range(at // size, (at + len(data) - 1) // size + 1)}
+                    if contents.size != old.files[ino][1].size:
+                        resized.add(ino)
+                    assert dll.f2_needs_commit(writer)
+                    continue
+                if action < 0.14 and step % 4 == 3:
+                    to = rng.choice((contents.size // 2, contents.size + 5000, old.files[ino][1].size))
+                    resize(dll, writer, ino, to, now=NOW + 9)
+                    model.resize(ino, to, NOW + 9)
+                    shortest[ino] = min(to, shortest.get(ino, to))  # The rest of its last block is new, too.
+                    (resized.add if to != old.files[ino][1].size else resized.discard)(ino)
+                    continue
+                if action < 0.2:
+                    disk.flush(None)
+                    continue
+                if rng.random() < 0.95:
+                    data = data[:max(1, contents.size - at)]
+                log, changed, serious = len(disk.log), dll.f2_is_changed(writer, ino), dll.f2_needs_commit(writer)
+                mine = {(ino, page) for page in range(at // size, (at + len(data) - 1) // size + 1)}
+                places = {owner: block for block, owner in usage.owners.items() if owner in mine}
+                status = replace(ino, at, data)
+                assert dll.f2_needs_commit(writer) == serious
+                if status == OK:
+                    replaced += 1
+                    assert ino not in resized and places.keys() == mine and at + len(data) <= contents.size
+                    model.write(ino, at, data, NOW + 9)
+                    expected = [places[ino, unit // units] * units + unit % units
+                                for unit in range(at // BLOCK_SIZE, (at + len(data) - 1) // BLOCK_SIZE + 1)]
+                    assert [block for block, _ in disk.log[log:]] == expected, (ino, at, len(data))
+                    assert dll.f2_is_changed(writer, ino)
+                else:
+                    refused += 1
+                    assert status == UNSUPPORTED and len(disk.log) == log and dll.f2_is_changed(writer, ino) == changed
+                    assert node.inline_data or node.cluster_pages or at + len(data) > contents.size or ino in resized or \
+                        mine & touched or places.keys() != mine or max(mine)[1] * size + size > shortest.get(ino, 1 << 64), (ino, at, len(data), contents.size)
+            model.check(volume)
+            for kept in (0, 0.5, 1):
+                cut(disk.log[start:], kept)
+            end = rng.randrange(start, len(disk.log) + 1)
+            cut(disk.log[start:end], 0.5)
+            if step == 6:
+                # Cleaning takes blocks to other places, and their contents with them.
+                assert dll.f2_clean(writer, 200) in (OK, FULL)
+                for ino in plain[:20]:
+                    _, contents, _ = model.files[ino]
+                    at = rng.choice(sorted(contents.pages) or [0]) * BLOCK_SIZE
+                    data = rng.randbytes(4096)[:contents.size - at]
+                    if data and replace(ino, at, data) == OK:
+                        model.write(ino, at, data, NOW + 9)
+                model.check(volume)
+                cut(disk.log[start:], 0.5)
+            only = not touched and not shortest and step != 6
+            assert bool(dll.f2_needs_commit(writer)) != only or step == 6
+            if step == 7:
+                break
+            count = len(disk.log)
+            usage_now = commit(dll, disk, writer)
+            # Before its last block is there, a commit changes nothing.
+            stop = [i for i in range(count, len(disk.log)) if disk.log[i] is None]
+            for kept in (0, 0.5, 1):
+                cut(disk.log[start:stop[0]], kept)
+            usage = usage_now
+            model.check(volume)
+        # Without another commit, only the new contents remain.
+        left = [item for item in disk.log[start:] if item]
+    files = old.files
+    put(old, left)
+    with opened(dll, disk.copy()) as volume:
+        old.check(volume)
+    Usage(disk)
+    if not plain:
+        return cuts
+    # A failed write ends it. Each block has the old or the new contents.
+    ino = max(plain, key=lambda ino: len(files[ino][1].pages))
+    contents = files[ino][1]
+    first = next(at for at in sorted(contents.pages) if (at + 1) * BLOCK_SIZE <= contents.size)
+    for fail in range(40):
+        with writing(dll, disk) as (volume, writer):
+            usage = commit(dll, disk, writer)
+            disk.fail_after = fail
+            status = replace(ino, first * BLOCK_SIZE, bytes([fail]) * BLOCK_SIZE)
+            if status != OK:
+                assert status == IO and dll.f2_commit(writer) == IO and replace(ino, 0, b"x") == IO
+            disk.fail_after = None
+        if status == OK:
+            break
+        with opened(dll, disk.copy()) as volume:
+            old.check(volume)
+    assert status == OK and fail, fail
+    assert replaced > 100 and refused > 20, (replaced, refused)
+    return cuts
+
+
 def commits(dll, disk, names, steps=3, changes=8):
     """Several transactions. Returns the tree after each of them."""
     rng, disks = random.Random(7), [disk.copy()]
@@ -3806,6 +3989,7 @@ def main():
         ("test_segments", [*large, *sizes, *quotas], "a volume fills up to the user's share, can still change and empties again"),
         ("test_full_log", large + used, "a commit can end on the last block of a segment"),
         ("test_rewriting", [*large, *sizes, *quotas, *used], "what changes twice before a commit keeps the requests to the disk large"),
+        ("test_replacing", [*large, *sizes, *quotas, *used, "lz4-7.3.8"], "contents that change in place are there after a flush, and nothing else is"),
         ("test_refused_files", sealed, "protected files and sizes out of range are refused"),
         ("test_wrong_owner", ["sample"], "a block of another owner is not replaced or freed"),
         ("test_wrong_summary", ["worn sizes-4096-7.4", "worn sizes-16384-7.4"],

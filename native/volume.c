@@ -157,19 +157,10 @@ static VOID FillRequest(const F2_VCB *v, PIRP request, PMDL mdl, PUCHAR buffer, 
     IoSetCompletionRoutine(request, BlockComplete, event, TRUE, TRUE, TRUE);
 }
 
-/* For readers without Gate. Each outstanding IRP owns a different slice of
- * the reader's buffer, or pages of the output that this MDL describes. Somebody with Gate can mark the disk for verification
- * meanwhile, which must not fail these requests. Whoever gets their data calls
- * F2CheckRequest first. */
-static NTSTATUS PrepareTransfer(const F2_VCB *v, F2_BLOCK_IO *io, uint64_t block, uint32_t count, ULONG skip,
-                                PMDL output, F2_TRANSFER *t)
+/* The buffer is nonpaged, or belongs to the output that this MDL describes. */
+static NTSTATUS AllocateTransfer(const F2_VCB *v, PUCHAR buffer, ULONG bytes, PMDL output, F2_TRANSFER *t)
 {
-    NTSTATUS status = CheckRange(v, block, count);
-    if (!NT_SUCCESS(status)) return status;
-    if (!output && (skip >= io->BounceBlocks || count > io->BounceBlocks - skip))
-        return STATUS_DEVICE_NOT_READY;
-    PUCHAR buffer = (output ? (PUCHAR)MmGetMdlVirtualAddress(output) : (PUCHAR)io->Bounce) + (SIZE_T)skip * F2_BLOCK;
-    t->Bytes = count * F2_BLOCK;
+    t->Bytes = bytes;
     t->Mdl = NULL;
     t->Request = IoAllocateIrp(v->Target->StackSize, FALSE);
     if (!t->Request) return STATUS_INSUFFICIENT_RESOURCES;
@@ -182,8 +173,24 @@ static NTSTATUS PrepareTransfer(const F2_VCB *v, F2_BLOCK_IO *io, uint64_t block
         if (output) IoBuildPartialMdl(output, t->Mdl, buffer, t->Bytes);
         else MmBuildMdlForNonPagedPool(t->Mdl);
     }
-    FillRequest(v, t->Request, t->Mdl, buffer, IRP_MJ_READ, TRUE, block, count, &t->Event);
     return STATUS_SUCCESS;
+}
+
+/* For readers without Gate. Each outstanding IRP owns a different slice of
+ * the reader's buffer, or pages of the output. Somebody with Gate can mark the
+ * disk for verification meanwhile, which must not fail these requests. Whoever
+ * gets their data calls F2CheckRequest first. */
+static NTSTATUS PrepareTransfer(const F2_VCB *v, F2_BLOCK_IO *io, uint64_t block, uint32_t count, ULONG skip,
+                                PMDL output, F2_TRANSFER *t)
+{
+    NTSTATUS status = CheckRange(v, block, count);
+    if (!NT_SUCCESS(status)) return status;
+    if (!output && (skip >= io->BounceBlocks || count > io->BounceBlocks - skip))
+        return STATUS_DEVICE_NOT_READY;
+    PUCHAR buffer = (output ? (PUCHAR)MmGetMdlVirtualAddress(output) : (PUCHAR)io->Bounce) + (SIZE_T)skip * F2_BLOCK;
+    status = AllocateTransfer(v, buffer, count * F2_BLOCK, output, t);
+    if (NT_SUCCESS(status)) FillRequest(v, t->Request, t->Mdl, buffer, IRP_MJ_READ, TRUE, block, count, &t->Event);
+    return status;
 }
 
 static VOID ReleaseTransfer(F2_TRANSFER *t)
@@ -254,6 +261,37 @@ NTSTATUS F2WriteDevice(F2_VCB *v, uint64_t block, uint32_t count, PVOID data)
     return status;
 }
 
+/* Each run has its own request, as far as there is memory for them. */
+NTSTATUS F2WriteRuns(F2_VCB *v, const F2_WRITE_RUN *runs, ULONG count)
+{
+    F2_TRANSFER transfer[16];
+    NTSTATUS result = STATUS_SUCCESS;
+    for (ULONG first = 0; first < count; first += RTL_NUMBER_OF(transfer)) {
+        ULONG part = min(count - first, RTL_NUMBER_OF(transfer)), sent = 0;
+        for (ULONG i = 0; part > 1 && i < part; ++i) {
+            const F2_WRITE_RUN *run = &runs[first + i];
+            PUCHAR data = v->Out.Data + (SIZE_T)run->Data * F2_BLOCK;
+            if (!NT_SUCCESS(CheckRange(v, run->First, run->Count)) ||
+                !NT_SUCCESS(AllocateTransfer(v, data, run->Count * F2_BLOCK, NULL, &transfer[i]))) continue;
+            FillRequest(v, transfer[i].Request, transfer[i].Mdl, data, IRP_MJ_WRITE, FALSE, run->First, run->Count,
+                        &transfer[i].Event);
+            (void)IoCallDriver(v->Target, transfer[i].Request);
+            sent |= 1u << i;
+        }
+        v->GateReads = TRUE;
+        for (ULONG i = 0; i < part; ++i) {
+            const F2_WRITE_RUN *run = &runs[first + i];
+            NTSTATUS status = sent & 1u << i ? FinishTransfer(&transfer[i]) : STATUS_INSUFFICIENT_RESOURCES;
+            if (status == STATUS_INSUFFICIENT_RESOURCES)
+                status = F2WriteDevice(v, run->First, run->Count, v->Out.Data + (SIZE_T)run->Data * F2_BLOCK);
+            if (!NT_SUCCESS(status) && NT_SUCCESS(result)) result = status;
+        }
+        v->GateReads = FALSE;
+    }
+    if (!NT_SUCCESS(result)) v->Io.Status = result;
+    return result;
+}
+
 /* A disk without a cache of its own does not know this request. */
 NTSTATUS F2FlushDevice(F2_VCB *v)
 {
@@ -299,15 +337,15 @@ NTSTATUS F2DiscardBlocks(F2_VCB *v, F2_DISCARD *request, ULONG count)
 int F2ReadDevice(F2_VCB *v, uint64_t block, uint32_t count, uint8_t *out)
 {
     /* Verification must see the disk. It only reads what belongs to the last
-     * checkpoint, which never waits in memory. */
-    if (!v->Verifying && F2PatchBlocks(v, v->Out.Run, block, count, out)) return F2_OK;
+     * checkpoint, and no contents of files. Nothing of that waits in memory. */
+    if (!v->Verifying && F2PatchBlocks(v, &v->Out.Waiting, block, count, out)) return F2_OK;
     if (!count || count > v->Io.BounceBlocks) {
         v->Io.Status = STATUS_DEVICE_NOT_READY;
         return F2_IO;
     }
     ++v->Io.Requests;
     int rc = FinishRead(&v->Io, AskDisk(v, IRP_MJ_READ, v->Verifying, block, count, v->Io.Bounce), count, out);
-    if (rc == F2_OK && !v->Verifying) (void)F2PatchBlocks(v, v->Out.Run, block, count, out);
+    if (rc == F2_OK && !v->Verifying) (void)F2PatchBlocks(v, &v->Out.Waiting, block, count, out);
     return rc;
 }
 
@@ -400,7 +438,7 @@ typedef struct _F2_READER {
     F2_TRANSFER Transfers[F2_MAX_READ_RUNS];
     F2_NODE Node;
     F2_VCB *Volume;
-    F2_WRITE_RUN Out[F2_WRITE_RUNS]; /* What the disk did not have when this read began. */
+    F2_WAITING Out; /* What the disk did not have when this read began. */
     ULONG Index;
     BOOLEAN CanGrow;
     ULONG Epoch;
@@ -418,7 +456,7 @@ static int PrivateDevice(void *context, uint64_t block, uint32_t count, uint8_t 
 {
     F2_READER *reader = context;
     F2_TRANSFER transfer;
-    if (F2PatchBlocks(reader->Volume, reader->Out, block, count, out)) return F2_OK;
+    if (F2PatchBlocks(reader->Volume, &reader->Out, block, count, out)) return F2_OK;
     /* Without a copy on the way. Output and Data begin on a page. */
     PMDL output = reader->Output;
     SIZE_T skip = output ? (SIZE_T)(out - reader->Data) : 0;
@@ -437,7 +475,7 @@ static int PrivateDevice(void *context, uint64_t block, uint32_t count, uint8_t 
     ++reader->Io.Requests;
     (void)IoCallDriver(reader->Volume->Target, transfer.Request);
     int rc = FinishRead(&reader->Io, FinishTransfer(&transfer), count, output ? NULL : out);
-    if (rc == F2_OK) (void)F2PatchBlocks(reader->Volume, reader->Out, block, count, out);
+    if (rc == F2_OK) (void)F2PatchBlocks(reader->Volume, &reader->Out, block, count, out);
     return rc;
 }
 
@@ -495,7 +533,7 @@ static int PrivateRuns(void *context, const F2_READ_RUN *runs, uint32_t count,
     for (ULONG i = 0; i < sent; ++i) {
         NTSTATUS status = FinishTransfer(&slots[i]);
         if (!NT_SUCCESS(status) && NT_SUCCESS(io->Status)) io->Status = status;
-        (void)F2PatchBlocks(reader->Volume, reader->Out, (uint64_t)runs[i].first * units, runs[i].count * units,
+        (void)F2PatchBlocks(reader->Volume, &reader->Out, (uint64_t)runs[i].first * units, runs[i].count * units,
                             (PUCHAR)io->Bounce + skip * F2_BLOCK);
         skip += runs[i].count * units;
     }
@@ -601,7 +639,8 @@ static F2_READER *PrepareReader(F2_VCB *v, ULONG i, const F2_NODE *node, uint64_
     } else if (reader->Epoch != v->ReadEpoch) {
         CopyVolume(v, reader);
     }
-    RtlCopyMemory(reader->Out, v->Out.Run, sizeof(reader->Out));
+    reader->Out.Count = v->Out.Waiting.Count;
+    RtlCopyMemory(reader->Out.Run, v->Out.Waiting.Run, reader->Out.Count * sizeof(reader->Out.Run[0]));
     reader->Node = *node;
     reader->Output = NULL;
     reader->Fs.straight_limit = 0;
@@ -818,7 +857,7 @@ static NTSTATUS ReadDone(PDEVICE_OBJECT device, PIRP request, PVOID context)
     PIRP irp = reader->Request;
     const uint32_t done = reader->Done;
     BOOLEAN good = NT_SUCCESS(request->IoStatus.Status) && request->IoStatus.Information == t->Bytes;
-    if (good) (void)F2PatchBlocks(v, reader->Out, reader->Later.Block, reader->Later.Count, reader->Later.Data);
+    if (good) (void)F2PatchBlocks(v, &reader->Out, reader->Later.Block, reader->Later.Count, reader->Later.Data);
     ReleaseTransfer(t);
     ReleaseReader(v, reader);
     F2EndRead(v, irp, good, done);

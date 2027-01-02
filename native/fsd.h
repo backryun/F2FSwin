@@ -44,6 +44,7 @@ typedef struct _F2_FCB {
      * handles use these pages. Set with Resource held exclusively and Gate. */
     BOOLEAN PagesLead;
     ULONGLONG Promised; /* Blocks that the engine keeps for the holes of such a file. */
+    ULONG InPlace; /* So many bytes may change in place before somebody saves the file again. */
     UCHAR DeleteName[F2_NAME_MAX];
     ULONG DeleteBytes, DeleteParent;
     F2_NODE Node; /* Changes under Gate, and only on a writable volume. */
@@ -104,8 +105,12 @@ VOID F2FinishPosted(PIRP irp); /* Called by a thread. */
 
 #define F2_WRITE_BLOCKS 256u
 #define F2_WRITE_RUNS 2u
+#define F2_PLACES 64u /* Runs of blocks that wait to change in place. */
 #define F2_MAX_READERS 32u
-typedef struct { uint64_t First; ULONG Count; } F2_WRITE_RUN;
+typedef struct { uint64_t First; ULONG Count, Data; } F2_WRITE_RUN; /* Data is the first of its blocks in memory. */
+typedef struct { ULONG Count; F2_WRITE_RUN Run[F2_WRITE_RUNS + F2_PLACES]; } F2_WAITING; /* See pending.c. */
+/* What makes a change durable. */
+typedef enum { F2NeedNothing, F2NeedFlush, F2NeedCheckpoint } F2_NEED;
 #define F2_STREAM_BUCKETS 512u
 #define F2_INODE_BUCKETS 64u
 #define F2_INLINE_PAGES 48u
@@ -175,9 +180,10 @@ typedef struct _F2_VCB {
     ULONG ReadEpoch; /* Private readers copy the volume again when it differs. */
     struct {
         PUCHAR Data;
-        F2_WRITE_RUN Run[F2_WRITE_RUNS];
+        F2_WAITING Waiting;
         ULONG Last; /* The run that grew last. */
         BOOLEAN Failed;
+        BOOLEAN Unflushed; /* The disk may have blocks that changed in place in its cache only. */
     } Out;
     LIST_ENTRY MountLink;
     KTIMER CommitTimer;
@@ -185,14 +191,14 @@ typedef struct _F2_VCB {
     PIO_WORKITEM CommitWork;
     volatile LONG CommitQueued;
     BOOLEAN CommitWaits; /* Until the volume is quiet, since nothing has changed. */
-    /* Requests that end with a checkpoint, see F2JoinSave. */
-    LIST_ENTRY Savers; /* IRPs, without the one that writes it. */
+    /* Requests that end when their change is on the disk, see F2JoinSave. */
+    LIST_ENTRY Savers; /* IRPs, without the one that saves for all. */
     BOOLEAN SaveBegun; /* There is such a one. */
-    BOOLEAN Unsaved; /* It is still missing for some of them. */
+    F2_NEED Unsaved; /* What is still missing for some of them. */
     volatile LONG SavesJoined; /* How many there are, with that one. */
     volatile LONG SavesInside; /* More of them that have not made their change yet. */
     LONG SavesExpected; /* This many will probably come. */
-    ULONGLONG SaveTime; /* What the last checkpoint for them took. */
+    ULONGLONG SaveTime; /* What the last time took. */
     ULONGLONG LastUse; /* The interrupt time of the last request for contents or names. */
     struct _F2_LINK_INDEX *LinkIndex;
     ULONG LinkEpoch; /* Changes whenever verification or detach drops the index. */
@@ -325,6 +331,7 @@ int F2CachedRead(F2_VCB *v, const F2_BLOCK_IO *io, F2_READ_BLOCKS read, void *co
                  uint64_t block, uint32_t count, uint8_t *out);
 int F2ReadDevice(F2_VCB *v, uint64_t block, uint32_t count, uint8_t *out);
 NTSTATUS F2WriteDevice(F2_VCB *v, uint64_t block, uint32_t count, PVOID data);
+NTSTATUS F2WriteRuns(F2_VCB *v, const F2_WRITE_RUN *runs, ULONG count); /* At once and in any order. */
 NTSTATUS F2FlushDevice(F2_VCB *v);
 BOOLEAN F2IsDiskWritable(F2_VCB *v);
 typedef struct {
@@ -384,26 +391,34 @@ BOOLEAN F2SupportsWrites(VOID);
 NTSTATUS F2AttachWriter(PDEVICE_OBJECT device); /* During the mount. The rest needs Gate. */
 VOID F2DetachWriter(F2_VCB *v);
 /* Blocks wait in memory until a run is full. Send them before anything reads
- * the disk without Gate, and before a flush. */
+ * the disk without Gate, and before a flush. Those that change in place wait
+ * apart from the others. */
+BOOLEAN F2PrepareWrites(F2_VCB *v);
 int F2QueueWrites(F2_VCB *v, uint64_t block, uint32_t count, const uint8_t *data);
-int F2SendWrites(F2_VCB *v);
+int F2QueuePlaces(F2_VCB *v, uint64_t block, uint32_t count, const uint8_t *data);
+int F2SendWrites(F2_VCB *v); /* All. */
+int F2SendPlaces(F2_VCB *v);
 VOID F2DropWrites(F2_VCB *v);
+static __inline BOOLEAN F2HasPlaces(const F2_VCB *v) /* That are not safe yet. */
+{
+    return v->Out.Unflushed || v->Out.Waiting.Count > F2_WRITE_RUNS;
+}
 VOID F2FreeRecovery(F2_VOLUME *fs);
-BOOLEAN F2PatchBlocks(const F2_VCB *v, const F2_WRITE_RUN *runs, uint64_t block, uint32_t count, uint8_t *out);
+BOOLEAN F2PatchBlocks(const F2_VCB *v, const F2_WAITING *waiting, uint64_t block, uint32_t count, uint8_t *out);
 NTSTATUS F2Commit(F2_VCB *v);
 NTSTATUS F2CommitLast(F2_VCB *v); /* Before the disk goes to somebody else. */
 VOID F2CommitAll(BOOLEAN sleep); /* Without Gate. */
 /* A request whose change must be on the disk before it ends calls F2JoinSave
- * with Gate held. The first one then calls F2Save without Gate, which writes a
- * checkpoint for all that have joined by then. The others wait for that, or
- * have become pending if they gave no place to wait, and do not belong to the
- * caller any more. */
+ * with Gate held. The first one then calls F2Save without Gate, which does what
+ * all need that have joined by then. The others wait for that, or have become
+ * pending if they gave no place to wait, and do not belong to the caller any
+ * more. */
 typedef struct {
     KEVENT Done;
     NTSTATUS Status;
 } F2_SAVE;
 typedef enum { F2SaveNothing, F2SaveAll, F2SaveWaits } F2_SAVE_ROLE;
-F2_SAVE_ROLE F2JoinSave(F2_VCB *v, PIRP irp, F2_SAVE *wait);
+F2_SAVE_ROLE F2JoinSave(F2_VCB *v, PIRP irp, F2_NEED need, F2_SAVE *wait);
 NTSTATUS F2Save(F2_VCB *v);
 VOID F2EndSave(PIRP irp, NTSTATUS status); /* Completes a pending one. */
 BOOLEAN F2IsAsleep(F2_VCB *v);
@@ -420,7 +435,8 @@ NTSTATUS F2CreateFile(F2_VCB *v, PIO_STACK_LOCATION sp, F2_CCB *c, BOOLEAN direc
                       F2_NODE *node);
 NTSTATUS F2Overwrite(F2_VCB *v, PIRP irp, PIO_STACK_LOCATION sp, F2_CCB *c, const F2_NEW_EA *ea);
 NTSTATUS F2WriteFile(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp, PVOID data, ULONG length,
-                     PULONG_PTR written, PBOOLEAN save); /* Whether the caller has to save the change. */
+                     PULONG_PTR written, F2_NEED *save); /* What the caller still has to do. */
+NTSTATUS F2FlushFile(F2_VCB *v, F2_CCB *c, F2_NEED *save); /* After its pages were written. */
 NTSTATUS F2SetInformation(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp);
 NTSTATUS F2SetLabel(F2_VCB *v, PIO_STACK_LOCATION sp, const FILE_FS_LABEL_INFORMATION *info);
 NTSTATUS F2SetReparse(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp);

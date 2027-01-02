@@ -349,12 +349,13 @@ control list of the folder says otherwise. Windows permissions do not exist
 here: every user of the PC can change every file.
 
 Data goes to free blocks and only counts from the next checkpoint. After a
-crash or a power failure, the volume is as it was at the last one. The
+crash or a power failure, the volume is as it was at the last one, apart from
+what programs have [saved in place](#saving-in-place) since then. The
 driver writes a checkpoint five seconds after a change, when a program
 flushes a file or [keeps changing the same blocks](#blocks-that-change-again),
 before the volume is locked, taken offline or safely removed, and at shutdown.
-With `FILE_FLAG_WRITE_THROUGH`, a request only ends after the next one, which
-[several requests can share](#shared-checkpoints).
+With `FILE_FLAG_WRITE_THROUGH`, a request only ends when its change is on the
+disk. [Several requests can share](#shared-checkpoints) what that takes.
 
 Since the blocks only have to be on the disk by then, [the driver](pending.c)
 collects adjacent ones in up to 2 MiB of memory and writes 1 MiB at a time.
@@ -398,37 +399,67 @@ cache is updated in place.
 on NTFS and compares every result and error. The [test record](tests/HyperV.md)
 also covers power failures and disks that are pulled out during writes.
 
+### Saving in place
+
+A checkpoint needs about seven requests to the disk and two flushes, and each
+flush can take milliseconds. Databases mostly save new contents for blocks that
+their files already have. For that, one flush is enough, if the contents go
+where the last checkpoint has the old ones. NTFS does the same, and Linux does it
+for small changes that a program saves.
+
+A write with `FILE_FLAG_WRITE_THROUGH` goes there if the file already had its
+present size at the last checkpoint and all blocks of the range are still those
+from then. Otherwise it takes a checkpoint. After `FlushFileBuffers`, the next
+256 KiB that change in the file go there as well, because the program will
+probably flush it again. Such a flush only needs no checkpoint if nothing else on
+the volume has changed, since it has to save everything that came before.
+
+Some things are different then:
+
+* If the power fails during such a request, some of its blocks can be new and
+  others old, as on NTFS. What was saved before is complete.
+* The new times of the file follow with the next checkpoint, within five seconds.
+  After a crash, a file can have newer contents than its time says.
+
+The blocks wait in another 1 MiB of memory, where readers find them, and go to
+the disk all at once before the flush.
+
+The driver does not ask the disk to write straight through its cache, which
+would be much faster where it works. The SSD and the virtual disk in our tests say
+that they cannot do it. Windows still accepts such requests there, and NTFS sends
+them for `FILE_FLAG_WRITE_THROUGH`. They end as quickly as all others, with the
+data in a cache that loses it without power.
+
 ### Shared checkpoints
 
-A checkpoint takes about seven requests to the disk and two flushes, often
-milliseconds. Databases save many small changes, and if every write with
-`FILE_FLAG_WRITE_THROUGH` and every `FlushFileBuffers` had a checkpoint of its
-own, more threads would not save any faster. But one checkpoint contains all
-changes before it. So a request makes its change, lets go of the volume lock,
-and then
+If every write with `FILE_FLAG_WRITE_THROUGH` and every `FlushFileBuffers` had a
+checkpoint or a flush of its own, more threads would not save any faster. But one
+contains all changes before it. So a request makes its change, lets go of the
+volume lock, and then
 
-1. the first one may wait a moment for others, takes the lock again and writes
-   the checkpoint for all of them,
+1. the first one may wait a moment for others, takes the lock again and does what
+   all of them need, a flush or a checkpoint,
 2. the others wait until it is done, and all end with its result.
 
 A request on a handle for asynchronous I/O becomes pending instead, so one
 thread can have many of them open. If it is the first one, a
-[thread of the volume](#asynchronous-reads) writes the checkpoint.
+[thread of the volume](#asynchronous-reads) does the rest.
 
-While a checkpoint is written, nobody can change anything, so the next requests
-queue for the lock and share the next one. Whoever just got an answer needs a few
-microseconds more. The first request therefore waits until as many have come as
-the last time, or about twice as many if anybody was in the queue then. It gives
-up when none has come for 250 µs or a sixteenth of the time that the last
-checkpoint took, and after 5 ms at most, and the next one expects fewer. A
-program that saves one change after the other, with nobody else, never waits.
+Nobody can change anything meanwhile, so the next requests queue for the lock
+and share the next one. Whoever just got an answer needs a few microseconds more.
+The first request therefore waits until as many have come as the last time, or
+about twice as many if anybody was in the queue then. It gives up when none has
+come for 250 µs or a sixteenth of the time that it took the last time, and after
+5 ms at most, and the next one expects fewer. A program that saves one change
+after the other, with nobody else, never waits.
 
 Other changes on such handles, for example of the size or the name, still get
 their own checkpoint, and so does the flush of a whole volume.
 
 The [guest test](tests/Test-GuestWrite.cs) reads the number of the newest
 checkpoint from the disk itself before each request and after it. Whatever has
-ended needs a higher number, and many requests may only need a few checkpoints.
+ended needs a higher number, or the disk has the new contents in the blocks of
+the file. Many requests may only need a few checkpoints.
 
 ### Writable mappings
 
@@ -569,8 +600,11 @@ compiled in place of `f2core.c`, whose private helpers it includes. The core
 tests use the same code on image files.
 
 `f2_write` writes to a regular file and lets it grow, and `f2_resize` sets
-its size. `f2_create`, `f2_link`, `f2_remove` and `f2_rename` change the names
-of files and directories, and `f2_set_status` changes times and permissions.
+its size. `f2_replace` changes contents [in place](#saving-in-place), if the last
+checkpoint has the same blocks for them, and `f2_needs_commit` tells whether
+there are other changes. `f2_create`, `f2_link`, `f2_remove` and `f2_rename`
+change the names of files and directories, and `f2_set_status` changes times and
+permissions.
 `f2_make_symlink` turns an empty file or directory into a symbolic link.
 `f2_promise` keeps blocks free for files that can no longer be refused any.
 `f2_take_stale` names segments that the disk may discard, after
@@ -592,9 +626,10 @@ for the current version of a node and for the owner of a data block, and
 uses the checkpoint for all other nodes.
 
 Until step 4 completes, the disk still holds the previous checkpoint and
-everything it refers to. A block that becomes free is not taken again
-before the next commit. Each checkpoint is marked as a clean unmount, and
-the nodes carry version zero, so there is never a log to roll forward.
+everything it refers to. Only `f2_replace` changes contents there. A block that
+becomes free is not taken again before the next commit. Each checkpoint is
+marked as a clean unmount, and the nodes carry version zero, so there is never a
+log to roll forward.
 
 As long as there are enough free segments, a log fills one after the other.
 When only a few more than the reserve in the checkpoint are left, the logs
@@ -657,7 +692,8 @@ name in the volume and compare the result with the NAT, SIT, SSA, link
 counts and all other counters. They stop the recorded writes at many
 points, drop some of the unflushed blocks, tear the last block within its
 sectors and fail each read, write and flush in turn. No write may touch a
-block that the last checkpoint uses. Two
+block that the last checkpoint uses, except for new contents of the same page of
+the same file. Two
 [images from Linux 7.4](../tests/fixtures/sizes-7.4.txt) have files with
 preallocated blocks and with every kind of address node, and
 [two more](../tests/fixtures/quota-7.4.txt) count for many users, groups and

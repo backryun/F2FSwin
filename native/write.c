@@ -5,10 +5,14 @@
  * engine, not through the Windows cache, unless a program has mapped the file.
  * Readers without Gate finish before anything changes. The engine shows every
  * change at once, but only a checkpoint makes it durable. One is due a few
- * seconds after a change. */
+ * seconds after a change. New contents of blocks that the last checkpoint uses
+ * can also go there, and then a flush is enough. */
 #define COMMIT_DELAY (5ll * 10 * 1000 * 1000)
-/* How long a checkpoint waits for the next request that shares it, and for
- * all of them. */
+/* After somebody has saved a file, he may do so again. Until then, this much of
+ * it changes in place. */
+#define IN_PLACE_BYTES (256u * 1024)
+/* How long a request that saves something waits for the next one to share
+ * that, and for all of them. */
 #define SAVE_QUIET (250ull * 10)
 #define SAVE_MOST (5ull * 10 * 1000)
 /* A worn volume gets cleaned after this time without requests, with pauses
@@ -160,10 +164,20 @@ static int WriteBlocks(void *context, uint64_t block, uint32_t count, const uint
     return F2_OK;
 }
 
+static int ReplaceBlocks(void *context, uint64_t block, uint32_t count, const uint8_t *data)
+{
+    F2_VCB *v = context;
+    if (F2QueuePlaces(v, block, count, data) != F2_OK) return F2_IO;
+    F2UpdateBlocks(v, block, count, data);
+    return F2_OK;
+}
+
 static int Flush(void *context)
 {
     F2_VCB *v = context;
-    return F2SendWrites(v) == F2_OK && NT_SUCCESS(F2FlushDevice(v)) ? F2_OK : F2_IO;
+    if (F2SendWrites(v) != F2_OK || !NT_SUCCESS(F2FlushDevice(v))) return F2_IO;
+    v->Out.Unflushed = FALSE;
+    return F2_OK;
 }
 
 static void *Allocate(void *context, uint32_t bytes)
@@ -234,11 +248,10 @@ NTSTATUS F2AttachWriter(PDEVICE_OBJECT device)
     if (Ready && !NT_SUCCESS(WhatIsAllowed(v->Fs.uuid, &allowed))) return STATUS_INSUFFICIENT_RESOURCES;
     if (allowed == ALLOW_NOTHING || !F2IsDiskWritable(v)) return STATUS_SUCCESS;
     v->CommitWork = IoAllocateWorkItem(device);
-    v->Out.Data = ExAllocatePool2(POOL_FLAG_NON_PAGED, F2_WRITE_RUNS * F2_WRITE_BLOCKS * F2_BLOCK, F2_TAG);
-    if (!v->CommitWork || !v->Out.Data) return STATUS_INSUFFICIENT_RESOURCES;
+    if (!v->CommitWork || !F2PrepareWrites(v)) return STATUS_INSUFFICIENT_RESOURCES;
     KeInitializeTimer(&v->CommitTimer);
     KeInitializeDpc(&v->CommitDpc, CommitDpc, v);
-    F2_WRITE_OPS ops = {WriteBlocks, Flush, Allocate, Release, v};
+    F2_WRITE_OPS ops = {WriteBlocks, ReplaceBlocks, Flush, Allocate, Release, v};
     F2_TIME now = Now();
     BOOLEAN recover = allowed == ALLOW_RECOVERY;
     allowed = ALLOW_WRITING;
@@ -405,6 +418,15 @@ static NTSTATUS CheckDisk(F2_VCB *v)
     return FlagOn(v->Vpb->RealDevice->Flags, DO_VERIFY_VOLUME) ? F2Verify(v, v->Vpb) : STATUS_SUCCESS;
 }
 
+static VOID AwaitReaders(F2_VCB *v)
+{
+    v->GateReads = TRUE;
+    ExWaitForRundownProtectionRelease(&v->Reads);
+    v->GateReads = FALSE;
+    ExReInitializeRundownProtection(&v->Reads);
+    ++v->ReadEpoch;
+}
+
 /* This can compare the volume with the disk again, which frees all streams
  * without a handle. Look them up afterwards. */
 static NTSTATUS Begin(F2_VCB *v)
@@ -412,13 +434,8 @@ static NTSTATUS Begin(F2_VCB *v)
     if (!v->Writer) return STATUS_MEDIA_WRITE_PROTECTED;
     if (KeGetCurrentIrql() > APC_LEVEL) return STATUS_INVALID_DEVICE_REQUEST;
     NTSTATUS status = CheckDisk(v);
-    if (!NT_SUCCESS(status)) return status;
-    v->GateReads = TRUE;
-    ExWaitForRundownProtectionRelease(&v->Reads);
-    v->GateReads = FALSE;
-    ExReInitializeRundownProtection(&v->Reads);
-    ++v->ReadEpoch;
-    return STATUS_SUCCESS;
+    if (NT_SUCCESS(status)) AwaitReaders(v);
+    return status;
 }
 
 /* What the engine said about a change. */
@@ -466,7 +483,7 @@ NTSTATUS F2Commit(F2_VCB *v)
 {
     if (!v->Writer) return STATUS_SUCCESS;
     if (!f2_is_changed(v->Writer, 0)) {
-        v->Unsaved = FALSE;
+        v->Unsaved = F2NeedNothing;
         return STATUS_SUCCESS;
     }
     NTSTATUS status = Begin(v);
@@ -476,12 +493,29 @@ NTSTATUS F2Commit(F2_VCB *v)
         f->Changed = f->Node.ino && !f->Gone && f2_is_changed(v->Writer, f->Node.ino);
     }
     status = End(v, f2_commit(v->Writer));
-    if (NT_SUCCESS(status)) v->Unsaved = FALSE;
+    if (NT_SUCCESS(status)) v->Unsaved = F2NeedNothing;
     for (PLIST_ENTRY link = v->Files.Flink; v->Writer && link != &v->Files; link = link->Flink) {
         F2_FCB *f = CONTAINING_RECORD(link, F2_FCB, Link);
         if (f->Changed) Refresh(v, f);
     }
     return status;
+}
+
+/* For contents that changed in place. The times of their files wait for the next
+ * checkpoint. Readers do not notice, unless it fails. */
+static NTSTATUS StorePlaces(F2_VCB *v)
+{
+    NTSTATUS status = v->Writer ? CheckDisk(v) : STATUS_SUCCESS;
+    if (!NT_SUCCESS(status) || !v->Writer) return status;
+    int code = F2SendPlaces(v);
+    if (code == F2_OK && !NT_SUCCESS(F2FlushDevice(v))) code = F2_IO;
+    if (code != F2_OK) {
+        AwaitReaders(v);
+        return Check(v, code);
+    }
+    v->Out.Unflushed = FALSE;
+    v->Unsaved = F2NeedNothing;
+    return STATUS_SUCCESS;
 }
 
 /* Longer than the work since then took, so that others get the disk, too. */
@@ -621,13 +655,13 @@ VOID F2CommitAll(BOOLEAN sleep)
     }
 }
 
-/* A checkpoint takes milliseconds, and one is enough for all changes before it.
- * So programs that save small changes one by one share it, if they do so from
- * several threads or with several requests at once. */
-F2_SAVE_ROLE F2JoinSave(F2_VCB *v, PIRP irp, F2_SAVE *wait)
+/* A flush takes milliseconds, and a checkpoint needs two. One is enough for all
+ * changes before it. So programs that save small changes one by one share it, if
+ * they do so from several threads or with several requests at once. */
+F2_SAVE_ROLE F2JoinSave(F2_VCB *v, PIRP irp, F2_NEED need, F2_SAVE *wait)
 {
-    if (v->Writer && !f2_is_changed(v->Writer, 0)) return F2SaveNothing;
-    v->Unsaved = TRUE;
+    if (v->Writer && !(need == F2NeedFlush ? F2HasPlaces(v) : f2_is_changed(v->Writer, 0))) return F2SaveNothing;
+    if (v->Unsaved < need) v->Unsaved = need;
     InterlockedIncrement(&v->SavesJoined);
     if (!wait) IoMarkIrpPending(irp);
     if (!v->SaveBegun) {
@@ -640,10 +674,10 @@ F2_SAVE_ROLE F2JoinSave(F2_VCB *v, PIRP irp, F2_SAVE *wait)
     return F2SaveWaits;
 }
 
-/* Whoever got an answer from the last checkpoint often has the next request
- * within microseconds. If the first of them went ahead, the others would have to
- * wait for two checkpoints. A program that saves one change after the other is
- * alone each time and never waits here. */
+/* Whoever got an answer the last time often has the next request within
+ * microseconds. If the first of them went ahead, the others would have to wait
+ * twice as long. A program that saves one change after the other is alone each
+ * time and never waits here. */
 static VOID AwaitSavers(const F2_VCB *v)
 {
     ULONG64 counter;
@@ -669,7 +703,8 @@ NTSTATUS F2Save(F2_VCB *v)
     if (v->Unsaved) F2AwaitChanges(v);
     if (v->Unsaved) {
         const ULONGLONG start = KeQueryInterruptTimePrecise(&counter);
-        status = v->Dismounted || v->Removing ? STATUS_VOLUME_DISMOUNTED : F2Commit(v);
+        status = v->Dismounted || v->Removing ? STATUS_VOLUME_DISMOUNTED :
+            v->Unsaved == F2NeedFlush ? StorePlaces(v) : F2Commit(v);
         /* After a failed write, the changes are gone. */
         if (NT_SUCCESS(status) && v->Unsaved) status = STATUS_IO_DEVICE_ERROR;
         v->SaveTime = KeQueryInterruptTimePrecise(&counter) - start;
@@ -682,7 +717,8 @@ NTSTATUS F2Save(F2_VCB *v)
     v->SavesJoined = 0;
     InitializeListHead(&others);
     while (!IsListEmpty(&v->Savers)) InsertTailList(&others, RemoveHeadList(&v->Savers));
-    v->SaveBegun = v->Unsaved = FALSE;
+    v->SaveBegun = FALSE;
+    v->Unsaved = F2NeedNothing;
     ExReleaseResourceLite(&v->Gate);
     while (!IsListEmpty(&others)) {
         PIRP irp = CONTAINING_RECORD(RemoveHeadList(&others), IRP, Tail.Overlay.ListEntry);
@@ -928,13 +964,27 @@ static NTSTATUS ResizeCache(F2_VCB *v, F2_FCB *f, PFILE_OBJECT file, BOOLEAN gro
     return status;
 }
 
-/* Every request that writes contents ends here. */
-static NTSTATUS WriteBytes(F2_VCB *v, F2_FCB *f, uint64_t offset, const UCHAR *data, ULONG length, PULONG done)
+/* Every request that writes contents ends here. TRUE in *placed if a flush is
+ * enough to save them. */
+static NTSTATUS WriteBytes(F2_VCB *v, F2_FCB *f, uint64_t offset, const UCHAR *data, ULONG length, BOOLEAN saving,
+                           PULONG done, PBOOLEAN placed)
 {
     ULONG tries = 0;
     uint32_t part;
-    int code;
+    int code = F2_UNSUPPORTED;
     F2_TIME now = Now();
+    *placed = FALSE;
+    if (saving || length <= f->InPlace) code = f2_replace(v->Writer, f->Node.ino, offset, data, length, &now);
+    if (code != F2_UNSUPPORTED) {
+        NTSTATUS placing = End(v, code);
+        if (NT_SUCCESS(placing)) {
+            *placed = TRUE;
+            *done = length;
+            if (!saving) f->InPlace -= length;
+        }
+        if (v->Writer) Refresh(v, f);
+        return placing;
+    }
     do {
         code = f2_write(v->Writer, f->Node.ino, offset + *done, data + *done, length - *done, &now, &part);
         *done += part;
@@ -984,7 +1034,8 @@ static NTSTATUS WritePaging(F2_VCB *v, F2_FCB *f, uint64_t offset, const UCHAR *
     uint64_t before = f2_used_blocks(v->Writer);
     f2_promise(v->Writer, 0);
     ULONG done = 0;
-    status = WriteBytes(v, f, offset, data, (ULONG)min(length, f->Node.size - offset), &done);
+    BOOLEAN placed;
+    status = WriteBytes(v, f, offset, data, (ULONG)min(length, f->Node.size - offset), FALSE, &done, &placed);
     if (!v->Writer) return NT_SUCCESS(status) ? STATUS_IO_DEVICE_ERROR : status;
     uint64_t after = f2_used_blocks(v->Writer);
     SetPromise(v, f, f->Promised - min(f->Promised, after > before ? after - before : 0));
@@ -1051,8 +1102,17 @@ static NTSTATUS WriteMapped(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION s
     return F2CheckRequest(v, c, irp, sp, status);
 }
 
+/* Windows promises that a flush saves everything before it, so other changes to
+ * the volume count, too. */
+NTSTATUS F2FlushFile(F2_VCB *v, F2_CCB *c, F2_NEED *save)
+{
+    *save = f2_needs_commit(v->Writer) ? F2NeedCheckpoint : F2NeedFlush;
+    c->Fcb->InPlace = IN_PLACE_BYTES;
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS F2WriteFile(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp, PVOID data, ULONG length,
-                     PULONG_PTR written, PBOOLEAN save)
+                     PULONG_PTR written, F2_NEED *save)
 {
     PFILE_OBJECT file = sp->FileObject;
     F2_FCB *f = c->Fcb;
@@ -1082,6 +1142,8 @@ NTSTATUS F2WriteFile(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp, PVOI
         uint64_t before = f->Node.size;
         ULONG done = 0;
         LONG reads = f->PageReads;
+        BOOLEAN saving = BooleanFlagOn(file->Flags, FO_WRITE_THROUGH), placed = FALSE;
+        if (saving) f->InPlace = IN_PLACE_BYTES; /* For WriteMapped. */
         status = f->PagesLead ? STATUS_USER_MAPPED_FILE :
             PrepareStream(v, c, irp, sp, (uint64_t)at.QuadPart, length, FALSE);
         if (status == STATUS_USER_MAPPED_FILE) {
@@ -1089,7 +1151,7 @@ NTSTATUS F2WriteFile(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp, PVOI
         } else {
             if (NT_SUCCESS(status)) status = Begin(v);
             if (!NT_SUCCESS(status)) __leave;
-            status = WriteBytes(v, f, (uint64_t)at.QuadPart, data, length, &done);
+            status = WriteBytes(v, f, (uint64_t)at.QuadPart, data, length, saving, &done, &placed);
             if (f->Node.size != before && !NT_SUCCESS(ResizeCache(v, f, file, f->Node.size > before)))
                 f->CacheDisabled = TRUE;
             /* Buffered readers hold the lock of the stream. Windows and virus
@@ -1104,7 +1166,7 @@ NTSTATUS F2WriteFile(F2_VCB *v, F2_CCB *c, PIRP irp, PIO_STACK_LOCATION sp, PVOI
         if (done) Report(v, &c->Name, FILE_NOTIFY_CHANGE_LAST_WRITE |
                          (f->Node.size != before ? FILE_NOTIFY_CHANGE_SIZE : 0), FILE_ACTION_MODIFIED);
         if (v->Stopping) status = Finish(v, file, status);
-        else *save = BooleanFlagOn(file->Flags, FO_WRITE_THROUGH);
+        else if (saving) *save = placed || (v->Writer && !f2_needs_commit(v->Writer)) ? F2NeedFlush : F2NeedCheckpoint;
         if (!NT_SUCCESS(status)) __leave;
         if (FlagOn(file->Flags, FO_SYNCHRONOUS_IO)) file->CurrentByteOffset.QuadPart = at.QuadPart + done;
         SetFlag(file->Flags, FO_FILE_MODIFIED);
