@@ -853,6 +853,7 @@ static NTSTATUS WriteBytes(F2_VCB *v, F2_FCB *f, uint64_t offset, const UCHAR *d
         *done += part;
     } while (Reclaim(v, code, &tries));
     NTSTATUS status = End(v, code);
+    if (NT_SUCCESS(status) && f2_is_spent(v->Writer)) status = F2Commit(v);
     if (v->Writer) Refresh(v, f);
     return status;
 }

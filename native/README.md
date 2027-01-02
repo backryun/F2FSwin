@@ -351,8 +351,9 @@ here: every user of the PC can change every file.
 Data goes to free blocks and only counts from the next checkpoint. After a
 crash or a power failure, the volume is as it was at the last one. The
 driver writes a checkpoint five seconds after a change, when a program
-flushes a file, before the volume is locked, taken offline or safely removed,
-and at shutdown. With `FILE_FLAG_WRITE_THROUGH`, each request gets its own.
+flushes a file or [keeps changing the same blocks](#blocks-that-change-again),
+before the volume is locked, taken offline or safely removed, and at shutdown.
+With `FILE_FLAG_WRITE_THROUGH`, each request gets its own.
 
 Since the blocks only have to be on the disk by then, [the driver](pending.c)
 collects adjacent ones in up to 2 MiB of memory and writes 1 MiB at a time.
@@ -544,9 +545,9 @@ renames the volume, which is the only change outside of a checkpoint.
 `f2_commit` makes all changes since the last commit durable at once:
 
 1. Data and names go to free blocks as they arrive. A block that is new
-   since the last commit can still change in place. Changed nodes stay in
-   memory and are written once, at the commit. Only then do inodes get their
-   checksum.
+   since the last commit can still change in place, or [move on](#blocks-that-change-again).
+   Changed nodes stay in memory and are written once, at the commit. Only then
+   do inodes get their checksum.
 2. The NAT and SIT blocks that change are written to their unused copies,
    with the journals of the old checkpoint merged in.
 3. The new checkpoint goes over the older pack, without its last block.
@@ -636,6 +637,27 @@ above the reserve. The power cuts and I/O errors are repeated on such volumes.
 Others fill a volume to the user's share and then keep changing its files,
 or clean it until there is nothing to gain. A worn volume has to take as much
 new data as the engine promises.
+
+### Blocks that change again
+
+Programs often write the same blocks several times before the next commit. In
+place, each of these writes is a small request of its own, between those that
+fill the log in order, and the thread has to wait for the disk. Random writes of
+4 KiB to a file of 512 MiB reached the disk in pieces of 21 KiB that way. So the
+engine writes such a block to the end of the log, where it becomes part of a
+large request, and its old place is free after the next commit. It still
+changes the block in place
+
+* within the last 1 MiB of the log, because the block probably still [waits in
+  memory](pending.c) and costs nothing there,
+* if as many blocks have moved as were added since the last commit, so that a
+  program that only changes a few blocks does not use up the volume,
+* if the volume has so few free segments that it needs [cleaning](#cleaning),
+  and for names and quotas.
+
+When the second rule applies and at least 4 MiB have moved, `f2_is_spent` tells
+the driver to commit early. That takes a few requests to the disk, and after it
+all blocks can move again.
 
 ## Read-only images
 

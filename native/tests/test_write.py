@@ -140,8 +140,9 @@ def bind_writer(dll):
     dll.f2_set_xattrs.restype = c.c_int
     dll.f2_mark_stale.argtypes, dll.f2_mark_stale.restype = [c.c_void_p], None
     dll.f2_volume_dirty.argtypes, dll.f2_volume_dirty.restype = [c.c_void_p], c.c_int
-    dll.f2_is_worn.argtypes = [c.c_void_p]
-    dll.f2_is_worn.restype = c.c_int
+    for name in ("f2_is_worn", "f2_is_spent"):
+        getattr(dll, name).argtypes = [c.c_void_p]
+        getattr(dll, name).restype = c.c_int
     dll.f2_commit.argtypes = [c.c_void_p]
     dll.f2_commit.restype = c.c_int
 
@@ -3485,6 +3486,102 @@ def test_full_log(dll, name):
             check_disk(dll, disk, model)
 
 
+def test_rewriting(dll, name):
+    """What changes again before the commit goes to the end of the log, where the
+    disk gets it in large requests. That must neither use up the volume nor
+    happen to blocks that the driver may still have in memory."""
+    disk, rng = Disk(load(name), mixed=name.startswith("worn")), random.Random(name)
+    with writing(dll, disk) as (volume, writer):
+        model, usage = Tree(volume), commit(dll, disk, writer)
+        size, units, segments = usage.size, usage.units, u32(disk.data, 1024 + 68)
+        near, plenty = (1 << 20) // size, u32(usage.head, 24) + 6 + min(segments // 8, 512)
+        pages = min(dll.f2_free_blocks(writer) // 4, 1500)
+        ino = create(dll, writer, 3, b"rewritten")
+        model.create(3, b"rewritten", ino, 0o100644, NOW)
+
+        def put(at, data):
+            write(dll, writer, ino, at, data)
+            model.write(ino, at, data)
+
+        def changes(places, bytes_each=size):
+            """Returns how many blocks were added, moved and changed in place.
+            Without a commit when it would help, as the driver does it."""
+            usage, seen, known, end = commit(dll, disk, writer), set(), set(), None
+            tight, moved, kept = usage.free <= plenty + 2, 0, 0
+            before, log = disk.copy(), len(disk.log)
+            for at in places:
+                new = at // size not in known
+                put(at, rng.randbytes(bytes_each))
+                known.add(at // size)
+                block = disk.log[-1][0] // units  # A full segment gets its summary before that.
+                assert [i for i, _ in disk.log[-units:]] == list(range(block * units, (block + 1) * units))
+                if block in seen:
+                    assert not new
+                    close = block < end and end - block <= near
+                    added = len(seen) - moved
+                    # One more segment can be in use than at the last commit.
+                    assert tight or close or moved == added or usage.free - len(seen) // 512 - 8 <= plenty, (block, end, moved, added)
+                    kept += 1
+                    continue
+                moved += not new
+                seen.add(block)
+                end = block + 1
+            model.check(volume)
+            spent = dll.f2_is_spent(writer)
+            assert not spent or moved == len(known) >= 4 * near, (spent, moved, len(known))
+            assert spent or tight or moved < len(known) or moved < 4 * near or not room, (moved, len(known))
+            assert not moved or usage.free > plenty, (moved, usage.free, plenty)
+            after = commit(dll, disk, writer)
+            assert not dll.f2_is_spent(writer)
+            assert after.data[ino] == pages and len(seen) == len(known) + moved
+            # If the power fails, nothing of it has happened.
+            epoch, old = disk.log[log:disk.log.index(None, log)], read_tree(dll, before)
+            for share in (0.3, 0.8, 1):
+                cut = Disk(before.data, before.modified | dict(item for item in epoch if rng.random() < share), disk.mixed)
+                assert read_tree(dll, cut) == old
+                Usage(cut, old[0])
+            return len(known), moved, kept
+
+        for at in range(0, pages * size, 64 * size):
+            put(at, rng.randbytes(min(64 * size, pages * size - at)))
+        room = commit(dll, disk, writer).free > plenty + 2 * pages // BLOCKS_PER_SEGMENT + 10
+        # Anywhere, until every block has changed several times.
+        added, moved, kept = changes(rng.randrange(pages) * size for _ in range(4 * pages))
+        assert moved <= added and (moved == added or not room), (added, moved, kept)
+        # Each block about once. Nearly all requests are in order.
+        added, moved, kept = changes(rng.randrange(pages) * size for _ in range(pages))
+        assert not room or kept < pages // 4 and moved > pages // 8 or pages < 4 * near, (added, moved, kept)
+        # For a long time, with a commit whenever it helps. No block that the disk
+        # has already changes in place then, unless free segments get rare.
+        usage, seen, commits = commit(dll, disk, writer), set(), 0
+        for _ in range(8 * pages if room and pages > 4 * near else 0):
+            put(rng.randrange(pages) * size, rng.randbytes(size))
+            block = disk.log[-1][0] // units
+            assert block not in seen or block < end and end - block <= near or usage.free <= plenty + 10, (block, end, commits)
+            end = end if block in seen else block + 1
+            seen.add(block)
+            if dll.f2_is_spent(writer):
+                usage, seen, commits = commit(dll, disk, writer), set(), commits + 1
+        assert not room or commits > 1 or pages <= 4 * near, commits
+        # Names stay in the blocks of their folder.
+        names = set()
+        for i in range(pages // 4):
+            put(rng.randrange(pages) * size, rng.randbytes(size))
+            start, text = len(disk.log), b"name %d" % i
+            child = create(dll, writer, 3, text)
+            model.create(3, text, child, 0o100644, NOW)
+            names |= {block // units for block, _ in disk.log[start:]}
+        assert len(names) < max(8, pages // 10), (len(names), pages)
+        # The same few blocks, and small pieces in order.
+        added, moved, kept = changes(rng.choice((0, pages // 2, pages - 1)) * size for _ in range(300))
+        assert (added, moved) == (3, 0), (added, moved, kept)
+        few = min(pages, 200)
+        added, moved, kept = changes(range(0, few * size, size // 8), size // 8)
+        assert (added, moved, kept) == (few, 0, 7 * few), (added, moved, kept)
+        check_disk(dll, disk, model)
+    return pages if room else 0
+
+
 def commits(dll, disk, names, steps=3, changes=8):
     """Several transactions. Returns the tree after each of them."""
     rng, disks = random.Random(7), [disk.copy()]
@@ -3708,6 +3805,7 @@ def main():
          "contents stay in the inode if there is no room for a block"),
         ("test_segments", [*large, *sizes, *quotas], "a volume fills up to the user's share, can still change and empties again"),
         ("test_full_log", large + used, "a commit can end on the last block of a segment"),
+        ("test_rewriting", [*large, *sizes, *quotas, *used], "what changes twice before a commit keeps the requests to the disk large"),
         ("test_refused_files", sealed, "protected files and sizes out of range are refused"),
         ("test_wrong_owner", ["sample"], "a block of another owner is not replaced or freed"),
         ("test_wrong_summary", ["worn sizes-4096-7.4", "worn sizes-16384-7.4"],

@@ -112,6 +112,9 @@ int f2_rename(F2_WRITER *w, uint32_t old_parent, const uint8_t *old_name, uint32
  * a time, f2_clean(w, 1), when nobody else needs the disk. That never moves
  * more blocks than it frees. */
 int f2_is_worn(const F2_WRITER *w);
+/* Whether the same blocks changed so often that from now on they do so in
+ * place, each with a small request to the disk. A commit ends that. */
+int f2_is_spent(const F2_WRITER *w);
 /* Move at least one segment's worth of blocks together, and more until this
  * many have moved. The next commit then has free segments again. F2_FULL
  * means that there is nothing to gain. */

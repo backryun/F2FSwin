@@ -723,6 +723,7 @@ static int change_something(F2_VOLUME *v, F2_WRITER *w)
         f2_promise(w, below(100));
         (void)f2_free_blocks(w);
         (void)f2_is_worn(w);
+        (void)f2_is_spent(w);
         break;
     }
     default:

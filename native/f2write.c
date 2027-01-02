@@ -14,6 +14,8 @@
 #define FOOTER_MARKS (LOG_FSYNC | LOG_DENTRY)
 /* With 4 KiB blocks, 1 GiB in one piece is enough for the next large files. */
 #define MOST_WHOLE_SEGMENTS 512u
+#define SPENT_BYTES (4u * 1024 * 1024)
+#define COLLECTED_BYTES (1024u * 1024) /* What the caller of a write may keep for larger requests. */
 #define SEGMENT_BUSY 1u /* In use by the last checkpoint or taken since. */
 #define SEGMENT_DIRTY 2u /* The record differs from the SIT block. */
 #define SEGMENT_SLACK 4u /* Has free blocks between those in use. */
@@ -97,6 +99,7 @@ struct F2_WRITER {
     uint64_t slack[2];
     uint32_t level[2], slack_cursor[2];
     uint32_t pending[LOGS]; /* Blocks that the commit takes from each log. */
+    uint32_t added, moved; /* Blocks of files since the last commit: new ones, and those of them that moved again. */
     F2_PENDING view; /* Lets the parser read what is not committed yet. */
     uint64_t blocks; /* Allocated and reserved, as counted by the checkpoint. */
     uint64_t promised; /* Kept for files that change in memory. */
@@ -203,7 +206,7 @@ static void find_free_segments(F2_WRITER *w)
         for (uint32_t bit = log->next; bit < BLOCKS_PER_SEGMENT; bit = next_free(w, log->segment, bit + 1)) ++log->room;
     }
     w->taken = w->nodes;
-    w->available = w->stale = 0;
+    w->available = w->stale = w->added = w->moved = 0;
     memset(w->slack, 0, sizeof(w->slack));
     memset(w->level, 0, sizeof(w->level));
     for (uint32_t i = 0; i < main_segments(w->v); ++i) {
@@ -284,6 +287,26 @@ static int check_room(const F2_WRITER *w, const uint16_t step[LOGS], uint32_t ke
     for (unsigned i = 0; i < LOGS; ++i) all[i] = step[i] + (has_quotas(w) ? 4 * QUOTA_KINDS * quota_step[i] : 0);
     uint32_t needed = new_segments(w, all, 1);
     return !needed || w->available >= (uint64_t)keep + needed ? F2_OK : F2_FULL;
+}
+
+/* With more free ones than this, nobody has to save space or to clean. */
+static uint64_t enough_segments(const F2_WRITER *w)
+{
+    uint32_t whole = main_segments(w->v) / 8;
+    return (uint64_t)w->reserved + LOGS + (whole < MOST_WHOLE_SEGMENTS ? whole : MOST_WHOLE_SEGMENTS);
+}
+
+/* A fresh block can change in place, but then the disk gets a small request
+ * for it between the blocks that go to the log in order. At the end of the log
+ * it is one of them. Its old place is lost until the next commit, so this must
+ * not happen more often than blocks are added, and only if there is plenty of
+ * room. What is close to the end of the log may not be on the disk yet. */
+static int should_move(const F2_WRITER *w, uint32_t address)
+{
+    const F2_LOG *log = &w->log[WARM_DATA];
+    uint32_t end = w->v->main_blk + log->segment * BLOCKS_PER_SEGMENT + log->next;
+    if (w->moved >= w->added || (address < end && end - address <= COLLECTED_BYTES / w->v->block_size)) return 0;
+    return w->available > enough_segments(w) + new_segments(w, no_step, 0) + w->promised / BLOCKS_PER_SEGMENT;
 }
 
 /* By the place of a node in its file. */
@@ -777,13 +800,15 @@ static int replace_page(F2_WRITER *w, const F2_NODE *node, uint64_t page, uint32
     F2_VOLUME *v = w->v;
     F2_PLACE at;
     F2_DIRTY *leaf;
-    int status = node->kind == F2_DIR || is_quota_file(v, node->ino) ? F2_OK : check_room(w, data_step, w->keep);
+    int ordinary = node->kind != F2_DIR && !is_quota_file(v, node->ino), fresh;
+    int status = ordinary ? check_room(w, data_step, w->keep) : F2_OK;
     if (status != F2_OK) return status;
     status = find_page(w, node, page, &at);
     if (status == F2_OK && is_written(at.address))
         status = check_owned(w, v, at.address, at.nid[at.depth], at.version, at.slot);
     if (status != F2_OK) return status;
-    if (is_written(at.address) && is_fresh(w, at.address)) {
+    fresh = is_written(at.address) && is_fresh(w, at.address);
+    if (fresh && (!ordinary || !should_move(w, at.address))) {
         if (bytes != v->block_size) {
             status = read_page(w, node, page, at.address);
             if (status != F2_OK) return status;
@@ -816,6 +841,7 @@ static int replace_page(F2_WRITER *w, const F2_NODE *node, uint64_t page, uint32
     if (status == F2_OK && is_written(at.address)) status = drop_block(w, at.address, 0);
     if (status == F2_OK && !at.address) status = count_block(w, node->ino, 1);
     if (status != F2_OK) return status;
+    if (ordinary) ++*(fresh ? &w->moved : &w->added);
     put32(leaf->page + at.position[at.depth], address);
     memset(find_dirty(w, node->ino)->page + INODE_EXTENT, 0, 12);
     return F2_OK;
@@ -2109,11 +2135,16 @@ static int empty_segment(F2_WRITER *w, uint32_t segment, uint8_t *summary, uint3
 
 int f2_is_worn(const F2_WRITER *w)
 {
-    uint32_t segment, blocks, whole = main_segments(w->v) / 8;
-    if (whole > MOST_WHOLE_SEGMENTS) whole = MOST_WHOLE_SEGMENTS;
-    if (w->failed || w->available >= (uint64_t)w->reserved + LOGS + whole) return 0;
+    uint32_t segment, blocks;
+    if (w->failed || w->available >= enough_segments(w)) return 0;
     blocks = find_victim(w, &segment);
     return blocks && blocks <= BLOCKS_PER_SEGMENT / 2;
+}
+
+int f2_is_spent(const F2_WRITER *w)
+{
+    return !w->failed && w->moved >= w->added && w->moved >= SPENT_BYTES / w->v->block_size &&
+        w->available > enough_segments(w);
 }
 
 int f2_clean(F2_WRITER *w, uint32_t blocks)
